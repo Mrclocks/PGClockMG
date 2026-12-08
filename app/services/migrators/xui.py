@@ -1764,6 +1764,116 @@ def read_xui_subscription_listen(xui_db: Path) -> dict:
     return out
 
 
+# Extra 3x-ui subscription formats served on the same sub port, mapped to the
+# PasarGuard ``/sub/{token}/{client_type}`` route (ConfigFormat values).
+# (format key, enable setting keys, path setting keys, default path, PG client_type)
+_XUI_EXTRA_SUB_FORMATS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], str, str], ...] = (
+    ("json", ("subJsonEnable",), ("subJsonPath", "sub_json_path"), "json", "xray"),
+    ("clash", ("subClashEnable",), ("subClashPath", "sub_clash_path"), "clash", "clash_meta"),
+)
+
+
+def _clean_sub_path(raw: str) -> str:
+    return (raw or "").strip().strip("/")
+
+
+def read_xui_extra_subscription_paths(xui_db: Path, main_path: str = "sub") -> dict[str, dict]:
+    """Return extra 3x-ui subscription formats (JSON / Clash) the panel served.
+
+    A format is included when its path setting exists or its enable flag is
+    ``true``. Explicitly disabled formats with no stored path are skipped.
+    Result: ``{"json": {"path": "json", "client_type": "xray"}, ...}``.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{Path(xui_db).as_posix()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+
+    settings = {str(k): ("" if v is None else str(v)) for k, v in rows}
+    main = _clean_sub_path(main_path) or "sub"
+    out: dict[str, dict] = {}
+    used = {main}
+    for fmt, enable_keys, path_keys, default_path, client_type in _XUI_EXTRA_SUB_FORMATS:
+        enabled = any(
+            settings.get(k, "").strip().lower() in ("true", "1", "yes", "on")
+            for k in enable_keys
+        )
+        path = ""
+        for k in path_keys:
+            if _clean_sub_path(settings.get(k, "")):
+                path = _clean_sub_path(settings[k])
+                break
+        if not path and enabled:
+            path = default_path
+        if not path or path in used:
+            continue
+        used.add(path)
+        out[fmt] = {"path": path, "client_type": client_type}
+    return out
+
+
+def add_format_subscription_mappings(
+    mapping_path: Path,
+    *,
+    main_path: str,
+    extra_paths: dict[str, dict],
+) -> dict:
+    """Add redirect rows for 3x-ui JSON/Clash links next to the ``/sub/`` rows.
+
+    For every existing ``/{main_path}/{subId}`` → ``/sub/{token}`` row, add
+    ``/{json_path}/{subId}`` → ``/sub/{token}/xray`` (and Clash → ``clash_meta``).
+    Existing rows are never modified; re-running is idempotent.
+    """
+    path = Path(mapping_path)
+    if not path.is_file() or not extra_paths:
+        return {"added": 0}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mappings = data.get("mappings")
+    if not isinstance(mappings, dict):
+        return {"added": 0}
+
+    main = _clean_sub_path(main_path) or "sub"
+    prefix = f"/{main}/"
+    added = 0
+    for key, entry in list(mappings.items()):
+        if not isinstance(entry, dict) or "#fmt:" in str(key):
+            continue
+        old = _subscription_path_only(entry.get("old_subscription_url") or "").rstrip("/")
+        if not old.startswith(prefix):
+            continue
+        sub_id = old[len(prefix):]
+        if not sub_id or "/" in sub_id:
+            continue
+        new_path = _subscription_path_only(entry.get("new_subscription_url") or "").rstrip("/")
+        if not new_path or new_path == "/":
+            continue
+        for fmt, info in extra_paths.items():
+            fmt_path = _clean_sub_path(info.get("path") or "")
+            client_type = (info.get("client_type") or "").strip()
+            if not fmt_path or not client_type:
+                continue
+            fmt_key = f"{key}#fmt:{fmt}"
+            if fmt_key in mappings:
+                continue
+            row = {
+                "old_subscription_url": f"/{fmt_path}/{sub_id}",
+                "new_subscription_url": f"{new_path}/{client_type}",
+                "format": fmt,
+            }
+            if entry.get("user_id") is not None:
+                row["user_id"] = entry.get("user_id")
+            mappings[fmt_key] = row
+            added += 1
+
+    if added:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"added": added, "formats": sorted(extra_paths)}
+
+
 def detect_public_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2046,6 +2156,27 @@ class XuiMigrator(BaseMigrator):
                     f"Enriched subscription mapping from clients/subId: "
                     f"added={enrich.get('added')} total={enrich.get('mapped_total')}"
                 )
+            # JSON / Clash subscription links (same sub port, different path)
+            try:
+                extra_paths = read_xui_extra_subscription_paths(
+                    input_db, xui_listen["path"],
+                )
+                if extra_paths:
+                    fmt_info = add_format_subscription_mappings(
+                        mapping_file,
+                        main_path=xui_listen["path"],
+                        extra_paths=extra_paths,
+                    )
+                    self.job.log(
+                        "Added JSON/Clash subscription redirects: "
+                        + ", ".join(
+                            f"/{v['path']}/ → {v['client_type']}"
+                            for v in extra_paths.values()
+                        )
+                        + f" ({fmt_info.get('added', 0)} rows)"
+                    )
+            except Exception as e:  # never block migration on extra formats
+                self.job.log(f"JSON/Clash redirect mapping skipped: {e}")
 
         if target_db != "sqlite":
             self.job.set_progress(88, f"Two-phase: SQLite → {target_db}...")
