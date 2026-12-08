@@ -1238,6 +1238,17 @@ def _collect_extra_files(staging: Path, job: dict) -> None:
             shutil.copy2(p, staging / name)
             _log(job, f"Included {name} from {PASARGUARD_DIR}")
 
+    # pg-redirect (old 3x-ui / Hiddify subscription links) — restored automatically.
+    try:
+        from app.services.redirect_ops import CONFIG_DIR, collect_pg_redirect_for_backup
+
+        copied = collect_pg_redirect_for_backup(staging)
+        if copied:
+            _log(job, f"Included pg-redirect ({', '.join(copied)}) from {CONFIG_DIR}")
+    except OSError as exc:
+        skipped.append({"path": "/etc/pg-redirect", "reason": f"copy_failed:{exc.__class__.__name__}"})
+        _log(job, f"Skip pg-redirect files: {exc}")
+
 
 
 def _reject_if_panel_busy(*, trigger: str) -> dict | None:

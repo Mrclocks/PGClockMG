@@ -411,7 +411,7 @@ Group={grp}
 {caps}WorkingDirectory={INSTALL_ROOT}
 Environment=PYTHONPATH={INSTALL_ROOT}
 ExecStart=/usr/bin/python3 -m pg_redirect --config {CONFIG_DIR}/config.json --map {CONFIG_DIR}/mapping.json
-Restart=on-failure
+Restart=always
 RestartSec=3s
 StandardOutput=journal
 StandardError=journal
@@ -618,8 +618,15 @@ async def install_pg_redirect(
     ssl_cert: str = "",
     ssl_key: str = "",
     extra_ports: list[int] | None = None,
+    config_override: dict | None = None,
+    stop_competing: bool = True,
 ) -> tuple[bool, str]:
-    """Install/update native pg-redirect from bundled sources. No network required."""
+    """Install/update native pg-redirect from bundled sources. No network required.
+
+    ``config_override``: use this runtime config as-is (restore from backup).
+    ``stop_competing=False``: never stop other services or free ports — the
+    caller has verified the listen ports are free or already held by pg-redirect.
+    """
     mapping = Path(mapping_file)
     if not mapping.is_file():
         return False, "mapping file missing"
@@ -645,14 +652,20 @@ async def install_pg_redirect(
         if 1 <= pi <= 65535 and pi != int(listen_port) and pi not in extras:
             extras.append(pi)
 
-    cfg = build_runtime_config(
-        listen_port=listen_port,
-        redirect_base=redirect_base,
-        panel=panel,
-        ssl_cert=ssl_cert,
-        ssl_key=ssl_key,
-        extra_ports=extras,
-    )
+    if config_override:
+        cfg = dict(config_override)
+        cfg["port"] = int(listen_port)
+        cfg["extra_ports"] = extras
+        cfg["pasarguard_env"] = str(PASARGUARD_ENV)
+    else:
+        cfg = build_runtime_config(
+            listen_port=listen_port,
+            redirect_base=redirect_base,
+            panel=panel,
+            ssl_cert=ssl_cert,
+            ssl_key=ssl_key,
+            extra_ports=extras,
+        )
     work_cfg = mapping.parent / "pg-redirect-config.json"
     work_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     ssl_on = bool(cfg.get("ssl", {}).get("enabled"))
@@ -665,9 +678,10 @@ async def install_pg_redirect(
     # Free primary + extra listen ports (Hiddify tls_ports often include 2083 etc.).
     # Stop competing stacks ONCE, then only kill listeners on each port.
     all_ports = [int(listen_port), *extras]
-    await free_listen_port(migrator, listen_port, panel=panel, stop_competing=True)
-    for ep in extras:
-        await free_listen_port(migrator, ep, panel=panel, stop_competing=False)
+    if stop_competing:
+        await free_listen_port(migrator, listen_port, panel=panel, stop_competing=True)
+        for ep in extras:
+            await free_listen_port(migrator, ep, panel=panel, stop_competing=False)
 
     privileged = needs_privileged_bind(all_ports)
     if privileged:
@@ -692,7 +706,9 @@ async def install_pg_redirect(
     ssl_py = "True" if ssl_on else "False"
     user_snippet = _install_user_snippet()
     ports_kill = " ".join(str(p) for p in all_ports)
-    is_hiddify = (panel or "").lower() == "hiddify" or int(listen_port) == 443
+    is_hiddify = stop_competing and (
+        (panel or "").lower() == "hiddify" or int(listen_port) == 443
+    )
     hiddify_pre = ""
     hiddify_post = ""
     if is_hiddify:
@@ -1159,3 +1175,205 @@ def selftest_messages(result: dict, *, source_clients: int | None = None) -> dic
         warns["fa"].append("گواهی HTTPS پاسارگارد معتبر نیست (self-signed یا دامنه‌ی اشتباه) — بسیاری از کلاینت‌ها لینک ریدایرکت‌شده را رد می‌کنند.")
         warns["ru"].append("HTTPS-сертификат PasarGuard не доверенный — многие клиенты отклонят перенаправленную ссылку.")
     return {"summary": summary, "warnings": warns}
+
+
+# ---------------------------------------------------------------------------
+# Backup / restore of pg-redirect (old subscription links survive a restore).
+# ---------------------------------------------------------------------------
+
+BACKUP_DIR_NAME = "pg-redirect"
+_BACKUP_FILES = ("config.json", "mapping.json")
+
+
+def collect_pg_redirect_for_backup(staging: Path, *, config_dir: str | Path = CONFIG_DIR) -> list[str]:
+    """Copy live pg-redirect config + mapping into ``staging/pg-redirect/``.
+
+    Returns the copied file names (empty when pg-redirect is not installed).
+    """
+    src = Path(config_dir)
+    if not all((src / name).is_file() for name in _BACKUP_FILES):
+        return []
+    dest = Path(staging) / BACKUP_DIR_NAME
+    dest.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for name in _BACKUP_FILES:
+        shutil.copy2(src / name, dest / name)
+        copied.append(name)
+    return copied
+
+
+def find_pg_redirect_in_backup(root: Path) -> Path | None:
+    """Locate the ``pg-redirect`` folder (with both files) inside an extracted backup."""
+    root = Path(root)
+    def _ok(cand: Path) -> bool:
+        return cand.is_dir() and all((cand / n).is_file() for n in _BACKUP_FILES)
+
+    direct = root / BACKUP_DIR_NAME
+    if _ok(direct):
+        return direct
+    for cand in root.rglob(BACKUP_DIR_NAME):
+        if _ok(cand):
+            return cand
+    return None
+
+
+def _ports_from_config(cfg: dict) -> list[int]:
+    ports: list[int] = []
+    for raw in [cfg.get("port"), *(cfg.get("extra_ports") or [])]:
+        try:
+            p = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= p <= 65535 and p not in ports:
+            ports.append(p)
+    return ports
+
+
+def _live_pg_redirect_ports(config_dir: str | Path = CONFIG_DIR) -> list[int]:
+    try:
+        cfg = json.loads((Path(config_dir) / "config.json").read_text(encoding="utf-8"))
+        return _ports_from_config(cfg) if isinstance(cfg, dict) else []
+    except (OSError, ValueError):
+        return []
+
+
+async def _foreign_port_holders(migrator, ports: list[int]) -> dict[int, str]:
+    """Ports held by something other than pg-redirect → short ``ss`` line."""
+    ours: set[int] = set()
+    if await pg_redirect_is_active(migrator):
+        # Ports the running pg-redirect already listens on: reinstall only restarts it.
+        ours = set(_live_pg_redirect_ports())
+    busy: dict[int, str] = {}
+    for port in ports:
+        if int(port) in ours:
+            continue
+        _ok, out = await migrator._run_cmd(
+            ["bash", "-c", f"timeout 5 ss -lntpH 'sport = :{int(port)}' 2>/dev/null || true"],
+            timeout=15,
+        )
+        line = (out or "").strip()
+        if line:
+            busy[int(port)] = line.splitlines()[0][:200]
+    return busy
+
+
+def _restore_msgs(level: str, en: str, fa: str, ru: str) -> dict:
+    return {"level": level, "en": en, "fa": fa, "ru": ru}
+
+
+async def restore_pg_redirect_from_backup(
+    migrator,
+    root: Path,
+    work_dir: Path,
+    *,
+    run_selftest: bool = True,
+) -> dict:
+    """Reinstall + enable pg-redirect from a backup, fully automatic. Never raises.
+
+    Safety: never stops other services or kills processes on a busy port —
+    if a listen port is held by something else, the step is skipped with a
+    clear message instead.
+    """
+    out: dict = {"present": False, "installed": False, "messages": []}
+    try:
+        src = find_pg_redirect_in_backup(Path(root))
+        if not src:
+            return out
+        out["present"] = True
+        migrator.job.log("Backup contains pg-redirect (old subscription links) — restoring it automatically…")
+
+        cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError("pg-redirect config.json is not an object")
+        ports = _ports_from_config(cfg)
+        if not ports:
+            raise ValueError("pg-redirect config.json has no valid port")
+        out["port"] = ports[0]
+
+        work = Path(work_dir) / "pg-redirect-restore"
+        work.mkdir(parents=True, exist_ok=True)
+        mapping = work / "mapping.json"
+        shutil.copy2(src / "mapping.json", mapping)
+        json.loads(mapping.read_text(encoding="utf-8"))  # must parse
+
+        busy = await _foreign_port_holders(migrator, ports)
+        if busy:
+            detail = "; ".join(f":{p} → {line}" for p, line in busy.items())
+            migrator.job.log(f"pg-redirect restore skipped — port busy: {detail}")
+            out["error"] = f"port busy: {detail}"
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"Old subscription links were NOT restored: port {', '.join(map(str, busy))} is used by another program on this server. Free it and run the restore again. ({detail})",
+                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: پورت {', '.join(map(str, busy))} روی این سرور دست برنامه‌ی دیگری است. پورت را آزاد کنید و ریستور را دوباره اجرا کنید. ({detail})",
+                f"Старые ссылки подписки НЕ восстановлены: порт {', '.join(map(str, busy))} занят другой программой. Освободите его и повторите восстановление. ({detail})",
+            ))
+            return out
+
+        ok, err = await install_pg_redirect(
+            migrator,
+            mapping,
+            listen_port=ports[0],
+            redirect_base=str(cfg.get("redirect_base") or cfg.get("redirect_domain") or ""),
+            panel=str(cfg.get("panel") or ""),
+            extra_ports=ports[1:],
+            config_override=cfg,
+            stop_competing=False,
+        )
+        out["installed"] = bool(ok)
+        if not ok:
+            out["error"] = err
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"Old subscription links were NOT restored: pg-redirect failed to start ({(err or '')[-200:]}). Panel data was restored normally.",
+                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: سرویس pg-redirect اجرا نشد ({(err or '')[-200:]}). اطلاعات پنل به‌طور عادی ریستور شد.",
+                f"Старые ссылки НЕ восстановлены: pg-redirect не запустился ({(err or '')[-200:]}). Данные панели восстановлены.",
+            ))
+            return out
+
+        p = ports[0]
+        out["messages"].append(_restore_msgs(
+            "ok",
+            f"Old subscription links restored automatically (pg-redirect active on port {p}, starts on boot).",
+            f"لینک‌های اشتراک قدیمی خودکار بازگردانی شدند (pg-redirect روی پورت {p} فعال است و بعد از ریبوت هم خودش بالا می‌آید).",
+            f"Старые ссылки подписки восстановлены автоматически (pg-redirect активен на порту {p}, запускается при загрузке).",
+        ))
+        out["messages"].append(_restore_msgs(
+            "info",
+            "Old links that use a domain work after its DNS points to this server; links that use the old server IP only work if this server has the same IP.",
+            "لینک‌های قدیمی که دامنه دارند بعد از تنظیم DNS روی این سرور کار می‌کنند؛ لینک‌هایی که با IP سرور قبلی ساخته شده‌اند فقط وقتی کار می‌کنند که این سرور همان IP را داشته باشد.",
+            "Старые ссылки с доменом работают после смены DNS на этот сервер; ссылки с IP старого сервера — только при том же IP.",
+        ))
+
+        if run_selftest:
+            import asyncio
+
+            ssl_on = bool((cfg.get("ssl") or {}).get("enabled"))
+            res = await asyncio.to_thread(
+                run_redirect_selftest, mapping, listen_port=p, ssl_on=ssl_on,
+            )
+            out["selftest"] = res
+            msgs = selftest_messages(res)
+            for lang_key in ("summary", "warnings"):
+                level = "ok" if lang_key == "summary" and res.get("ok") else (
+                    "info" if lang_key == "summary" else "warn"
+                )
+                bucket = msgs.get(lang_key) or {}
+                for i, en in enumerate(bucket.get("en") or []):
+                    out["messages"].append(_restore_msgs(
+                        level, en,
+                        (bucket.get("fa") or [en])[i] if i < len(bucket.get("fa") or []) else en,
+                        (bucket.get("ru") or [en])[i] if i < len(bucket.get("ru") or []) else en,
+                    ))
+        for m in out["messages"]:
+            migrator.job.log(f"[pg-redirect restore] {m['en']}")
+    except Exception as e:  # noqa: BLE001 - never break a finished restore
+        out["error"] = str(e)
+        migrator.job.log(f"pg-redirect restore skipped: {e}")
+        if out.get("present"):
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"Old subscription links were NOT restored: {e}",
+                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: {e}",
+                f"Старые ссылки подписки НЕ восстановлены: {e}",
+            ))
+    return out
