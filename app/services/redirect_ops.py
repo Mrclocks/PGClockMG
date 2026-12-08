@@ -41,7 +41,12 @@ def _ensure_pg_redirect_importable(src: Path | None = None) -> None:
 
 
 def _load_pem_pair(cert: str, key: str) -> tuple[str, str] | None:
-    """Load cert/key from PEM text or filesystem paths (incl. PasarGuard remaps)."""
+    """Load cert/key from PEM text or filesystem paths (incl. PasarGuard remaps).
+
+    Returns ``None`` when no usable pair exists — never an empty tuple, which is
+    truthy and used to stop the TLS fallback chain (→ plain-HTTP redirect for
+    old ``https://`` links).
+    """
     cert = (cert or "").strip()
     key = (key or "").strip()
     if not cert or not key:
@@ -51,19 +56,23 @@ def _load_pem_pair(cert: str, key: str) -> tuple[str, str] | None:
         return cert, key
     if len(cert) > 512 or len(key) > 512 or "\n" in cert or "\n" in key:
         return None
+    cp: Path | None = None
+    kp: Path | None = None
     try:
         from app.services.env_migration import _resolve_ssl_cert_path
 
         cp = _resolve_ssl_cert_path(cert)
         kp = _resolve_ssl_cert_path(key)
     except Exception:
-        cp, kp = Path(cert), Path(key)
+        cp = kp = None
+    cp = cp or Path(cert)
+    kp = kp or Path(key)
     try:
-        if cp and kp and Path(cp).is_file() and Path(kp).is_file():
-            return (
-                Path(cp).read_text(encoding="utf-8", errors="ignore"),
-                Path(kp).read_text(encoding="utf-8", errors="ignore"),
-            )
+        if cp.is_file() and kp.is_file():
+            cert_pem = cp.read_text(encoding="utf-8", errors="ignore")
+            key_pem = kp.read_text(encoding="utf-8", errors="ignore")
+            if "BEGIN" in cert_pem and "BEGIN" in key_pem:
+                return cert_pem, key_pem
     except OSError:
         return None
     return None

@@ -619,8 +619,7 @@ def test_install_redirect_retries_self_signed_when_https_required():
 
         async def _fake_install(migrator, mapping, **kwargs):
             installs.append(kwargs)
-            if len(installs) == 1:
-                return False, "ssl boom"
+            # Never a plain-HTTP attempt when old links are https://
             assert kwargs.get("ssl_cert") == "SELF_CERT"
             return True, ""
 
@@ -659,8 +658,9 @@ def test_install_redirect_retries_self_signed_when_https_required():
                     work_dir=Path(tmp),
                 )
             assert ok and not err
-            assert len(installs) == 2
-            assert installs[1]["ssl_cert"] == "SELF_CERT"
+            # No cert anywhere → straight to self-signed (no empty-TLS install first)
+            assert len(installs) == 1
+            assert installs[0]["ssl_cert"] == "SELF_CERT"
 
     asyncio.run(_run())
 

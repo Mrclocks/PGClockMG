@@ -1885,6 +1885,46 @@ def detect_public_ip() -> str:
         return "127.0.0.1"
 
 
+def xui_sub_hostname(listen: dict | None) -> str:
+    """Hostname of old 3x-ui subscription links (``subURI`` / ``subDomain``), if any."""
+    raw = str((listen or {}).get("domain") or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urlparse(raw).hostname or ""
+    host = raw.split("/")[0].split(":")[0].strip().lower().rstrip(".")
+    if not host or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host) or "." not in host:
+        return ""
+    return host
+
+
+def _resolve_ipv4(host: str) -> set[str]:
+    try:
+        return {
+            info[4][0]
+            for info in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        }
+    except (OSError, UnicodeError):
+        return set()
+
+
+def host_points_to_this_server(host: str, *, also_like: str = "") -> bool:
+    """True when ``host`` resolves to this server (or to the same IP as ``also_like``).
+
+    Used before adding an extra name to Certbot: a name that does not point
+    here would make the whole multi-domain request fail.
+    """
+    ips = _resolve_ipv4(host)
+    if not ips:
+        return False
+    if detect_public_ip() in ips:
+        return True
+    if also_like:
+        ref = _resolve_ipv4(also_like)
+        return bool(ref and ips & ref)
+    return False
+
+
 def pasarguard_subscription_base_url(env_text: str | None = None) -> str:
     """Base URL where PasarGuard serves ``/sub/{token}`` (redirect target).
 
@@ -2185,7 +2225,9 @@ class XuiMigrator(BaseMigrator):
             )
 
         # Public subscription base (wizard fields → .env + settings). Fail-soft.
-        pub = self._apply_redirect_public_base(params, land_db, target_db)
+        pub = self._apply_redirect_public_base(
+            params, land_db, target_db, old_sub_host=xui_sub_hostname(xui_listen),
+        )
         redirect_domain = pub["base"]
         certbot_info = pub.get("certbot") or {}
 
@@ -2244,6 +2286,23 @@ class XuiMigrator(BaseMigrator):
             warn_ru.append(
                 "pg-redirect не установился — старые /sub не работают (пользователи уже перенесены). "
                 + (f"Причина: {detail}" if detail else "Часто порт занят или нет python3/systemd."),
+            )
+        if redirect_installed and getattr(self, "_redirect_tls_src", "") == "self-signed":
+            warn_en.append(
+                "Old https:// subscription links are served with a SELF-SIGNED certificate "
+                "(no valid certificate was found). Many clients refuse it — enable Certbot "
+                "with your domain, or put a valid certificate under /var/lib/pasarguard/certs/ "
+                "and run the migration again."
+            )
+            warn_fa.append(
+                "لینک‌های قدیمی https با گواهی SELF-SIGNED سرو می‌شوند (گواهی معتبری پیدا نشد). "
+                "بسیاری از کلاینت‌ها آن را رد می‌کنند — Certbot را با دامنه‌تان فعال کنید یا گواهی "
+                "معتبر را در /var/lib/pasarguard/certs/ بگذارید و مهاجرت را دوباره اجرا کنید."
+            )
+            warn_ru.append(
+                "Старые https-ссылки обслуживаются с САМОПОДПИСАННЫМ сертификатом. Многие клиенты "
+                "его отклонят — включите Certbot с вашим доменом или положите сертификат в "
+                "/var/lib/pasarguard/certs/ и повторите миграцию."
             )
         if certbot_info.get("attempted") and not certbot_info.get("ok"):
             err = (certbot_info.get("error") or "").strip()
@@ -2328,8 +2387,15 @@ class XuiMigrator(BaseMigrator):
         params: dict,
         land_db: Path,
         target_db: str,
+        *,
+        old_sub_host: str = "",
     ) -> dict:
-        """Write wizard domain/port to .env + settings; optional Certbot (fail-soft)."""
+        """Write wizard domain/port to .env + settings; optional Certbot (fail-soft).
+
+        ``old_sub_host``: domain of the old 3x-ui subscription links. It is added
+        to the Certbot request only when its DNS already points to this server,
+        so the old ``https://`` links get a trusted certificate too.
+        """
         from app.services.subscription_prefix import (
             apply_subscription_prefix_server_db,
             apply_subscription_prefix_sqlite,
@@ -2390,6 +2456,16 @@ class XuiMigrator(BaseMigrator):
                 panel_host = _urlparse(panel_host).hostname or ""
             panel_host = (panel_host or "").split(":")[0].strip().lower().rstrip(".")
             domains = [h for h in (sub_host, panel_host) if h]
+            old_host = (old_sub_host or "").strip().lower().rstrip(".")
+            if old_host and old_host not in domains:
+                if host_points_to_this_server(old_host, also_like=sub_host):
+                    domains.append(old_host)
+                    self.job.log(f"Certbot: adding old 3x-ui subscription domain {old_host}")
+                else:
+                    self.job.log(
+                        f"Certbot: old subscription domain {old_host} does not point to "
+                        "this server yet — not added (would fail the whole request)"
+                    )
             # unique preserve order
             seen: set[str] = set()
             uniq: list[str] = []
@@ -2470,6 +2546,7 @@ class XuiMigrator(BaseMigrator):
         # - x-ui had no sub certs → http://IP:subPort/sub/... → plain HTTP
         # (PG being https://…:8000 must NOT force TLS on the old sub port.)
         want_tls = bool(ssl_wanted)
+        self._redirect_tls_src = "none" if not want_tls else ""
 
         cert_pem, key_pem, tls_src = ("", "", "")
         if want_tls:
@@ -2483,6 +2560,7 @@ class XuiMigrator(BaseMigrator):
             )
             if cert_pem and key_pem:
                 self.job.log(f"pg-redirect TLS material: {tls_src}")
+                self._redirect_tls_src = tls_src
             else:
                 self.job.log(
                     "pg-redirect: old links need HTTPS but no cert found yet — "
@@ -2494,15 +2572,19 @@ class XuiMigrator(BaseMigrator):
                 "listening plain HTTP for old http://sub links"
             )
 
-        ok, err = await install_pg_redirect(
-            self,
-            mapping,
-            listen_port=listen_port,
-            redirect_base=redirect_domain,
-            panel="x-ui",
-            ssl_cert=cert_pem,
-            ssl_key=key_pem,
-        )
+        if want_tls and not (cert_pem and key_pem):
+            # Never install plain HTTP for old https:// links — go to self-signed.
+            ok, err = False, "no TLS certificate available"
+        else:
+            ok, err = await install_pg_redirect(
+                self,
+                mapping,
+                listen_port=listen_port,
+                redirect_base=redirect_domain,
+                panel="x-ui",
+                ssl_cert=cert_pem,
+                ssl_key=key_pem,
+            )
         if ok:
             return True, ""
 
@@ -2525,6 +2607,7 @@ class XuiMigrator(BaseMigrator):
                 )
                 if ok2 or await pg_redirect_is_active(self):
                     self.job.log("pg-redirect active with self-signed TLS")
+                    self._redirect_tls_src = "self-signed"
                     return True, ""
                 err = err2 or err
             else:
