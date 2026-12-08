@@ -1952,6 +1952,13 @@ async function showSuccess(result) {
   if (result?.redirect_installed) {
     details += `<p class="status-inline">${statusIcon('ok')} <span>${t('step6.redirectInstalled')}</span></p>`;
   }
+  const selftestLines = tr(result?.redirect_selftest?.summary, state.lang);
+  if (Array.isArray(selftestLines) && selftestLines.length) {
+    const okIcon = statusIcon(result?.redirect_selftest?.ok ? 'ok' : 'warn');
+    details += selftestLines
+      .map((x) => `<p class="status-inline">${okIcon} <span>${escapeHtmlApp(x)}</span></p>`)
+      .join('');
+  }
   if (result?.certbot_ok) {
     details += `<p class="status-inline">${statusIcon('ok')} <span>${t('step6.certbotOk')}</span></p>`;
   } else if (result?.certbot_attempted) {

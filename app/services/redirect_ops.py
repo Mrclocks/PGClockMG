@@ -867,3 +867,295 @@ PY
     if not ok:
         migrator.job.log(f"pg-redirect healthz probe failed: {(out or '')[-200:]}")
     return ok
+
+
+# ---------------------------------------------------------------------------
+# Self-test: prove old subscription links still reach PasarGuard (read-only).
+# ---------------------------------------------------------------------------
+
+# PasarGuard ``/sub/{token}/{client_type}`` values (ConfigFormat).
+_PG_CLIENT_TYPES = (
+    "links", "links_base64", "xray", "wireguard", "sing_box",
+    "clash", "clash_meta", "outline",
+)
+_SELFTEST_UA = "v2rayNG/1.10.0"
+
+
+def _mask_sub_path(path: str) -> str:
+    """Hide most of the subscription id in logs/UI (``/sub/abcd…``)."""
+    parts = (path or "").rstrip("/").rsplit("/", 1)
+    if len(parts) != 2 or not parts[1]:
+        return path
+    sid = parts[1]
+    return f"{parts[0]}/{sid[:4]}…" if len(sid) > 6 else path
+
+
+def _token_base_path(path: str) -> str:
+    """``/sub/TOKEN/xray`` → ``/sub/TOKEN``; ``/sub/TOKEN`` unchanged."""
+    p = (path or "").rstrip("/")
+    head, _, last = p.rpartition("/")
+    if head and last in _PG_CLIENT_TYPES:
+        return head
+    return p
+
+
+def _http_get(
+    url: str,
+    *,
+    headers: dict | None = None,
+    timeout: float = 8.0,
+    verify: bool = True,
+    connect_host: str | None = None,
+) -> dict:
+    """Single GET without following redirects. Never raises.
+
+    Returns ``{status, headers, body, error, cert_error}``.
+    """
+    import http.client
+    import ssl as _ssl
+    from urllib.parse import urlsplit
+
+    out = {"status": 0, "headers": {}, "body": b"", "error": "", "cert_error": False}
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or "127.0.0.1"
+        https = parts.scheme == "https"
+        port = parts.port or (443 if https else 80)
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        dial = connect_host or host
+        if https:
+            ctx = _ssl.create_default_context()
+            if not verify:
+                ctx.check_hostname = False
+                ctx.verify_mode = _ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(
+                dial, port, timeout=timeout, context=ctx,
+            )
+        else:
+            conn = http.client.HTTPConnection(dial, port, timeout=timeout)
+        hdrs = {"Host": f"{host}:{port}" if parts.port else host, "Connection": "close"}
+        hdrs.update(headers or {})
+        try:
+            conn.request("GET", target, headers=hdrs)
+            resp = conn.getresponse()
+            out["status"] = int(resp.status)
+            out["headers"] = {k.lower(): v for k, v in resp.getheaders()}
+            out["body"] = resp.read(4096)
+        finally:
+            conn.close()
+    except _ssl.SSLCertVerificationError as e:
+        out["error"] = f"certificate not trusted: {e.verify_message or e}"
+        out["cert_error"] = True
+    except Exception as e:  # noqa: BLE001 - report any network failure
+        out["error"] = f"{e.__class__.__name__}: {e}"
+    return out
+
+
+def _panel_get(url: str, *, headers: dict | None = None, timeout: float = 8.0) -> dict:
+    """GET a PasarGuard URL: verified TLS first, then unverified, then via localhost."""
+    res = _http_get(url, headers=headers, timeout=timeout, verify=True)
+    res["cert_trusted"] = None
+    if url.startswith("https://") and res["status"]:
+        res["cert_trusted"] = True
+    if res["cert_error"]:
+        res = dict(_http_get(url, headers=headers, timeout=timeout, verify=False), cert_trusted=False)
+    if not res["status"]:
+        # Public name unreachable from this host (NAT / DNS) — try loopback.
+        local = _http_get(
+            url, headers=headers, timeout=timeout, verify=False, connect_host="127.0.0.1",
+        )
+        if local["status"]:
+            local["cert_trusted"] = res.get("cert_trusted")
+            local["via_localhost"] = True
+            return local
+    return res
+
+
+def _load_mapping_rows(mapping_file: Path) -> list[tuple[str, str]]:
+    """``[(old_path, new_path)]`` from a pg-redirect mapping file (deduped)."""
+    _ensure_pg_redirect_importable()
+    from pg_redirect.mapping import path_only
+
+    data = json.loads(Path(mapping_file).read_text(encoding="utf-8"))
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for _key, entry in (data.get("mappings") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        new = path_only(entry.get("new_subscription_url") or "")
+        olds = [entry.get("old_subscription_url") or ""]
+        extra = entry.get("old_paths")
+        if isinstance(extra, (list, tuple)):
+            olds.extend(str(x) for x in extra if x)
+        for old in olds:
+            if not old:
+                continue
+            op = path_only(old)
+            if op in seen or op == "/" or new == "/":
+                continue
+            seen.add(op)
+            rows.append((op, new))
+    return rows
+
+
+def _pick_sample(rows: list[tuple[str, str]], size: int) -> list[tuple[str, str]]:
+    base = [r for r in rows if _token_base_path(r[1]) == r[1].rstrip("/")]
+    fmt = [r for r in rows if r not in base]
+    if size <= 0:
+        return []
+    picked: list[tuple[str, str]] = []
+    if len(base) <= size:
+        picked = list(base)
+    else:
+        step = len(base) / float(size)
+        picked = [base[int(i * step)] for i in range(size)]
+    if fmt:
+        picked.append(fmt[0])  # one JSON/Clash row proves the format route too
+    return picked
+
+
+def run_redirect_selftest(
+    mapping_file: Path,
+    *,
+    listen_port: int,
+    ssl_on: bool,
+    sample_size: int = 12,
+    wait_panel_sec: float = 90.0,
+    budget_sec: float = 150.0,
+    request_timeout: float = 8.0,
+) -> dict:
+    """Request old links on the local redirect port and follow them to PasarGuard.
+
+    Read-only: issues GET requests only. Never raises.
+    """
+    import time
+
+    result: dict = {
+        "ran": False, "ok": False, "mapped": 0, "format_rows": 0, "sampled": 0,
+        "redirect_ok": 0, "panel_ok": 0, "failures": [], "browser_page": None,
+        "panel_cert_trusted": None, "error": "",
+    }
+    try:
+        rows = _load_mapping_rows(Path(mapping_file))
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"mapping unreadable: {e}"
+        return result
+    result["ran"] = True
+    result["format_rows"] = sum(
+        1 for r in rows if _token_base_path(r[1]) != r[1].rstrip("/")
+    )
+    result["mapped"] = len(rows) - result["format_rows"]
+    if not rows:
+        result["error"] = "mapping is empty"
+        return result
+
+    scheme = "https" if ssl_on else "http"
+    redirect_root = f"{scheme}://127.0.0.1:{int(listen_port)}"
+    sample = _pick_sample(rows, sample_size)
+    started = time.monotonic()
+    browser_checked = False
+
+    for idx, (old, new) in enumerate(sample):
+        if time.monotonic() - started > budget_sec:
+            break
+        result["sampled"] += 1
+        masked = _mask_sub_path(old)
+        red = _http_get(redirect_root + old, timeout=request_timeout, verify=False)
+        location = (red["headers"] or {}).get("location", "")
+        if red["status"] not in (301, 302, 307, 308) or not location:
+            reason = red["error"] or f"redirect HTTP {red['status'] or 'no response'}"
+            result["failures"].append({"path": masked, "reason": reason})
+            continue
+        from urllib.parse import urlsplit
+
+        loc = urlsplit(location)
+        if (loc.path or "").rstrip("/") != new.rstrip("/"):
+            result["failures"].append({"path": masked, "reason": "redirect target mismatch"})
+            continue
+        result["redirect_ok"] += 1
+
+        origin = f"{loc.scheme}://{loc.netloc}"
+        base = origin + _token_base_path(loc.path)
+        deadline = started + wait_panel_sec if idx == 0 else 0.0
+        while True:
+            res = _panel_get(base + "/info", timeout=request_timeout)
+            if res["status"] == 404:
+                # Older panels without /info: fetch the subscription itself.
+                res = _panel_get(
+                    base, headers={"User-Agent": _SELFTEST_UA}, timeout=request_timeout,
+                )
+            retry = (not res["status"] or res["status"] >= 500)
+            if not retry or time.monotonic() >= deadline:
+                break
+            time.sleep(3)
+        if res.get("cert_trusted") is not None and result["panel_cert_trusted"] is not False:
+            result["panel_cert_trusted"] = bool(res["cert_trusted"])
+        if res["status"] == 200:
+            result["panel_ok"] += 1
+        else:
+            reason = res["error"] or f"panel HTTP {res['status']}"
+            result["failures"].append({"path": masked, "reason": reason})
+            continue
+
+        if not browser_checked:
+            browser_checked = True
+            page = _panel_get(
+                base, headers={"Accept": "text/html,application/xhtml+xml"},
+                timeout=request_timeout,
+            )
+            ctype = (page["headers"] or {}).get("content-type", "")
+            result["browser_page"] = bool(page["status"] == 200 and "html" in ctype.lower())
+
+    result["ok"] = bool(
+        result["sampled"]
+        and not result["failures"]
+        and result["panel_ok"] == result["sampled"]
+    )
+    return result
+
+
+def selftest_messages(result: dict, *, source_clients: int | None = None) -> dict:
+    """Human summary + warnings (en/fa/ru) for a self-test result."""
+    summary = {"en": [], "fa": [], "ru": []}
+    warns = {"en": [], "fa": [], "ru": []}
+    if not result or not result.get("ran"):
+        err = (result or {}).get("error") or "not run"
+        warns["en"].append(f"Old-link self-test did not run ({err}).")
+        warns["fa"].append(f"تست خودکار لینک‌های قدیمی اجرا نشد ({err}).")
+        warns["ru"].append(f"Самопроверка старых ссылок не выполнена ({err}).")
+        return {"summary": summary, "warnings": warns}
+
+    mapped = int(result.get("mapped") or 0)
+    sampled = int(result.get("sampled") or 0)
+    ok = int(result.get("panel_ok") or 0)
+    summary["en"].append(f"Old-link self-test: {ok}/{sampled} sampled links reach PasarGuard ({mapped} links mapped).")
+    summary["fa"].append(f"تست خودکار لینک‌های قدیمی: {ok} از {sampled} لینک نمونه سالم به پاسارگارد می‌رسند ({mapped} لینک ثبت شده).")
+    summary["ru"].append(f"Самопроверка: {ok}/{sampled} проверенных старых ссылок доходят до PasarGuard (всего {mapped}).")
+    fmt = int(result.get("format_rows") or 0)
+    if fmt:
+        summary["en"].append(f"JSON/Clash old links also mapped: {fmt}.")
+        summary["fa"].append(f"لینک‌های JSON/Clash قدیمی هم ثبت شدند: {fmt}.")
+        summary["ru"].append(f"Также перенесены JSON/Clash ссылки: {fmt}.")
+    if result.get("browser_page"):
+        summary["en"].append("Opening an old link in a browser shows the PasarGuard subscription page with the new link.")
+        summary["fa"].append("باز کردن لینک قدیمی در مرورگر، صفحه‌ی ساب پاسارگارد را با لینک جدید نشان می‌دهد.")
+        summary["ru"].append("Старая ссылка в браузере открывает страницу подписки PasarGuard с новой ссылкой.")
+
+    if source_clients and mapped < int(source_clients):
+        miss = int(source_clients) - mapped
+        warns["en"].append(f"{miss} of {source_clients} 3x-ui clients have no old-link mapping (no subId in 3x-ui).")
+        warns["fa"].append(f"{miss} از {source_clients} کلاینت 3x-ui لینک قدیمی ثبت‌شده ندارند (subId در 3x-ui نداشتند).")
+        warns["ru"].append(f"У {miss} из {source_clients} клиентов 3x-ui нет старой ссылки (нет subId).")
+    failures = result.get("failures") or []
+    if failures:
+        detail = "; ".join(f"{f.get('path')}: {f.get('reason')}" for f in failures[:4])
+        warns["en"].append(f"Old-link self-test: {len(failures)} sampled link(s) failed — {detail}")
+        warns["fa"].append(f"تست خودکار: {len(failures)} لینک نمونه کار نکرد — {detail}")
+        warns["ru"].append(f"Самопроверка: {len(failures)} ссылок не работают — {detail}")
+    if result.get("panel_cert_trusted") is False:
+        warns["en"].append("PasarGuard HTTPS certificate is not trusted (self-signed or wrong domain) — many clients will refuse the redirected link.")
+        warns["fa"].append("گواهی HTTPS پاسارگارد معتبر نیست (self-signed یا دامنه‌ی اشتباه) — بسیاری از کلاینت‌ها لینک ریدایرکت‌شده را رد می‌کنند.")
+        warns["ru"].append("HTTPS-сертификат PasarGuard не доверенный — многие клиенты отклонят перенаправленную ссылку.")
+    return {"summary": summary, "warnings": warns}

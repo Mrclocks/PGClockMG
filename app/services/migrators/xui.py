@@ -2209,6 +2209,15 @@ class XuiMigrator(BaseMigrator):
                 work_dir=work_dir,
             )
 
+        selftest: dict | None = None
+        selftest_msgs: dict = {"summary": {}, "warnings": {}}
+        if redirect_installed and mapping_file.exists():
+            self.job.set_progress(98, "تست خودکار لینک‌های قدیمی...")
+            selftest, selftest_msgs = await self._selftest_old_links(
+                mapping_file,
+                listen_port=redirect_port,
+            )
+
         self.job.set_progress(100, "3x-ui migration complete!")
         redir_scheme = "https" if (
             certbot_info.get("ok")
@@ -2256,6 +2265,9 @@ class XuiMigrator(BaseMigrator):
                 + (f"Детали: {err}" if err else ""),
             )
 
+        for lang, bucket in (("en", warn_en), ("fa", warn_fa), ("ru", warn_ru)):
+            bucket.extend((selftest_msgs.get("warnings") or {}).get(lang) or [])
+
         guide_domains = list(certbot_info.get("domains") or [])
         from app.services.subscription_prefix import manual_cert_guide
         from app.services.pg_restore import build_transfer_summary
@@ -2293,6 +2305,10 @@ class XuiMigrator(BaseMigrator):
                 None if admin_info.get("created") else admin_info.get("reason")
             ),
             "hosts_seeded": int(hosts_info.get("seeded") or 0),
+            "redirect_selftest": (
+                dict(selftest, summary=selftest_msgs.get("summary") or {})
+                if selftest else None
+            ),
             "certbot_attempted": bool(certbot_info.get("attempted")),
             "certbot_ok": bool(certbot_info.get("ok")),
             "certbot_manual_guide": {
@@ -2527,6 +2543,44 @@ class XuiMigrator(BaseMigrator):
             "(common: port still busy, python3/systemd missing, or package not bundled)"
         )
         return False, err or "pg-redirect install failed"
+
+    async def _selftest_old_links(
+        self,
+        mapping_file: Path,
+        *,
+        listen_port: int,
+    ) -> tuple[dict | None, dict]:
+        """Run the read-only old-link self-test; never raises."""
+        from app.services.redirect_ops import (
+            CONFIG_DIR,
+            run_redirect_selftest,
+            selftest_messages,
+        )
+
+        try:
+            ssl_on = False
+            cfg_path = Path(CONFIG_DIR) / "config.json"
+            if cfg_path.is_file():
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                ssl_on = bool((cfg.get("ssl") or {}).get("enabled"))
+                listen_port = int(cfg.get("port") or listen_port)
+            result = await asyncio.to_thread(
+                run_redirect_selftest,
+                Path(CONFIG_DIR) / "mapping.json"
+                if (Path(CONFIG_DIR) / "mapping.json").is_file() else mapping_file,
+                listen_port=int(listen_port),
+                ssl_on=ssl_on,
+            )
+        except Exception as e:  # noqa: BLE001
+            result = {"ran": False, "error": str(e)}
+        msgs = selftest_messages(
+            result, source_clients=getattr(self, "_xui_source_clients", None),
+        )
+        for line in (msgs.get("summary") or {}).get("en") or []:
+            self.job.log(line)
+        for line in (msgs.get("warnings") or {}).get("en") or []:
+            self.job.log(f"WARNING: {line}")
+        return result, msgs
 
     def _abort_if_post_convert_gaps(self, stats: dict | None) -> None:
         """Refuse success when convert to server DB dropped inbounds/core_configs."""
