@@ -1081,8 +1081,9 @@ def run_redirect_selftest(
     sample = _pick_sample(rows, sample_size)
     started = time.monotonic()
     browser_checked = False
+    panel_waited = False  # wait for a just-restarted panel once, on the first panel probe
 
-    for idx, (old, new) in enumerate(sample):
+    for old, new in sample:
         if time.monotonic() - started > budget_sec:
             break
         result["sampled"] += 1
@@ -1103,7 +1104,8 @@ def run_redirect_selftest(
 
         origin = f"{loc.scheme}://{loc.netloc}"
         base = origin + _token_base_path(loc.path)
-        deadline = started + wait_panel_sec if idx == 0 else 0.0
+        deadline = 0.0 if panel_waited else time.monotonic() + wait_panel_sec
+        panel_waited = True
         while True:
             res = _panel_get(base + "/info", timeout=request_timeout)
             if res["status"] == 404:
@@ -1246,23 +1248,60 @@ def _live_pg_redirect_ports(config_dir: str | Path = CONFIG_DIR) -> list[int]:
         return []
 
 
+def _port_busy_local(port: int) -> bool:
+    """True when a TCP listener already holds ``port`` on this host.
+
+    Direct bind test — does not depend on ``ss``/``lsof`` (old ``ss`` builds
+    lack ``-H`` and would make a busy port look free). ``SO_REUSEADDR`` keeps
+    TIME_WAIT leftovers from counting as busy; a real listener still blocks
+    the bind. Anything unexpected (e.g. no permission) counts as busy, so we
+    never kill an unknown program.
+    """
+    import errno
+    import socket
+
+    for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue  # e.g. IPv6 disabled
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                try:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            sock.bind((addr, int(port)))
+        except OSError as e:
+            if family == socket.AF_INET6 and e.errno in (
+                errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT,
+            ):
+                continue
+            return True
+        finally:
+            sock.close()
+    return False
+
+
 async def _foreign_port_holders(migrator, ports: list[int]) -> dict[int, str]:
-    """Ports held by something other than pg-redirect → short ``ss`` line."""
+    """Ports held by something other than pg-redirect → short description."""
     ours: set[int] = set()
     if await pg_redirect_is_active(migrator):
         # Ports the running pg-redirect already listens on: reinstall only restarts it.
         ours = set(_live_pg_redirect_ports())
     busy: dict[int, str] = {}
     for port in ports:
-        if int(port) in ours:
+        if int(port) in ours or not _port_busy_local(int(port)):
             continue
+        # Busy: describe the holder for the message (best effort, no -H flag).
         _ok, out = await migrator._run_cmd(
-            ["bash", "-c", f"timeout 5 ss -lntpH 'sport = :{int(port)}' 2>/dev/null || true"],
+            ["bash", "-c",
+             f"timeout 5 ss -lntp 2>/dev/null | grep -E ':{int(port)}\\b' | head -1 || true"],
             timeout=15,
         )
         line = (out or "").strip()
-        if line:
-            busy[int(port)] = line.splitlines()[0][:200]
+        busy[int(port)] = (line.splitlines()[0][:200] if line else "in use")
     return busy
 
 

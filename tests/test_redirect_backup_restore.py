@@ -8,6 +8,8 @@ from pathlib import Path
 
 import app.services.redirect_ops as ro
 
+_REAL_PORT_BUSY = ro._port_busy_local  # before the autouse fake patches it
+
 
 class _Job:
     def __init__(self):
@@ -34,12 +36,30 @@ class _Mig:
         self.cmds.append(text)
         if "systemctl is-active" in text:
             return True, "active" if self.active else "inactive"
-        if "ss -lntpH" in text:
+        if "ss -lntp" in text:
             for port, line in self.busy.items():
-                if f"sport = :{port}'" in text:
+                if f":{port}\\b" in text:
                     return True, line
             return True, ""
         return True, ""
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _bind_follows_fake(monkeypatch):
+    """Route the real bind test through the fake migrator's busy map."""
+    state = {"busy": set()}
+    orig_init = _Mig.__init__
+
+    def init(self, *a, **k):
+        orig_init(self, *a, **k)
+        state["busy"] = set(self.busy)
+
+    monkeypatch.setattr(_Mig, "__init__", init)
+    monkeypatch.setattr(ro, "_port_busy_local", lambda p: p in state["busy"])
+    yield
 
 
 def _cfg(port=2096, extra=None, ssl=False) -> dict:
@@ -188,3 +208,19 @@ def test_install_no_stop_competing_never_touches_other_services(tmp_path):
 
 def test_unit_restarts_always():
     assert "Restart=always" in ro._systemd_unit()
+
+
+def test_port_busy_local_real_socket():
+    import socket
+
+    _port_busy_local = _REAL_PORT_BUSY
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        assert _port_busy_local(port) is True
+    finally:
+        srv.close()
+    assert _port_busy_local(port) is False
