@@ -1237,6 +1237,46 @@ def sanitize_core_configs_encryption(pg_db: Path) -> dict:
         conn.close()
 
 
+def xui_external_proxies(stream: dict | None) -> list[dict]:
+    """3x-ui ``stream_settings.externalProxy`` → ``[{dest, port, remark, force_tls}]``.
+
+    3x-ui puts these addresses (CDN / other domains / other ports) into share
+    links instead of the server address — one link per entry.
+    """
+    raw = (stream or {}).get("externalProxy") if isinstance(stream, dict) else None
+    out: list[dict] = []
+    if not isinstance(raw, list):
+        return out
+    for ep in raw:
+        if not isinstance(ep, dict):
+            continue
+        dest = str(ep.get("dest") or "").strip()
+        if not dest:
+            continue
+        try:
+            port = int(ep.get("port") or 0) or None
+        except (TypeError, ValueError):
+            port = None
+        if port is not None and not (1 <= port <= 65535):
+            port = None
+        out.append({
+            "dest": dest,
+            "port": port,
+            "remark": str(ep.get("remark") or "").strip(),
+            "force_tls": str(ep.get("forceTls") or "same").strip().lower(),
+        })
+    return out
+
+
+def _overlay_for_external_proxy(base: dict, force_tls: str) -> dict:
+    overlay = dict(base)
+    if force_tls == "tls":
+        overlay["security"] = "tls"
+    elif force_tls == "none":
+        overlay.update({"security": "none", "sni": None, "alpn": None, "fingerprint": "none"})
+    return overlay
+
+
 def seed_hosts_from_xui_inbounds(
     pg_db: Path,
     xui_db: Path,
@@ -1386,22 +1426,43 @@ def seed_hosts_from_xui_inbounds(
                 overlay=overlay,
             )
 
-        # 2) Fallback: one host per inbound from stream_settings
+        # 2) Fallback: one host per inbound from stream_settings — or, when the
+        #    inbound has External Proxy entries, one host per entry (same
+        #    address/port/TLS that 3x-ui put into the users' share links).
+        from_external = 0
         if inserted == 0:
             for meta in inbound_meta.values():
-                _insert_host(
-                    remark=meta["remark"],
-                    inbound_tag=meta["tag"],
-                    port=meta["port"],
-                    addr=address,
-                    overlay=_host_overlay_from_stream(meta["stream"]),
-                )
+                base_overlay = _host_overlay_from_stream(meta["stream"])
+                eps = xui_external_proxies(meta["stream"])
+                if not eps:
+                    _insert_host(
+                        remark=meta["remark"],
+                        inbound_tag=meta["tag"],
+                        port=meta["port"],
+                        addr=address,
+                        overlay=base_overlay,
+                    )
+                    continue
+                for ep in eps:
+                    before = inserted
+                    _insert_host(
+                        remark=(
+                            f"{meta['remark']} {ep['remark']}".strip()
+                            if ep["remark"] else meta["remark"]
+                        ),
+                        inbound_tag=meta["tag"],
+                        port=ep["port"] or meta["port"],
+                        addr=ep["dest"],
+                        overlay=_overlay_for_external_proxy(base_overlay, ep["force_tls"]),
+                    )
+                    from_external += inserted - before
 
         conn.commit()
         return {
             "seeded": inserted,
             "address": address,
             "from_xui_hosts": bool(xui_hosts) and inserted > 0,
+            "from_external_proxy": from_external,
         }
     finally:
         conn.close()
@@ -2129,7 +2190,8 @@ class XuiMigrator(BaseMigrator):
             self.job.log(
                 f"Seeded {hosts_info.get('seeded')} PasarGuard host(s) "
                 f"address={hosts_info.get('address')} "
-                f"(from_xui_hosts={hosts_info.get('from_xui_hosts')})"
+                f"(from_xui_hosts={hosts_info.get('from_xui_hosts')}, "
+                f"from_external_proxy={hosts_info.get('from_external_proxy', 0)})"
             )
         else:
             self.job.log(
