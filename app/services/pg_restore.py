@@ -6630,7 +6630,19 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
             else:
                 raise
 
+        # Old subscription links (pg-redirect) — reinstall + enable automatically.
+        redirect_restore: dict = {}
+        try:
+            from app.services.redirect_ops import restore_pg_redirect_from_backup
+
+            job.set_progress(97, "Restoring old subscription links (pg-redirect)...")
+            redirect_restore = await restore_pg_redirect_from_backup(mini, root, work)
+        except Exception as e:  # never fail a verified restore here
+            job.log(f"pg-redirect restore note: {e}")
+
         access = get_panel_access_info()
+        if redirect_restore.get("present"):
+            access["redirect_restore"] = redirect_restore
         access["nodes_disabled"] = bool(params.get("disable_nodes_after_restore"))
         access["restored"] = True
         access["backup_db"] = backup_db
@@ -8303,6 +8315,7 @@ async def _restore_data_files(job: MigrationJob, root: Path) -> None:
         ".env", "db_backup.sql", "db_backup_filtered.sql", "db.sqlite3",
         "docker-compose.yml", "pg_dump", "certs", "templates", "var", "opt",
         "xray_config.json",
+        "pg-redirect",  # restored as a service, never copied into /opt/pasarguard
     }
     for item in root.iterdir():
         if item.name in skip_names or item.name.startswith("pasarguard_"):

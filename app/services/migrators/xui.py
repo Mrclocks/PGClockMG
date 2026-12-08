@@ -1237,6 +1237,46 @@ def sanitize_core_configs_encryption(pg_db: Path) -> dict:
         conn.close()
 
 
+def xui_external_proxies(stream: dict | None) -> list[dict]:
+    """3x-ui ``stream_settings.externalProxy`` → ``[{dest, port, remark, force_tls}]``.
+
+    3x-ui puts these addresses (CDN / other domains / other ports) into share
+    links instead of the server address — one link per entry.
+    """
+    raw = (stream or {}).get("externalProxy") if isinstance(stream, dict) else None
+    out: list[dict] = []
+    if not isinstance(raw, list):
+        return out
+    for ep in raw:
+        if not isinstance(ep, dict):
+            continue
+        dest = str(ep.get("dest") or "").strip()
+        if not dest:
+            continue
+        try:
+            port = int(ep.get("port") or 0) or None
+        except (TypeError, ValueError):
+            port = None
+        if port is not None and not (1 <= port <= 65535):
+            port = None
+        out.append({
+            "dest": dest,
+            "port": port,
+            "remark": str(ep.get("remark") or "").strip(),
+            "force_tls": str(ep.get("forceTls") or "same").strip().lower(),
+        })
+    return out
+
+
+def _overlay_for_external_proxy(base: dict, force_tls: str) -> dict:
+    overlay = dict(base)
+    if force_tls == "tls":
+        overlay["security"] = "tls"
+    elif force_tls == "none":
+        overlay.update({"security": "none", "sni": None, "alpn": None, "fingerprint": "none"})
+    return overlay
+
+
 def seed_hosts_from_xui_inbounds(
     pg_db: Path,
     xui_db: Path,
@@ -1386,22 +1426,43 @@ def seed_hosts_from_xui_inbounds(
                 overlay=overlay,
             )
 
-        # 2) Fallback: one host per inbound from stream_settings
+        # 2) Fallback: one host per inbound from stream_settings — or, when the
+        #    inbound has External Proxy entries, one host per entry (same
+        #    address/port/TLS that 3x-ui put into the users' share links).
+        from_external = 0
         if inserted == 0:
             for meta in inbound_meta.values():
-                _insert_host(
-                    remark=meta["remark"],
-                    inbound_tag=meta["tag"],
-                    port=meta["port"],
-                    addr=address,
-                    overlay=_host_overlay_from_stream(meta["stream"]),
-                )
+                base_overlay = _host_overlay_from_stream(meta["stream"])
+                eps = xui_external_proxies(meta["stream"])
+                if not eps:
+                    _insert_host(
+                        remark=meta["remark"],
+                        inbound_tag=meta["tag"],
+                        port=meta["port"],
+                        addr=address,
+                        overlay=base_overlay,
+                    )
+                    continue
+                for ep in eps:
+                    before = inserted
+                    _insert_host(
+                        remark=(
+                            f"{meta['remark']} {ep['remark']}".strip()
+                            if ep["remark"] else meta["remark"]
+                        ),
+                        inbound_tag=meta["tag"],
+                        port=ep["port"] or meta["port"],
+                        addr=ep["dest"],
+                        overlay=_overlay_for_external_proxy(base_overlay, ep["force_tls"]),
+                    )
+                    from_external += inserted - before
 
         conn.commit()
         return {
             "seeded": inserted,
             "address": address,
             "from_xui_hosts": bool(xui_hosts) and inserted > 0,
+            "from_external_proxy": from_external,
         }
     finally:
         conn.close()
@@ -1764,6 +1825,116 @@ def read_xui_subscription_listen(xui_db: Path) -> dict:
     return out
 
 
+# Extra 3x-ui subscription formats served on the same sub port, mapped to the
+# PasarGuard ``/sub/{token}/{client_type}`` route (ConfigFormat values).
+# (format key, enable setting keys, path setting keys, default path, PG client_type)
+_XUI_EXTRA_SUB_FORMATS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], str, str], ...] = (
+    ("json", ("subJsonEnable",), ("subJsonPath", "sub_json_path"), "json", "xray"),
+    ("clash", ("subClashEnable",), ("subClashPath", "sub_clash_path"), "clash", "clash_meta"),
+)
+
+
+def _clean_sub_path(raw: str) -> str:
+    return (raw or "").strip().strip("/")
+
+
+def read_xui_extra_subscription_paths(xui_db: Path, main_path: str = "sub") -> dict[str, dict]:
+    """Return extra 3x-ui subscription formats (JSON / Clash) the panel served.
+
+    A format is included when its path setting exists or its enable flag is
+    ``true``. Explicitly disabled formats with no stored path are skipped.
+    Result: ``{"json": {"path": "json", "client_type": "xray"}, ...}``.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{Path(xui_db).as_posix()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+
+    settings = {str(k): ("" if v is None else str(v)) for k, v in rows}
+    main = _clean_sub_path(main_path) or "sub"
+    out: dict[str, dict] = {}
+    used = {main}
+    for fmt, enable_keys, path_keys, default_path, client_type in _XUI_EXTRA_SUB_FORMATS:
+        enabled = any(
+            settings.get(k, "").strip().lower() in ("true", "1", "yes", "on")
+            for k in enable_keys
+        )
+        path = ""
+        for k in path_keys:
+            if _clean_sub_path(settings.get(k, "")):
+                path = _clean_sub_path(settings[k])
+                break
+        if not path and enabled:
+            path = default_path
+        if not path or path in used:
+            continue
+        used.add(path)
+        out[fmt] = {"path": path, "client_type": client_type}
+    return out
+
+
+def add_format_subscription_mappings(
+    mapping_path: Path,
+    *,
+    main_path: str,
+    extra_paths: dict[str, dict],
+) -> dict:
+    """Add redirect rows for 3x-ui JSON/Clash links next to the ``/sub/`` rows.
+
+    For every existing ``/{main_path}/{subId}`` → ``/sub/{token}`` row, add
+    ``/{json_path}/{subId}`` → ``/sub/{token}/xray`` (and Clash → ``clash_meta``).
+    Existing rows are never modified; re-running is idempotent.
+    """
+    path = Path(mapping_path)
+    if not path.is_file() or not extra_paths:
+        return {"added": 0}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mappings = data.get("mappings")
+    if not isinstance(mappings, dict):
+        return {"added": 0}
+
+    main = _clean_sub_path(main_path) or "sub"
+    prefix = f"/{main}/"
+    added = 0
+    for key, entry in list(mappings.items()):
+        if not isinstance(entry, dict) or "#fmt:" in str(key):
+            continue
+        old = _subscription_path_only(entry.get("old_subscription_url") or "").rstrip("/")
+        if not old.startswith(prefix):
+            continue
+        sub_id = old[len(prefix):]
+        if not sub_id or "/" in sub_id:
+            continue
+        new_path = _subscription_path_only(entry.get("new_subscription_url") or "").rstrip("/")
+        if not new_path or new_path == "/":
+            continue
+        for fmt, info in extra_paths.items():
+            fmt_path = _clean_sub_path(info.get("path") or "")
+            client_type = (info.get("client_type") or "").strip()
+            if not fmt_path or not client_type:
+                continue
+            fmt_key = f"{key}#fmt:{fmt}"
+            if fmt_key in mappings:
+                continue
+            row = {
+                "old_subscription_url": f"/{fmt_path}/{sub_id}",
+                "new_subscription_url": f"{new_path}/{client_type}",
+                "format": fmt,
+            }
+            if entry.get("user_id") is not None:
+                row["user_id"] = entry.get("user_id")
+            mappings[fmt_key] = row
+            added += 1
+
+    if added:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"added": added, "formats": sorted(extra_paths)}
+
+
 def detect_public_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1773,6 +1944,46 @@ def detect_public_ip() -> str:
         return ip or "127.0.0.1"
     except Exception:
         return "127.0.0.1"
+
+
+def xui_sub_hostname(listen: dict | None) -> str:
+    """Hostname of old 3x-ui subscription links (``subURI`` / ``subDomain``), if any."""
+    raw = str((listen or {}).get("domain") or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urlparse(raw).hostname or ""
+    host = raw.split("/")[0].split(":")[0].strip().lower().rstrip(".")
+    if not host or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host) or "." not in host:
+        return ""
+    return host
+
+
+def _resolve_ipv4(host: str) -> set[str]:
+    try:
+        return {
+            info[4][0]
+            for info in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        }
+    except (OSError, UnicodeError):
+        return set()
+
+
+def host_points_to_this_server(host: str, *, also_like: str = "") -> bool:
+    """True when ``host`` resolves to this server (or to the same IP as ``also_like``).
+
+    Used before adding an extra name to Certbot: a name that does not point
+    here would make the whole multi-domain request fail.
+    """
+    ips = _resolve_ipv4(host)
+    if not ips:
+        return False
+    if detect_public_ip() in ips:
+        return True
+    if also_like:
+        ref = _resolve_ipv4(also_like)
+        return bool(ref and ips & ref)
+    return False
 
 
 def pasarguard_subscription_base_url(env_text: str | None = None) -> str:
@@ -1979,7 +2190,8 @@ class XuiMigrator(BaseMigrator):
             self.job.log(
                 f"Seeded {hosts_info.get('seeded')} PasarGuard host(s) "
                 f"address={hosts_info.get('address')} "
-                f"(from_xui_hosts={hosts_info.get('from_xui_hosts')})"
+                f"(from_xui_hosts={hosts_info.get('from_xui_hosts')}, "
+                f"from_external_proxy={hosts_info.get('from_external_proxy', 0)})"
             )
         else:
             self.job.log(
@@ -2046,6 +2258,27 @@ class XuiMigrator(BaseMigrator):
                     f"Enriched subscription mapping from clients/subId: "
                     f"added={enrich.get('added')} total={enrich.get('mapped_total')}"
                 )
+            # JSON / Clash subscription links (same sub port, different path)
+            try:
+                extra_paths = read_xui_extra_subscription_paths(
+                    input_db, xui_listen["path"],
+                )
+                if extra_paths:
+                    fmt_info = add_format_subscription_mappings(
+                        mapping_file,
+                        main_path=xui_listen["path"],
+                        extra_paths=extra_paths,
+                    )
+                    self.job.log(
+                        "Added JSON/Clash subscription redirects: "
+                        + ", ".join(
+                            f"/{v['path']}/ → {v['client_type']}"
+                            for v in extra_paths.values()
+                        )
+                        + f" ({fmt_info.get('added', 0)} rows)"
+                    )
+            except Exception as e:  # never block migration on extra formats
+                self.job.log(f"JSON/Clash redirect mapping skipped: {e}")
 
         if target_db != "sqlite":
             self.job.set_progress(88, f"Two-phase: SQLite → {target_db}...")
@@ -2054,7 +2287,9 @@ class XuiMigrator(BaseMigrator):
             )
 
         # Public subscription base (wizard fields → .env + settings). Fail-soft.
-        pub = self._apply_redirect_public_base(params, land_db, target_db)
+        pub = self._apply_redirect_public_base(
+            params, land_db, target_db, old_sub_host=xui_sub_hostname(xui_listen),
+        )
         redirect_domain = pub["base"]
         certbot_info = pub.get("certbot") or {}
 
@@ -2076,6 +2311,15 @@ class XuiMigrator(BaseMigrator):
                 ssl_key="",
                 ssl_wanted=bool(xui_listen.get("ssl_wanted")),
                 work_dir=work_dir,
+            )
+
+        selftest: dict | None = None
+        selftest_msgs: dict = {"summary": {}, "warnings": {}}
+        if redirect_installed and mapping_file.exists():
+            self.job.set_progress(98, "تست خودکار لینک‌های قدیمی...")
+            selftest, selftest_msgs = await self._selftest_old_links(
+                mapping_file,
+                listen_port=redirect_port,
             )
 
         self.job.set_progress(100, "3x-ui migration complete!")
@@ -2105,6 +2349,23 @@ class XuiMigrator(BaseMigrator):
                 "pg-redirect не установился — старые /sub не работают (пользователи уже перенесены). "
                 + (f"Причина: {detail}" if detail else "Часто порт занят или нет python3/systemd."),
             )
+        if redirect_installed and getattr(self, "_redirect_tls_src", "") == "self-signed":
+            warn_en.append(
+                "Old https:// subscription links are served with a SELF-SIGNED certificate "
+                "(no valid certificate was found). Many clients refuse it — enable Certbot "
+                "with your domain, or put a valid certificate under /var/lib/pasarguard/certs/ "
+                "and run the migration again."
+            )
+            warn_fa.append(
+                "لینک‌های قدیمی https با گواهی SELF-SIGNED سرو می‌شوند (گواهی معتبری پیدا نشد). "
+                "بسیاری از کلاینت‌ها آن را رد می‌کنند — Certbot را با دامنه‌تان فعال کنید یا گواهی "
+                "معتبر را در /var/lib/pasarguard/certs/ بگذارید و مهاجرت را دوباره اجرا کنید."
+            )
+            warn_ru.append(
+                "Старые https-ссылки обслуживаются с САМОПОДПИСАННЫМ сертификатом. Многие клиенты "
+                "его отклонят — включите Certbot с вашим доменом или положите сертификат в "
+                "/var/lib/pasarguard/certs/ и повторите миграцию."
+            )
         if certbot_info.get("attempted") and not certbot_info.get("ok"):
             err = (certbot_info.get("error") or "").strip()
             if len(err) > 200:
@@ -2124,6 +2385,9 @@ class XuiMigrator(BaseMigrator):
                 "/var/lib/pasarguard/certs/. "
                 + (f"Детали: {err}" if err else ""),
             )
+
+        for lang, bucket in (("en", warn_en), ("fa", warn_fa), ("ru", warn_ru)):
+            bucket.extend((selftest_msgs.get("warnings") or {}).get(lang) or [])
 
         guide_domains = list(certbot_info.get("domains") or [])
         from app.services.subscription_prefix import manual_cert_guide
@@ -2162,6 +2426,10 @@ class XuiMigrator(BaseMigrator):
                 None if admin_info.get("created") else admin_info.get("reason")
             ),
             "hosts_seeded": int(hosts_info.get("seeded") or 0),
+            "redirect_selftest": (
+                dict(selftest, summary=selftest_msgs.get("summary") or {})
+                if selftest else None
+            ),
             "certbot_attempted": bool(certbot_info.get("attempted")),
             "certbot_ok": bool(certbot_info.get("ok")),
             "certbot_manual_guide": {
@@ -2181,8 +2449,15 @@ class XuiMigrator(BaseMigrator):
         params: dict,
         land_db: Path,
         target_db: str,
+        *,
+        old_sub_host: str = "",
     ) -> dict:
-        """Write wizard domain/port to .env + settings; optional Certbot (fail-soft)."""
+        """Write wizard domain/port to .env + settings; optional Certbot (fail-soft).
+
+        ``old_sub_host``: domain of the old 3x-ui subscription links. It is added
+        to the Certbot request only when its DNS already points to this server,
+        so the old ``https://`` links get a trusted certificate too.
+        """
         from app.services.subscription_prefix import (
             apply_subscription_prefix_server_db,
             apply_subscription_prefix_sqlite,
@@ -2243,6 +2518,16 @@ class XuiMigrator(BaseMigrator):
                 panel_host = _urlparse(panel_host).hostname or ""
             panel_host = (panel_host or "").split(":")[0].strip().lower().rstrip(".")
             domains = [h for h in (sub_host, panel_host) if h]
+            old_host = (old_sub_host or "").strip().lower().rstrip(".")
+            if old_host and old_host not in domains:
+                if host_points_to_this_server(old_host, also_like=sub_host):
+                    domains.append(old_host)
+                    self.job.log(f"Certbot: adding old 3x-ui subscription domain {old_host}")
+                else:
+                    self.job.log(
+                        f"Certbot: old subscription domain {old_host} does not point to "
+                        "this server yet — not added (would fail the whole request)"
+                    )
             # unique preserve order
             seen: set[str] = set()
             uniq: list[str] = []
@@ -2323,6 +2608,7 @@ class XuiMigrator(BaseMigrator):
         # - x-ui had no sub certs → http://IP:subPort/sub/... → plain HTTP
         # (PG being https://…:8000 must NOT force TLS on the old sub port.)
         want_tls = bool(ssl_wanted)
+        self._redirect_tls_src = "none" if not want_tls else ""
 
         cert_pem, key_pem, tls_src = ("", "", "")
         if want_tls:
@@ -2336,6 +2622,7 @@ class XuiMigrator(BaseMigrator):
             )
             if cert_pem and key_pem:
                 self.job.log(f"pg-redirect TLS material: {tls_src}")
+                self._redirect_tls_src = tls_src
             else:
                 self.job.log(
                     "pg-redirect: old links need HTTPS but no cert found yet — "
@@ -2347,15 +2634,19 @@ class XuiMigrator(BaseMigrator):
                 "listening plain HTTP for old http://sub links"
             )
 
-        ok, err = await install_pg_redirect(
-            self,
-            mapping,
-            listen_port=listen_port,
-            redirect_base=redirect_domain,
-            panel="x-ui",
-            ssl_cert=cert_pem,
-            ssl_key=key_pem,
-        )
+        if want_tls and not (cert_pem and key_pem):
+            # Never install plain HTTP for old https:// links — go to self-signed.
+            ok, err = False, "no TLS certificate available"
+        else:
+            ok, err = await install_pg_redirect(
+                self,
+                mapping,
+                listen_port=listen_port,
+                redirect_base=redirect_domain,
+                panel="x-ui",
+                ssl_cert=cert_pem,
+                ssl_key=key_pem,
+            )
         if ok:
             return True, ""
 
@@ -2378,6 +2669,7 @@ class XuiMigrator(BaseMigrator):
                 )
                 if ok2 or await pg_redirect_is_active(self):
                     self.job.log("pg-redirect active with self-signed TLS")
+                    self._redirect_tls_src = "self-signed"
                     return True, ""
                 err = err2 or err
             else:
@@ -2396,6 +2688,44 @@ class XuiMigrator(BaseMigrator):
             "(common: port still busy, python3/systemd missing, or package not bundled)"
         )
         return False, err or "pg-redirect install failed"
+
+    async def _selftest_old_links(
+        self,
+        mapping_file: Path,
+        *,
+        listen_port: int,
+    ) -> tuple[dict | None, dict]:
+        """Run the read-only old-link self-test; never raises."""
+        from app.services.redirect_ops import (
+            CONFIG_DIR,
+            run_redirect_selftest,
+            selftest_messages,
+        )
+
+        try:
+            ssl_on = False
+            cfg_path = Path(CONFIG_DIR) / "config.json"
+            if cfg_path.is_file():
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                ssl_on = bool((cfg.get("ssl") or {}).get("enabled"))
+                listen_port = int(cfg.get("port") or listen_port)
+            result = await asyncio.to_thread(
+                run_redirect_selftest,
+                Path(CONFIG_DIR) / "mapping.json"
+                if (Path(CONFIG_DIR) / "mapping.json").is_file() else mapping_file,
+                listen_port=int(listen_port),
+                ssl_on=ssl_on,
+            )
+        except Exception as e:  # noqa: BLE001
+            result = {"ran": False, "error": str(e)}
+        msgs = selftest_messages(
+            result, source_clients=getattr(self, "_xui_source_clients", None),
+        )
+        for line in (msgs.get("summary") or {}).get("en") or []:
+            self.job.log(line)
+        for line in (msgs.get("warnings") or {}).get("en") or []:
+            self.job.log(f"WARNING: {line}")
+        return result, msgs
 
     def _abort_if_post_convert_gaps(self, stats: dict | None) -> None:
         """Refuse success when convert to server DB dropped inbounds/core_configs."""

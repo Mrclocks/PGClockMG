@@ -1,4 +1,4 @@
-> 🚀 **`v5.0.6`** — fix HTTP 500 on every request on fresh installs (pin opentelemetry-api<1.46)
+> 🚀 **`v5.1.0`** — 3x-ui migration: old JSON/Clash links keep working, automatic old-link self-test, redirect restored automatically from backups, External Proxy hosts
 > ⚠️ Always take a full backup before restore or migration.
 
 <p align="center">

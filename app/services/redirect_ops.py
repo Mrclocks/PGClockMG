@@ -41,7 +41,12 @@ def _ensure_pg_redirect_importable(src: Path | None = None) -> None:
 
 
 def _load_pem_pair(cert: str, key: str) -> tuple[str, str] | None:
-    """Load cert/key from PEM text or filesystem paths (incl. PasarGuard remaps)."""
+    """Load cert/key from PEM text or filesystem paths (incl. PasarGuard remaps).
+
+    Returns ``None`` when no usable pair exists — never an empty tuple, which is
+    truthy and used to stop the TLS fallback chain (→ plain-HTTP redirect for
+    old ``https://`` links).
+    """
     cert = (cert or "").strip()
     key = (key or "").strip()
     if not cert or not key:
@@ -51,19 +56,23 @@ def _load_pem_pair(cert: str, key: str) -> tuple[str, str] | None:
         return cert, key
     if len(cert) > 512 or len(key) > 512 or "\n" in cert or "\n" in key:
         return None
+    cp: Path | None = None
+    kp: Path | None = None
     try:
         from app.services.env_migration import _resolve_ssl_cert_path
 
         cp = _resolve_ssl_cert_path(cert)
         kp = _resolve_ssl_cert_path(key)
     except Exception:
-        cp, kp = Path(cert), Path(key)
+        cp = kp = None
+    cp = cp or Path(cert)
+    kp = kp or Path(key)
     try:
-        if cp and kp and Path(cp).is_file() and Path(kp).is_file():
-            return (
-                Path(cp).read_text(encoding="utf-8", errors="ignore"),
-                Path(kp).read_text(encoding="utf-8", errors="ignore"),
-            )
+        if cp.is_file() and kp.is_file():
+            cert_pem = cp.read_text(encoding="utf-8", errors="ignore")
+            key_pem = kp.read_text(encoding="utf-8", errors="ignore")
+            if "BEGIN" in cert_pem and "BEGIN" in key_pem:
+                return cert_pem, key_pem
     except OSError:
         return None
     return None
@@ -411,7 +420,7 @@ Group={grp}
 {caps}WorkingDirectory={INSTALL_ROOT}
 Environment=PYTHONPATH={INSTALL_ROOT}
 ExecStart=/usr/bin/python3 -m pg_redirect --config {CONFIG_DIR}/config.json --map {CONFIG_DIR}/mapping.json
-Restart=on-failure
+Restart=always
 RestartSec=3s
 StandardOutput=journal
 StandardError=journal
@@ -618,8 +627,15 @@ async def install_pg_redirect(
     ssl_cert: str = "",
     ssl_key: str = "",
     extra_ports: list[int] | None = None,
+    config_override: dict | None = None,
+    stop_competing: bool = True,
 ) -> tuple[bool, str]:
-    """Install/update native pg-redirect from bundled sources. No network required."""
+    """Install/update native pg-redirect from bundled sources. No network required.
+
+    ``config_override``: use this runtime config as-is (restore from backup).
+    ``stop_competing=False``: never stop other services or free ports — the
+    caller has verified the listen ports are free or already held by pg-redirect.
+    """
     mapping = Path(mapping_file)
     if not mapping.is_file():
         return False, "mapping file missing"
@@ -645,14 +661,20 @@ async def install_pg_redirect(
         if 1 <= pi <= 65535 and pi != int(listen_port) and pi not in extras:
             extras.append(pi)
 
-    cfg = build_runtime_config(
-        listen_port=listen_port,
-        redirect_base=redirect_base,
-        panel=panel,
-        ssl_cert=ssl_cert,
-        ssl_key=ssl_key,
-        extra_ports=extras,
-    )
+    if config_override:
+        cfg = dict(config_override)
+        cfg["port"] = int(listen_port)
+        cfg["extra_ports"] = extras
+        cfg["pasarguard_env"] = str(PASARGUARD_ENV)
+    else:
+        cfg = build_runtime_config(
+            listen_port=listen_port,
+            redirect_base=redirect_base,
+            panel=panel,
+            ssl_cert=ssl_cert,
+            ssl_key=ssl_key,
+            extra_ports=extras,
+        )
     work_cfg = mapping.parent / "pg-redirect-config.json"
     work_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     ssl_on = bool(cfg.get("ssl", {}).get("enabled"))
@@ -665,9 +687,10 @@ async def install_pg_redirect(
     # Free primary + extra listen ports (Hiddify tls_ports often include 2083 etc.).
     # Stop competing stacks ONCE, then only kill listeners on each port.
     all_ports = [int(listen_port), *extras]
-    await free_listen_port(migrator, listen_port, panel=panel, stop_competing=True)
-    for ep in extras:
-        await free_listen_port(migrator, ep, panel=panel, stop_competing=False)
+    if stop_competing:
+        await free_listen_port(migrator, listen_port, panel=panel, stop_competing=True)
+        for ep in extras:
+            await free_listen_port(migrator, ep, panel=panel, stop_competing=False)
 
     privileged = needs_privileged_bind(all_ports)
     if privileged:
@@ -692,7 +715,9 @@ async def install_pg_redirect(
     ssl_py = "True" if ssl_on else "False"
     user_snippet = _install_user_snippet()
     ports_kill = " ".join(str(p) for p in all_ports)
-    is_hiddify = (panel or "").lower() == "hiddify" or int(listen_port) == 443
+    is_hiddify = stop_competing and (
+        (panel or "").lower() == "hiddify" or int(listen_port) == 443
+    )
     hiddify_pre = ""
     hiddify_post = ""
     if is_hiddify:
@@ -867,3 +892,536 @@ PY
     if not ok:
         migrator.job.log(f"pg-redirect healthz probe failed: {(out or '')[-200:]}")
     return ok
+
+
+# ---------------------------------------------------------------------------
+# Self-test: prove old subscription links still reach PasarGuard (read-only).
+# ---------------------------------------------------------------------------
+
+# PasarGuard ``/sub/{token}/{client_type}`` values (ConfigFormat).
+_PG_CLIENT_TYPES = (
+    "links", "links_base64", "xray", "wireguard", "sing_box",
+    "clash", "clash_meta", "outline",
+)
+_SELFTEST_UA = "v2rayNG/1.10.0"
+
+
+def _mask_sub_path(path: str) -> str:
+    """Hide most of the subscription id in logs/UI (``/sub/abcd…``)."""
+    parts = (path or "").rstrip("/").rsplit("/", 1)
+    if len(parts) != 2 or not parts[1]:
+        return path
+    sid = parts[1]
+    return f"{parts[0]}/{sid[:4]}…" if len(sid) > 6 else path
+
+
+def _token_base_path(path: str) -> str:
+    """``/sub/TOKEN/xray`` → ``/sub/TOKEN``; ``/sub/TOKEN`` unchanged."""
+    p = (path or "").rstrip("/")
+    head, _, last = p.rpartition("/")
+    if head and last in _PG_CLIENT_TYPES:
+        return head
+    return p
+
+
+def _http_get(
+    url: str,
+    *,
+    headers: dict | None = None,
+    timeout: float = 8.0,
+    verify: bool = True,
+    connect_host: str | None = None,
+) -> dict:
+    """Single GET without following redirects. Never raises.
+
+    Returns ``{status, headers, body, error, cert_error}``.
+    """
+    import http.client
+    import ssl as _ssl
+    from urllib.parse import urlsplit
+
+    out = {"status": 0, "headers": {}, "body": b"", "error": "", "cert_error": False}
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or "127.0.0.1"
+        https = parts.scheme == "https"
+        port = parts.port or (443 if https else 80)
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        dial = connect_host or host
+        if https:
+            ctx = _ssl.create_default_context()
+            if not verify:
+                ctx.check_hostname = False
+                ctx.verify_mode = _ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(
+                dial, port, timeout=timeout, context=ctx,
+            )
+        else:
+            conn = http.client.HTTPConnection(dial, port, timeout=timeout)
+        hdrs = {"Host": f"{host}:{port}" if parts.port else host, "Connection": "close"}
+        hdrs.update(headers or {})
+        try:
+            conn.request("GET", target, headers=hdrs)
+            resp = conn.getresponse()
+            out["status"] = int(resp.status)
+            out["headers"] = {k.lower(): v for k, v in resp.getheaders()}
+            out["body"] = resp.read(4096)
+        finally:
+            conn.close()
+    except _ssl.SSLCertVerificationError as e:
+        out["error"] = f"certificate not trusted: {e.verify_message or e}"
+        out["cert_error"] = True
+    except Exception as e:  # noqa: BLE001 - report any network failure
+        out["error"] = f"{e.__class__.__name__}: {e}"
+    return out
+
+
+def _panel_get(url: str, *, headers: dict | None = None, timeout: float = 8.0) -> dict:
+    """GET a PasarGuard URL: verified TLS first, then unverified, then via localhost."""
+    res = _http_get(url, headers=headers, timeout=timeout, verify=True)
+    res["cert_trusted"] = None
+    if url.startswith("https://") and res["status"]:
+        res["cert_trusted"] = True
+    if res["cert_error"]:
+        res = dict(_http_get(url, headers=headers, timeout=timeout, verify=False), cert_trusted=False)
+    if not res["status"]:
+        # Public name unreachable from this host (NAT / DNS) — try loopback.
+        local = _http_get(
+            url, headers=headers, timeout=timeout, verify=False, connect_host="127.0.0.1",
+        )
+        if local["status"]:
+            local["cert_trusted"] = res.get("cert_trusted")
+            local["via_localhost"] = True
+            return local
+    return res
+
+
+def _load_mapping_rows(mapping_file: Path) -> list[tuple[str, str]]:
+    """``[(old_path, new_path)]`` from a pg-redirect mapping file (deduped)."""
+    _ensure_pg_redirect_importable()
+    from pg_redirect.mapping import path_only
+
+    data = json.loads(Path(mapping_file).read_text(encoding="utf-8"))
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for _key, entry in (data.get("mappings") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        new = path_only(entry.get("new_subscription_url") or "")
+        olds = [entry.get("old_subscription_url") or ""]
+        extra = entry.get("old_paths")
+        if isinstance(extra, (list, tuple)):
+            olds.extend(str(x) for x in extra if x)
+        for old in olds:
+            if not old:
+                continue
+            op = path_only(old)
+            if op in seen or op == "/" or new == "/":
+                continue
+            seen.add(op)
+            rows.append((op, new))
+    return rows
+
+
+def _pick_sample(rows: list[tuple[str, str]], size: int) -> list[tuple[str, str]]:
+    base = [r for r in rows if _token_base_path(r[1]) == r[1].rstrip("/")]
+    fmt = [r for r in rows if r not in base]
+    if size <= 0:
+        return []
+    picked: list[tuple[str, str]] = []
+    if len(base) <= size:
+        picked = list(base)
+    else:
+        step = len(base) / float(size)
+        picked = [base[int(i * step)] for i in range(size)]
+    if fmt:
+        picked.append(fmt[0])  # one JSON/Clash row proves the format route too
+    return picked
+
+
+def run_redirect_selftest(
+    mapping_file: Path,
+    *,
+    listen_port: int,
+    ssl_on: bool,
+    sample_size: int = 12,
+    wait_panel_sec: float = 90.0,
+    budget_sec: float = 150.0,
+    request_timeout: float = 8.0,
+) -> dict:
+    """Request old links on the local redirect port and follow them to PasarGuard.
+
+    Read-only: issues GET requests only. Never raises.
+    """
+    import time
+
+    result: dict = {
+        "ran": False, "ok": False, "mapped": 0, "format_rows": 0, "sampled": 0,
+        "redirect_ok": 0, "panel_ok": 0, "failures": [], "browser_page": None,
+        "panel_cert_trusted": None, "error": "",
+    }
+    try:
+        rows = _load_mapping_rows(Path(mapping_file))
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"mapping unreadable: {e}"
+        return result
+    result["ran"] = True
+    result["format_rows"] = sum(
+        1 for r in rows if _token_base_path(r[1]) != r[1].rstrip("/")
+    )
+    result["mapped"] = len(rows) - result["format_rows"]
+    if not rows:
+        result["error"] = "mapping is empty"
+        return result
+
+    scheme = "https" if ssl_on else "http"
+    redirect_root = f"{scheme}://127.0.0.1:{int(listen_port)}"
+    sample = _pick_sample(rows, sample_size)
+    started = time.monotonic()
+    browser_checked = False
+    panel_waited = False  # wait for a just-restarted panel once, on the first panel probe
+
+    for old, new in sample:
+        if time.monotonic() - started > budget_sec:
+            break
+        result["sampled"] += 1
+        masked = _mask_sub_path(old)
+        red = _http_get(redirect_root + old, timeout=request_timeout, verify=False)
+        location = (red["headers"] or {}).get("location", "")
+        if red["status"] not in (301, 302, 307, 308) or not location:
+            reason = red["error"] or f"redirect HTTP {red['status'] or 'no response'}"
+            result["failures"].append({"path": masked, "reason": reason})
+            continue
+        from urllib.parse import urlsplit
+
+        loc = urlsplit(location)
+        if (loc.path or "").rstrip("/") != new.rstrip("/"):
+            result["failures"].append({"path": masked, "reason": "redirect target mismatch"})
+            continue
+        result["redirect_ok"] += 1
+
+        origin = f"{loc.scheme}://{loc.netloc}"
+        base = origin + _token_base_path(loc.path)
+        deadline = 0.0 if panel_waited else time.monotonic() + wait_panel_sec
+        panel_waited = True
+        while True:
+            res = _panel_get(base + "/info", timeout=request_timeout)
+            if res["status"] == 404:
+                # Older panels without /info: fetch the subscription itself.
+                res = _panel_get(
+                    base, headers={"User-Agent": _SELFTEST_UA}, timeout=request_timeout,
+                )
+            retry = (not res["status"] or res["status"] >= 500)
+            if not retry or time.monotonic() >= deadline:
+                break
+            time.sleep(3)
+        if res.get("cert_trusted") is not None and result["panel_cert_trusted"] is not False:
+            result["panel_cert_trusted"] = bool(res["cert_trusted"])
+        if res["status"] == 200:
+            result["panel_ok"] += 1
+        else:
+            reason = res["error"] or f"panel HTTP {res['status']}"
+            result["failures"].append({"path": masked, "reason": reason})
+            continue
+
+        if not browser_checked:
+            browser_checked = True
+            page = _panel_get(
+                base, headers={"Accept": "text/html,application/xhtml+xml"},
+                timeout=request_timeout,
+            )
+            ctype = (page["headers"] or {}).get("content-type", "")
+            result["browser_page"] = bool(page["status"] == 200 and "html" in ctype.lower())
+
+    result["ok"] = bool(
+        result["sampled"]
+        and not result["failures"]
+        and result["panel_ok"] == result["sampled"]
+    )
+    return result
+
+
+def selftest_messages(result: dict, *, source_clients: int | None = None) -> dict:
+    """Human summary + warnings (en/fa/ru) for a self-test result."""
+    summary = {"en": [], "fa": [], "ru": []}
+    warns = {"en": [], "fa": [], "ru": []}
+    if not result or not result.get("ran"):
+        err = (result or {}).get("error") or "not run"
+        warns["en"].append(f"Old-link self-test did not run ({err}).")
+        warns["fa"].append(f"تست خودکار لینک‌های قدیمی اجرا نشد ({err}).")
+        warns["ru"].append(f"Самопроверка старых ссылок не выполнена ({err}).")
+        return {"summary": summary, "warnings": warns}
+
+    mapped = int(result.get("mapped") or 0)
+    sampled = int(result.get("sampled") or 0)
+    ok = int(result.get("panel_ok") or 0)
+    summary["en"].append(f"Old-link self-test: {ok}/{sampled} sampled links reach PasarGuard ({mapped} links mapped).")
+    summary["fa"].append(f"تست خودکار لینک‌های قدیمی: {ok} از {sampled} لینک نمونه سالم به پاسارگارد می‌رسند ({mapped} لینک ثبت شده).")
+    summary["ru"].append(f"Самопроверка: {ok}/{sampled} проверенных старых ссылок доходят до PasarGuard (всего {mapped}).")
+    fmt = int(result.get("format_rows") or 0)
+    if fmt:
+        summary["en"].append(f"JSON/Clash old links also mapped: {fmt}.")
+        summary["fa"].append(f"لینک‌های JSON/Clash قدیمی هم ثبت شدند: {fmt}.")
+        summary["ru"].append(f"Также перенесены JSON/Clash ссылки: {fmt}.")
+    if result.get("browser_page"):
+        summary["en"].append("Opening an old link in a browser shows the PasarGuard subscription page with the new link.")
+        summary["fa"].append("باز کردن لینک قدیمی در مرورگر، صفحه‌ی ساب پاسارگارد را با لینک جدید نشان می‌دهد.")
+        summary["ru"].append("Старая ссылка в браузере открывает страницу подписки PasarGuard с новой ссылкой.")
+
+    if source_clients and mapped < int(source_clients):
+        miss = int(source_clients) - mapped
+        warns["en"].append(f"{miss} of {source_clients} 3x-ui clients have no old-link mapping (no subId in 3x-ui).")
+        warns["fa"].append(f"{miss} از {source_clients} کلاینت 3x-ui لینک قدیمی ثبت‌شده ندارند (subId در 3x-ui نداشتند).")
+        warns["ru"].append(f"У {miss} из {source_clients} клиентов 3x-ui нет старой ссылки (нет subId).")
+    failures = result.get("failures") or []
+    if failures:
+        detail = "; ".join(f"{f.get('path')}: {f.get('reason')}" for f in failures[:4])
+        warns["en"].append(f"Old-link self-test: {len(failures)} sampled link(s) failed — {detail}")
+        warns["fa"].append(f"تست خودکار: {len(failures)} لینک نمونه کار نکرد — {detail}")
+        warns["ru"].append(f"Самопроверка: {len(failures)} ссылок не работают — {detail}")
+    if result.get("panel_cert_trusted") is False:
+        warns["en"].append("PasarGuard HTTPS certificate is not trusted (self-signed or wrong domain) — many clients will refuse the redirected link.")
+        warns["fa"].append("گواهی HTTPS پاسارگارد معتبر نیست (self-signed یا دامنه‌ی اشتباه) — بسیاری از کلاینت‌ها لینک ریدایرکت‌شده را رد می‌کنند.")
+        warns["ru"].append("HTTPS-сертификат PasarGuard не доверенный — многие клиенты отклонят перенаправленную ссылку.")
+    return {"summary": summary, "warnings": warns}
+
+
+# ---------------------------------------------------------------------------
+# Backup / restore of pg-redirect (old subscription links survive a restore).
+# ---------------------------------------------------------------------------
+
+BACKUP_DIR_NAME = "pg-redirect"
+_BACKUP_FILES = ("config.json", "mapping.json")
+
+
+def collect_pg_redirect_for_backup(staging: Path, *, config_dir: str | Path = CONFIG_DIR) -> list[str]:
+    """Copy live pg-redirect config + mapping into ``staging/pg-redirect/``.
+
+    Returns the copied file names (empty when pg-redirect is not installed).
+    """
+    src = Path(config_dir)
+    if not all((src / name).is_file() for name in _BACKUP_FILES):
+        return []
+    dest = Path(staging) / BACKUP_DIR_NAME
+    dest.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for name in _BACKUP_FILES:
+        shutil.copy2(src / name, dest / name)
+        copied.append(name)
+    return copied
+
+
+def find_pg_redirect_in_backup(root: Path) -> Path | None:
+    """Locate the ``pg-redirect`` folder (with both files) inside an extracted backup."""
+    root = Path(root)
+    def _ok(cand: Path) -> bool:
+        return cand.is_dir() and all((cand / n).is_file() for n in _BACKUP_FILES)
+
+    direct = root / BACKUP_DIR_NAME
+    if _ok(direct):
+        return direct
+    for cand in root.rglob(BACKUP_DIR_NAME):
+        if _ok(cand):
+            return cand
+    return None
+
+
+def _ports_from_config(cfg: dict) -> list[int]:
+    ports: list[int] = []
+    for raw in [cfg.get("port"), *(cfg.get("extra_ports") or [])]:
+        try:
+            p = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= p <= 65535 and p not in ports:
+            ports.append(p)
+    return ports
+
+
+def _live_pg_redirect_ports(config_dir: str | Path = CONFIG_DIR) -> list[int]:
+    try:
+        cfg = json.loads((Path(config_dir) / "config.json").read_text(encoding="utf-8"))
+        return _ports_from_config(cfg) if isinstance(cfg, dict) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _port_busy_local(port: int) -> bool:
+    """True when a TCP listener already holds ``port`` on this host.
+
+    Direct bind test — does not depend on ``ss``/``lsof`` (old ``ss`` builds
+    lack ``-H`` and would make a busy port look free). ``SO_REUSEADDR`` keeps
+    TIME_WAIT leftovers from counting as busy; a real listener still blocks
+    the bind. Anything unexpected (e.g. no permission) counts as busy, so we
+    never kill an unknown program.
+    """
+    import errno
+    import socket
+
+    for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue  # e.g. IPv6 disabled
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                try:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            sock.bind((addr, int(port)))
+        except OSError as e:
+            if family == socket.AF_INET6 and e.errno in (
+                errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT,
+            ):
+                continue
+            return True
+        finally:
+            sock.close()
+    return False
+
+
+async def _foreign_port_holders(migrator, ports: list[int]) -> dict[int, str]:
+    """Ports held by something other than pg-redirect → short description."""
+    ours: set[int] = set()
+    if await pg_redirect_is_active(migrator):
+        # Ports the running pg-redirect already listens on: reinstall only restarts it.
+        ours = set(_live_pg_redirect_ports())
+    busy: dict[int, str] = {}
+    for port in ports:
+        if int(port) in ours or not _port_busy_local(int(port)):
+            continue
+        # Busy: describe the holder for the message (best effort, no -H flag).
+        _ok, out = await migrator._run_cmd(
+            ["bash", "-c",
+             f"timeout 5 ss -lntp 2>/dev/null | grep -E ':{int(port)}\\b' | head -1 || true"],
+            timeout=15,
+        )
+        line = (out or "").strip()
+        busy[int(port)] = (line.splitlines()[0][:200] if line else "in use")
+    return busy
+
+
+def _restore_msgs(level: str, en: str, fa: str, ru: str) -> dict:
+    return {"level": level, "en": en, "fa": fa, "ru": ru}
+
+
+async def restore_pg_redirect_from_backup(
+    migrator,
+    root: Path,
+    work_dir: Path,
+    *,
+    run_selftest: bool = True,
+) -> dict:
+    """Reinstall + enable pg-redirect from a backup, fully automatic. Never raises.
+
+    Safety: never stops other services or kills processes on a busy port —
+    if a listen port is held by something else, the step is skipped with a
+    clear message instead.
+    """
+    out: dict = {"present": False, "installed": False, "messages": []}
+    try:
+        src = find_pg_redirect_in_backup(Path(root))
+        if not src:
+            return out
+        out["present"] = True
+        migrator.job.log("Backup contains pg-redirect (old subscription links) — restoring it automatically…")
+
+        cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError("pg-redirect config.json is not an object")
+        ports = _ports_from_config(cfg)
+        if not ports:
+            raise ValueError("pg-redirect config.json has no valid port")
+        out["port"] = ports[0]
+
+        work = Path(work_dir) / "pg-redirect-restore"
+        work.mkdir(parents=True, exist_ok=True)
+        mapping = work / "mapping.json"
+        shutil.copy2(src / "mapping.json", mapping)
+        json.loads(mapping.read_text(encoding="utf-8"))  # must parse
+
+        busy = await _foreign_port_holders(migrator, ports)
+        if busy:
+            detail = "; ".join(f":{p} → {line}" for p, line in busy.items())
+            migrator.job.log(f"pg-redirect restore skipped — port busy: {detail}")
+            out["error"] = f"port busy: {detail}"
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"Old subscription links were NOT restored: port {', '.join(map(str, busy))} is used by another program on this server. Free it and run the restore again. ({detail})",
+                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: پورت {', '.join(map(str, busy))} روی این سرور دست برنامه‌ی دیگری است. پورت را آزاد کنید و ریستور را دوباره اجرا کنید. ({detail})",
+                f"Старые ссылки подписки НЕ восстановлены: порт {', '.join(map(str, busy))} занят другой программой. Освободите его и повторите восстановление. ({detail})",
+            ))
+            return out
+
+        ok, err = await install_pg_redirect(
+            migrator,
+            mapping,
+            listen_port=ports[0],
+            redirect_base=str(cfg.get("redirect_base") or cfg.get("redirect_domain") or ""),
+            panel=str(cfg.get("panel") or ""),
+            extra_ports=ports[1:],
+            config_override=cfg,
+            stop_competing=False,
+        )
+        out["installed"] = bool(ok)
+        if not ok:
+            out["error"] = err
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"Old subscription links were NOT restored: pg-redirect failed to start ({(err or '')[-200:]}). Panel data was restored normally.",
+                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: سرویس pg-redirect اجرا نشد ({(err or '')[-200:]}). اطلاعات پنل به‌طور عادی ریستور شد.",
+                f"Старые ссылки НЕ восстановлены: pg-redirect не запустился ({(err or '')[-200:]}). Данные панели восстановлены.",
+            ))
+            return out
+
+        p = ports[0]
+        out["messages"].append(_restore_msgs(
+            "ok",
+            f"Old subscription links restored automatically (pg-redirect active on port {p}, starts on boot).",
+            f"لینک‌های اشتراک قدیمی خودکار بازگردانی شدند (pg-redirect روی پورت {p} فعال است و بعد از ریبوت هم خودش بالا می‌آید).",
+            f"Старые ссылки подписки восстановлены автоматически (pg-redirect активен на порту {p}, запускается при загрузке).",
+        ))
+        out["messages"].append(_restore_msgs(
+            "info",
+            "Old links that use a domain work after its DNS points to this server; links that use the old server IP only work if this server has the same IP.",
+            "لینک‌های قدیمی که دامنه دارند بعد از تنظیم DNS روی این سرور کار می‌کنند؛ لینک‌هایی که با IP سرور قبلی ساخته شده‌اند فقط وقتی کار می‌کنند که این سرور همان IP را داشته باشد.",
+            "Старые ссылки с доменом работают после смены DNS на этот сервер; ссылки с IP старого сервера — только при том же IP.",
+        ))
+
+        if run_selftest:
+            import asyncio
+
+            ssl_on = bool((cfg.get("ssl") or {}).get("enabled"))
+            res = await asyncio.to_thread(
+                run_redirect_selftest, mapping, listen_port=p, ssl_on=ssl_on,
+            )
+            out["selftest"] = res
+            msgs = selftest_messages(res)
+            for lang_key in ("summary", "warnings"):
+                level = "ok" if lang_key == "summary" and res.get("ok") else (
+                    "info" if lang_key == "summary" else "warn"
+                )
+                bucket = msgs.get(lang_key) or {}
+                for i, en in enumerate(bucket.get("en") or []):
+                    out["messages"].append(_restore_msgs(
+                        level, en,
+                        (bucket.get("fa") or [en])[i] if i < len(bucket.get("fa") or []) else en,
+                        (bucket.get("ru") or [en])[i] if i < len(bucket.get("ru") or []) else en,
+                    ))
+        for m in out["messages"]:
+            migrator.job.log(f"[pg-redirect restore] {m['en']}")
+    except Exception as e:  # noqa: BLE001 - never break a finished restore
+        out["error"] = str(e)
+        migrator.job.log(f"pg-redirect restore skipped: {e}")
+        if out.get("present"):
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"Old subscription links were NOT restored: {e}",
+                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: {e}",
+                f"Старые ссылки подписки НЕ восстановлены: {e}",
+            ))
+    return out

@@ -1673,6 +1673,19 @@ function showRestoreDone(result) {
         `<p class="info-note">${typeof statusIcon === 'function' ? statusIcon('warn') : '⚠️'}<span>${t('restore.valueClearsNote')}: ${clears.length}</span></p>`,
       );
     }
+    // Old subscription links (pg-redirect) restored automatically from the backup
+    const redirMsgs = (result?.redirect_restore || access.redirect_restore)?.messages || [];
+    if (Array.isArray(redirMsgs)) {
+      const lang = state.lang || 'fa';
+      redirMsgs.forEach((m) => {
+        const text = (m && (m[lang] || m.en || m.fa)) || '';
+        if (!text) return;
+        const kind = m.level === 'ok' ? 'ok' : (m.level === 'warn' ? 'warn' : 'info');
+        const ico = typeof statusIcon === 'function' ? statusIcon(kind === 'info' ? 'ok' : kind) : '';
+        const cls = kind === 'warn' ? 'warn-line' : 'info-note';
+        tips.push(`<p class="${cls}">${ico}<span>${escapeHtml(text)}</span></p>`);
+      });
+    }
     tipsEl.innerHTML = tips.join('');
     tipsEl.classList.remove('hidden');
   }
