@@ -461,6 +461,25 @@ def test_high27_get_marzban_db_type_ignores_comments(tmp_path, monkeypatch):
     assert pre.get_marzban_db_type() == "sqlite"
 
 
+# ---------------------------------------------------------------------------
+# HIGH-34: #chkAutoRestoreOnStream uses visible ios-toggle-track markup
+# ---------------------------------------------------------------------------
+
+def test_high34_auto_restore_toggle_uses_visible_ios_markup():
+    from pathlib import Path
+
+    html_src = (Path(__file__).resolve().parent.parent / "app/static/index.html").read_text(encoding="utf-8")
+    idx = html_src.index("chkAutoRestoreOnStream")
+    snippet = html_src[max(0, idx - 150) : idx + 500]
+    assert "ios-toggle-track" in snippet
+    assert "ios-toggle-thumb" in snippet
+    assert "chkAutoRestoreOnStreamLabel" in snippet
+    assert "chkAutoRestoreOnStreamHint" in snippet
+    assert "toggle-ui" not in snippet
+    assert "checked" in snippet
+
+
+
 
 
 

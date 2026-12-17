@@ -235,14 +235,16 @@
               <button type="button" class="btn btn-copy" id="btnCopyStreamPair" onclick="copyText('restoreStreamPair')"></button>
             </div>
             <p class="desc-sm" id="restoreStreamUrlHint" style="margin-top:8px"></p>
-            <label class="ios-toggle" for="chkAutoRestoreOnStream" style="margin-top:12px">
-              <input type="checkbox" id="chkAutoRestoreOnStream" role="switch" checked>
-              <span class="toggle-ui" aria-hidden="true"></span>
-              <span class="toggle-copy">
+            <div class="toggle-row" style="margin-top:12px">
+              <label class="ios-toggle" for="chkAutoRestoreOnStream">
+                <input type="checkbox" id="chkAutoRestoreOnStream" role="switch" checked>
+                <span class="ios-toggle-track"><span class="ios-toggle-thumb"></span></span>
+              </label>
+              <div class="toggle-text">
                 <span class="toggle-label" id="chkAutoRestoreOnStreamLabel"></span>
                 <span class="toggle-hint" id="chkAutoRestoreOnStreamHint"></span>
-              </span>
-            </label>
+              </div>
+            </div>
             <div id="restoreStreamProgress" class="progress-panel upload-progress hidden" style="margin-top:12px">
               <div class="progress-meta">
                 <p class="status-msg progress-status" id="restoreStreamStatus"></p>
