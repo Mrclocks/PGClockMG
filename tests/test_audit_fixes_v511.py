@@ -645,6 +645,41 @@ def test_high19_prepare_target_preserves_user_option_flags(monkeypatch):
     assert migrator.params.get("source_panel") == "marzban"
 
 
+# ---------------------------------------------------------------------------
+# HIGH-29: pg-redirect mapping skips empty and "/" old paths
+# ---------------------------------------------------------------------------
+
+def test_high29_pg_redirect_mapping_skips_empty_and_root_old_path(tmp_path):
+    import json
+    from tools.pg_redirect.mapping import load_path_index, normalize_mapping_file
+
+    mp = tmp_path / "mapping.json"
+    mp.write_text(
+        json.dumps({
+            "version": 1,
+            "mappings": {
+                "u1": {
+                    "old_subscription_url": "",
+                    "old_paths": ["/old/u1", "/"],
+                    "new_subscription_url": "/sub/secret_u1",
+                },
+                "u2": {
+                    "old_subscription_url": "/",
+                    "new_subscription_url": "/sub/secret_u2",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    norm = normalize_mapping_file(mp)
+    assert norm["mappings"]["u1"]["old_subscription_url"] == ""
+    idx = load_path_index(mp)
+    assert "/" not in idx
+    assert idx.get("/old/u1") == "/sub/secret_u1"
+
+
+
 
 
 

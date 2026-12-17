@@ -66,8 +66,10 @@ def load_path_index(mapping_path: str | Path, redirect_base: str = "") -> dict[s
     index: dict[str, str] = {}
 
     def _put(old_raw: str, new_path: str) -> None:
+        if not old_raw or not str(old_raw).strip():
+            return
         old_path = path_only(old_raw)
-        if not old_path or not new_path:
+        if not old_path or old_path == "/" or not new_path:
             return
         index[old_path] = new_path
         if old_path != "/" and not old_path.endswith("/"):
@@ -102,10 +104,11 @@ def normalize_mapping_file(mapping_path: str | Path, redirect_base: str = "") ->
             continue
         old = entry.get("old_subscription_url") or ""
         new = entry.get("new_subscription_url") or ""
-        old_n = path_only(old)
-        if old_n != old:
-            entry["old_subscription_url"] = old_n
-            fixed += 1
+        if old and str(old).strip():
+            old_n = path_only(old)
+            if old_n != "/" and old_n != old:
+                entry["old_subscription_url"] = old_n
+                fixed += 1
         if new:
             new_n = path_only(new)
             if new_n != new:
