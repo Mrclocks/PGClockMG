@@ -2441,7 +2441,7 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
     upload_id = params.get("upload_id")
     if not upload_id:
         raise ValueError("upload_id required")
-    analysis = analyze_pasarguard_backup(upload_id=upload_id)
+    analysis = await asyncio.to_thread(analyze_pasarguard_backup, upload_id=upload_id)
     if not analysis.get("ok") and not params.get("force"):
         msgs = [w.get("en") for w in analysis.get("warnings") or [] if w.get("en")]
         raise ValueError("; ".join(msgs) or "Backup validation failed")
@@ -2468,21 +2468,33 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
     job = MigrationJob()
     _restore_jobs[job.job_id] = job
 
-    # Best-effort safety backup off the event loop — never aborts restore on failure.
-    safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
-    if safety:
-        params = {**params, "_pre_restore_backup": safety}
-    write_incomplete_job_marker(
-        kind="restore",
-        job_id=job.job_id,
-        pre_restore_backup_id=(safety or {}).get("backup_id"),
-        pre_restore_path=(safety or {}).get("path"),
-    )
-    acquire_panel_busy(kind="restore", job_id=job.job_id)
+    try:
+        acquire_panel_busy(kind="restore", job_id=job.job_id)
+    except Exception:
+        _restore_jobs.pop(job.job_id, None)
+        raise
 
     async def _guarded_restore() -> None:
         try:
-            await _run_restore(job, params, analysis)
+            job.status = "running"
+            job.set_progress(0, "Creating safety backup...")
+            job.log("Creating safety backup...")
+            # Best-effort safety backup off the event loop — never aborts restore on failure.
+            safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
+            run_params = {**params, "_pre_restore_backup": safety} if safety else params
+            write_incomplete_job_marker(
+                kind="restore",
+                job_id=job.job_id,
+                pre_restore_backup_id=(safety or {}).get("backup_id"),
+                pre_restore_path=(safety or {}).get("path"),
+            )
+            await _run_restore(job, run_params, analysis)
+        except Exception as exc:
+            if job.status not in ("success", "error"):
+                job.status = "error"
+                job.message = str(exc)
+                job.log(f"ERROR: {exc}")
+                job.result = {"error": str(exc)}
         finally:
             clear_incomplete_job_marker(job_id=job.job_id)
             release_panel_busy(job_id=job.job_id)

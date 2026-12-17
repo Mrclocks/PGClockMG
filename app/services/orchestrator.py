@@ -102,20 +102,25 @@ async def start_migration(params: dict, on_log: Callable | None = None) -> Migra
     if on_log:
         job.on_log(on_log)
 
-    # Best-effort safety backup off the event loop (large panels can take minutes).
-    # Job is already registered as pending so a second start is rejected.
-    safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
-    write_incomplete_job_marker(
-        kind="migrate",
-        job_id=job.job_id,
-        pre_restore_backup_id=(safety or {}).get("backup_id"),
-        pre_restore_path=(safety or {}).get("path"),
-    )
-    acquire_panel_busy(kind="migrate", job_id=job.job_id)
+    try:
+        acquire_panel_busy(kind="migrate", job_id=job.job_id)
+    except Exception:
+        _active_jobs.pop(job.job_id, None)
+        raise
 
     async def _run():
         try:
             job.status = "running"
+            job.set_progress(0, "Creating safety backup...")
+            job.log("Creating safety backup...")
+            # Best-effort safety backup off the event loop before any migration step.
+            safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
+            write_incomplete_job_marker(
+                kind="migrate",
+                job_id=job.job_id,
+                pre_restore_backup_id=(safety or {}).get("backup_id"),
+                pre_restore_path=(safety or {}).get("path"),
+            )
             job.set_progress(0, "Starting migration...")
             if params.get("skip_bad_user_rows", True):
                 job.log("Policy: skip broken user rows and continue (report at end)")

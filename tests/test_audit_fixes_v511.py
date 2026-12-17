@@ -194,8 +194,6 @@ def test_crit01_postgres_flush_batch_recovers_single_bad_row():
 # ---------------------------------------------------------------------------
 
 def test_crit06_panel_busy_visible_across_different_backup_homes(tmp_path, monkeypatch):
-    import importlib
-    import app.config as cfg
     import app.services.panel_job_lock as lock
 
     dir_x = tmp_path / "pg-migrator"
@@ -203,34 +201,27 @@ def test_crit06_panel_busy_visible_across_different_backup_homes(tmp_path, monke
     dir_x.mkdir()
     dir_y.mkdir()
 
-    try:
-        # Process 1 (wizard) has BACKUP_HOME=dir_x, writes .panel_busy in dir_x
-        monkeypatch.setenv("PG_MIGRATOR_HOME", str(dir_x))
-        monkeypatch.setenv("PG_BACKUP_HOME", str(dir_x))
-        importlib.reload(cfg)
-        importlib.reload(lock)
-        lock.acquire_panel_busy(kind="migrate", job_id="job-cross-1")
-        assert (dir_x / ".panel_busy").is_file()
+    # Process 1 (wizard) has BACKUP_HOME=dir_x, writes .panel_busy in dir_x
+    monkeypatch.setattr(lock, "BACKUP_HOME", dir_x)
+    monkeypatch.setattr(lock, "BASE_DIR", dir_x)
+    monkeypatch.setattr(lock, "PANEL_BUSY_FILE", dir_x / ".panel_busy")
+    monkeypatch.setattr(lock, "INCOMPLETE_JOB_FILE", dir_x / ".panel_job_incomplete")
+    lock.acquire_panel_busy(kind="migrate", job_id="job-cross-1")
+    assert (dir_x / ".panel_busy").is_file()
 
-        # Process 2 (backup panel) has BACKUP_HOME=dir_y, BASE_DIR=dir_y,
-        # and default migrator install dir pointed at dir_x
-        monkeypatch.setenv("PG_MIGRATOR_HOME", str(dir_y))
-        monkeypatch.setenv("PG_BACKUP_HOME", str(dir_y))
-        importlib.reload(cfg)
-        monkeypatch.setattr(cfg, "PG_MIGRATOR_INSTALL_DIR", dir_x, raising=False)
-        monkeypatch.setattr(cfg, "PG_BACKUP_INSTALL_DIR", dir_y, raising=False)
-        importlib.reload(lock)
+    # Process 2 (backup panel) has BACKUP_HOME=dir_y, BASE_DIR=dir_y,
+    # and default migrator install dir pointed at dir_x
+    monkeypatch.setattr(lock, "BACKUP_HOME", dir_y)
+    monkeypatch.setattr(lock, "BASE_DIR", dir_y)
+    monkeypatch.setattr(lock, "PANEL_BUSY_FILE", dir_y / ".panel_busy")
+    monkeypatch.setattr(lock, "INCOMPLETE_JOB_FILE", dir_y / ".panel_job_incomplete")
+    monkeypatch.setattr(lock, "PG_MIGRATOR_INSTALL_DIR", dir_x)
+    monkeypatch.setattr(lock, "PG_BACKUP_INSTALL_DIR", dir_y)
 
-        busy = lock.read_panel_busy()
-        assert busy is not None, "backup process should see lock written in migrator dir"
-        assert busy["job_id"] == "job-cross-1"
-        assert lock.is_panel_busy_locked() is True
-    finally:
-        (dir_x / ".panel_busy").unlink(missing_ok=True)
-        monkeypatch.delenv("PG_MIGRATOR_HOME", raising=False)
-        monkeypatch.delenv("PG_BACKUP_HOME", raising=False)
-        importlib.reload(cfg)
-        importlib.reload(lock)
+    busy = lock.read_panel_busy()
+    assert busy is not None, "backup process should see lock written in migrator dir"
+    assert busy["job_id"] == "job-cross-1"
+    assert lock.is_panel_busy_locked() is True
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +368,74 @@ def test_high11_hiddify_find_user_by_uuid_no_full_scan_and_no_duplicates():
     assert asyncio.run(find_user_by_uuid(db, uid2, idx)) is None
     assert db.exec_calls == 0
     assert "uuid_index[str(uid).lower()] = user" in IMPORT_SCRIPT
+
+
+# ---------------------------------------------------------------------------
+# HIGH-26 (+ HIGH-08): start_migration returns immediately; safety backup runs
+# inside background task before any migration step, with busy lock held.
+# ---------------------------------------------------------------------------
+
+def test_high26_start_migration_nonblocking_and_ordered(monkeypatch):
+    import asyncio
+    import time
+    from unittest.mock import patch
+    from app.services import orchestrator as orch
+
+    events = []
+    backup_release = None
+
+    async def _run():
+        nonlocal backup_release
+        orch._active_jobs.clear()
+        backup_started = asyncio.Event()
+        backup_release = asyncio.Event()
+
+        class FakeMigrator:
+            def __init__(self, job, params):
+                self.job = job
+                self.params = params
+
+            async def run(self, params):
+                events.append("migrator_run")
+                return {"ok": True}
+
+        async def fake_to_thread(fn, *a, **k):
+            if fn is orch.try_pre_restore_backup:
+                events.append("safety_start")
+                backup_started.set()
+                await backup_release.wait()
+                events.append("safety_end")
+                return {"backup_id": "pre1", "path": "/tmp/pre1.zip"}
+            return None
+
+        with patch.dict(orch.MIGRATORS, {"marzban": FakeMigrator}, clear=False), \
+             patch.object(orch.asyncio, "to_thread", side_effect=fake_to_thread), \
+             patch.object(orch, "acquire_panel_busy", side_effect=lambda **k: events.append("acquire_busy")), \
+             patch.object(orch, "release_panel_busy", side_effect=lambda **k: events.append("release_busy")), \
+             patch.object(orch, "write_incomplete_job_marker", side_effect=lambda **k: events.append("write_marker")), \
+             patch.object(orch, "clear_incomplete_job_marker", side_effect=lambda **k: events.append("clear_marker")):
+            # start_migration must return immediately without blocking on backup_release!
+            job = await asyncio.wait_for(
+                orch.start_migration({"source_panel": "marzban"}),
+                timeout=0.5,
+            )
+            assert job.job_id in orch._active_jobs
+            assert "acquire_busy" in events
+            await asyncio.wait_for(backup_started.wait(), timeout=1.0)
+            assert "migrator_run" not in events
+            backup_release.set()
+            for _ in range(50):
+                if job.status in ("success", "error"):
+                    break
+                await asyncio.sleep(0.02)
+            assert job.status == "success"
+            assert events.index("acquire_busy") < events.index("safety_start")
+            assert events.index("safety_end") < events.index("migrator_run")
+            assert events.index("migrator_run") < events.index("release_busy")
+            orch._active_jobs.clear()
+
+    asyncio.run(_run())
+
 
 
 
