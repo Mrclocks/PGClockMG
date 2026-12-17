@@ -8,6 +8,8 @@ BACKUP_HOME = Path(
     or os.environ.get("PG_MIGRATOR_HOME")
     or BASE_DIR
 )
+PG_MIGRATOR_INSTALL_DIR = Path("/opt/pg-migrator")
+PG_BACKUP_INSTALL_DIR = Path("/opt/pg-backup")
 UPLOAD_DIR = BASE_DIR / "uploads"
 BACKUP_DIR = BACKUP_HOME / "backups"
 LOG_DIR = BASE_DIR / "logs"

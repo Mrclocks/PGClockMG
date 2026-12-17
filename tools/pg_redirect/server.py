@@ -58,6 +58,21 @@ async def _read_request(
         path = rest[slash:] if slash >= 0 else "/"
     if not path.startswith("/"):
         path = "/" + path
+    # Drain remaining request headers so closing the socket sends FIN instead of TCP RST.
+    import time
+    deadline = time.monotonic() + timeout
+    total_bytes = len(line)
+    for _ in range(100):
+        rem = deadline - time.monotonic()
+        if rem <= 0 or total_bytes >= limit:
+            break
+        try:
+            hdr = await asyncio.wait_for(reader.readline(), rem)
+        except (asyncio.TimeoutError, ValueError, OSError):
+            break
+        if not hdr or hdr in (b"\r\n", b"\n"):
+            break
+        total_bytes += len(hdr)
     return method.upper(), path
 
 

@@ -100,6 +100,7 @@ class MarzbanMigrator(BaseMigrator):
         source_sqlite = None
         source_sql = None
         extra_data_dir = None
+        self._capture_pristine_target_env()
 
         if upload_work_dir:
             bundled = Path(upload_work_dir)
@@ -478,16 +479,25 @@ class MarzbanMigrator(BaseMigrator):
                 "xray_config.json was missing or XRAY_JSON did not resolve. Aborting."
             )
 
+    def _capture_pristine_target_env(self) -> str:
+        """Read PasarGuard .env before any Marzban merge so finalize keeps target DB creds."""
+        self._pristine_target_env = (
+            PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
+            if PASARGUARD_ENV.exists() else ""
+        )
+        return self._pristine_target_env
+
     async def _finalize_env_after_convert(self, target_db: str, install_env_snapshot: str) -> None:
         if not PASARGUARD_ENV.exists():
             return
         text = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
         conn = get_target_connection(self.params)
+        pristine_snapshot = getattr(self, "_pristine_target_env", "") or install_env_snapshot or text
         finalized = finalize_pasarguard_env_after_restore(
             text,
             target_db,
             conn.get("password"),
-            install_env_snapshot or text,
+            pristine_snapshot,
             db_user=conn.get("user"),
             db_name=conn.get("database"),
         )

@@ -171,7 +171,13 @@ def get_marzban_db_type() -> str | None:
         if (MARZBAN_DATA / "db.sqlite3").exists():
             return "sqlite"
         return None
-    text = env_path.read_text(encoding="utf-8", errors="ignore").lower()
+    raw = env_path.read_text(encoding="utf-8", errors="ignore")
+    active_lines = [
+        line.strip().lower()
+        for line in raw.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    text = "\n".join(active_lines)
     if "mariadb" in text:
         return "mariadb"
     if "mysql" in text or "pymysql" in text:

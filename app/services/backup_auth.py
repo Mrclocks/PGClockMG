@@ -176,7 +176,12 @@ def session_cookie_valid(value: str | None) -> bool:
     if not value or "." not in value:
         return False
     body, sig = value.rsplit(".", 1)
-    expected = hmac.new(get_session_secret(), body.encode("ascii"), hashlib.sha256).hexdigest()
+    try:
+        body_bytes = body.encode("ascii")
+        sig.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    expected = hmac.new(get_session_secret(), body_bytes, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return False
     try:
@@ -255,18 +260,45 @@ _LOGIN_HITS: dict[str, list[float]] = {}
 _LOGIN_LOCK_UNTIL: dict[str, float] = {}
 
 
+_LOGIN_MAX_KEYS = 2048
+
+
+def _prune_login_throttle(now: float, window_sec: int) -> None:
+    if len(_LOGIN_HITS) <= _LOGIN_MAX_KEYS and len(_LOGIN_LOCK_UNTIL) <= _LOGIN_MAX_KEYS:
+        return
+    for k in list(_LOGIN_LOCK_UNTIL.keys()):
+        if _LOGIN_LOCK_UNTIL.get(k, 0) <= now:
+            _LOGIN_LOCK_UNTIL.pop(k, None)
+    for k in list(_LOGIN_HITS.keys()):
+        fresh = [t for t in _LOGIN_HITS.get(k, []) if now - t < window_sec]
+        if fresh:
+            _LOGIN_HITS[k] = fresh
+        else:
+            _LOGIN_HITS.pop(k, None)
+
+
 def login_is_throttled(key: str, *, max_hits: int = 8, window_sec: int = 300, lock_sec: int = 600) -> bool:
     now = time.time()
+    _prune_login_throttle(now, window_sec)
     until = _LOGIN_LOCK_UNTIL.get(key) or 0
     if until > now:
         return True
-    hits = [t for t in _LOGIN_HITS.get(key, []) if now - t < window_sec]
-    _LOGIN_HITS[key] = hits
+    if key in _LOGIN_LOCK_UNTIL:
+        _LOGIN_LOCK_UNTIL.pop(key, None)
+    raw = _LOGIN_HITS.get(key)
+    if not raw:
+        return False
+    hits = [t for t in raw if now - t < window_sec]
+    if hits:
+        _LOGIN_HITS[key] = hits
+    else:
+        _LOGIN_HITS.pop(key, None)
     return len(hits) >= max_hits
 
 
 def record_login_failure(key: str, *, max_hits: int = 8, window_sec: int = 300, lock_sec: int = 600) -> None:
     now = time.time()
+    _prune_login_throttle(now, window_sec)
     hits = [t for t in _LOGIN_HITS.get(key, []) if now - t < window_sec]
     hits.append(now)
     _LOGIN_HITS[key] = hits

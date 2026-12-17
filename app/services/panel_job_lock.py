@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from app.config import BACKUP_HOME
+from app.config import (
+    BACKUP_HOME,
+    BASE_DIR,
+    PG_BACKUP_INSTALL_DIR,
+    PG_MIGRATOR_INSTALL_DIR,
+)
 from app.services.migrators.base import MigrationJob
 
 JobKind = Literal["migrate", "restore"]
@@ -108,22 +113,42 @@ def _write_json_file(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _candidate_lock_paths(filename: str, primary: Path) -> list[Path]:
+    raw = [
+        primary,
+        BACKUP_HOME / filename,
+        BASE_DIR / filename,
+        PG_MIGRATOR_INSTALL_DIR / filename,
+        PG_BACKUP_INSTALL_DIR / filename,
+    ]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in raw:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def read_panel_busy() -> dict[str, Any] | None:
     """Return the live busy lock payload, or None if absent/stale/dead."""
-    info = _read_json_file(PANEL_BUSY_FILE)
-    if not info:
-        return None
-    try:
-        pid = int(info.get("pid") or 0)
-        started = float(info.get("started_at") or 0)
-    except (TypeError, ValueError):
-        _clear_file(PANEL_BUSY_FILE)
-        return None
-    age = time.time() - started if started else BUSY_MAX_AGE_SEC + 1
-    if age > BUSY_MAX_AGE_SEC or not _pid_alive(pid):
-        _clear_file(PANEL_BUSY_FILE)
-        return None
-    return info
+    for path in _candidate_lock_paths(".panel_busy", PANEL_BUSY_FILE):
+        info = _read_json_file(path)
+        if not info:
+            continue
+        try:
+            pid = int(info.get("pid") or 0)
+            started = float(info.get("started_at") or 0)
+        except (TypeError, ValueError):
+            _clear_file(path)
+            continue
+        age = time.time() - started if started else BUSY_MAX_AGE_SEC + 1
+        if age > BUSY_MAX_AGE_SEC or not _pid_alive(pid):
+            _clear_file(path)
+            continue
+        return info
+    return None
 
 
 def is_panel_busy_locked() -> bool:
@@ -181,7 +206,11 @@ def clear_incomplete_job_marker(*, job_id: str | None = None) -> None:
 
 
 def read_incomplete_job_marker() -> dict[str, Any] | None:
-    return _read_json_file(INCOMPLETE_JOB_FILE)
+    for path in _candidate_lock_paths(".panel_job_incomplete", INCOMPLETE_JOB_FILE):
+        info = _read_json_file(path)
+        if info:
+            return info
+    return None
 
 
 def incomplete_operation_status() -> dict[str, Any] | None:

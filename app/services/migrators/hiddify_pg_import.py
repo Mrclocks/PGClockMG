@@ -77,8 +77,8 @@ users = payload.get("users") or []
 async def find_user_by_uuid(db, uid: UUID, uuid_index=None):
     """Return existing user whose VLESS/VMess proxy id matches ``uid``."""
     target = str(uid).lower()
-    if isinstance(uuid_index, dict) and target in uuid_index:
-        return uuid_index[target]
+    if isinstance(uuid_index, dict):
+        return uuid_index.get(target)
 
     from sqlalchemy import select
     from sqlalchemy.orm import selectinload
@@ -281,7 +281,7 @@ async def main():
         try:
             uuid_index = await build_uuid_index(db)
         except Exception:
-            uuid_index = {}
+            uuid_index = None
 
         for row in users:
             username = (row.get("username") or "").strip()
@@ -444,7 +444,8 @@ async def main():
                     "reused": False,
                     "trojan_password_from_export": trojan_from_export,
                 })
-                uuid_index[str(uid).lower()] = user
+                if isinstance(uuid_index, dict):
+                    uuid_index[str(uid).lower()] = user
             except Exception as e:
                 try:
                     await db.rollback()

@@ -3723,7 +3723,7 @@ async def sync_alembic_for_startup(
             migrator.job.log(
                 f"Unknown alembic revision {current} on restored DB — healing stamp…"
             )
-            conn = get_target_connection(migrator.params)
+            conn = {**get_target_connection(migrator.params), "_allow_live_alembic_heal": True}
             await heal_unknown_alembic_revision(
                 migrator, target_db, conn, missing_revision=current,
             )

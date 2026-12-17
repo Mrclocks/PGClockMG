@@ -1,5 +1,6 @@
 """PG-Migrator FastAPI application."""
 
+import re
 import shutil
 import socket
 import tempfile
@@ -43,7 +44,7 @@ from app.services.auth import (
 )
 from app.config import WEB_PORT
 
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.1.1"
 
 
 @asynccontextmanager
@@ -406,12 +407,20 @@ async def api_pasarguard_restore_choice(job_id: str, body: dict):
     return {"ok": True}
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index():
-    return FileResponse(
-        STATIC_DIR / "index.html",
+_STATIC_VER_RE = re.compile(r'(/static/[^"\'\s?]+\?v=)[^"\'\s&>]+')
+
+
+def _render_html_with_version(path: Path) -> HTMLResponse:
+    body = _STATIC_VER_RE.sub(rf"\g<1>{APP_VERSION}", path.read_text(encoding="utf-8"))
+    return HTMLResponse(
+        body,
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return _render_html_with_version(STATIC_DIR / "index.html")
 
 
 @app.get("/api/panels")

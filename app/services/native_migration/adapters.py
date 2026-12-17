@@ -1203,7 +1203,43 @@ class PostgresWriter(TableWriter):
         q = self._psql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
             self._psql.Identifier(table), col_list, placeholders
         )
-        execute_batch(cur, q, buf, page_size=min(len(buf), 200))
+        try:
+            cur.execute("SAVEPOINT pgmig_batch")
+            execute_batch(cur, q, buf, page_size=min(len(buf), 200))
+            cur.execute("RELEASE SAVEPOINT pgmig_batch")
+            return
+        except Exception as batch_exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT pgmig_batch")
+            except Exception:
+                pass
+            try:
+                cur.execute("RELEASE SAVEPOINT pgmig_batch")
+            except Exception:
+                pass
+            skipped = 0
+            for row in buf:
+                cur.execute("SAVEPOINT pgmig_row")
+                try:
+                    cur.execute(q, row)
+                    cur.execute("RELEASE SAVEPOINT pgmig_row")
+                except Exception as row_exc:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT pgmig_row")
+                    except Exception:
+                        pass
+                    try:
+                        cur.execute("RELEASE SAVEPOINT pgmig_row")
+                    except Exception:
+                        pass
+                    skipped += 1
+                    if skipped <= 5:
+                        self._note(f"batch insert skipped bad row in {table}: {row_exc}")
+            if skipped:
+                self._note(
+                    f"batch insert {table}: skipped {skipped}/{len(buf)} bad row(s) "
+                    f"after execute_batch error ({batch_exc})"
+                )
 
     def _flush_batch(self) -> None:
         buf = getattr(self, "_batch_buf", None) or []
@@ -1295,6 +1331,7 @@ class PostgresWriter(TableWriter):
         self._conn.commit()
 
     def reset_sequence(self, table: str) -> None:
+        self._flush_batch()
         cur = self._conn.cursor()
         safe = "".join(c for c in table if c.isalnum() or c == "_")
         if safe != table:
