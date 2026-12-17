@@ -706,6 +706,57 @@ def test_crit04_pg_redirect_drains_request_headers():
     asyncio.run(_run())
 
 
+# ---------------------------------------------------------------------------
+# HIGH-33 (part 3): backup panel security headers + auth throttle + pruning
+# ---------------------------------------------------------------------------
+
+def test_high33_backup_security_headers_and_setup_throttle(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.backup_main as bm
+    from app.services import backup_auth as ba
+
+    monkeypatch.setattr(ba, "BACKUP_PASSWORD_FILE", tmp_path / ".password")
+    monkeypatch.setattr(ba, "BACKUP_SECRET_FILE", tmp_path / ".session_secret")
+    monkeypatch.setattr(ba, "BACKUP_SETUP_TOKEN_FILE", tmp_path / ".setup_token")
+    ba._LOGIN_HITS.clear()
+    ba._LOGIN_LOCK_UNTIL.clear()
+    ba.issue_setup_token()
+
+    client = TestClient(bm.app)
+    r = client.get("/api/setup/status")
+    assert r.status_code == 200
+    assert r.headers.get("x-content-type-options") == "nosniff"
+    assert r.headers.get("x-frame-options") == "DENY"
+    assert r.headers.get("referrer-policy") == "same-origin"
+    assert "content-security-policy" not in {k.lower() for k in r.headers.keys()}
+
+    # Repeated bad setup_token attempts trigger 429
+    statuses = []
+    for _ in range(9):
+        resp = client.post(
+            "/api/setup/password",
+            json={
+                "password": "StrongPassword!123",
+                "password_confirm": "StrongPassword!123",
+                "setup_token": "wrong-token",
+            },
+        )
+        statuses.append(resp.status_code)
+    assert 429 in statuses
+
+    # Verify stale entries are pruned when exceeding _LOGIN_MAX_KEYS
+    monkeypatch.setattr(ba, "_LOGIN_MAX_KEYS", 2)
+    ba._LOGIN_HITS.clear()
+    ba._LOGIN_LOCK_UNTIL.clear()
+    for i in range(5):
+        ba._LOGIN_HITS[f"old-{i}"] = [1.0]
+    ba.login_is_throttled("fresh-ip")
+    assert len(ba._LOGIN_HITS) == 0
+    ba._LOGIN_HITS.clear()
+    ba._LOGIN_LOCK_UNTIL.clear()
+
+
+
 
 
 

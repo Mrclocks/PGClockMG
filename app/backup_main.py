@@ -181,26 +181,33 @@ def _set_session_cookie(resp: JSONResponse, cookie: str, request: Request) -> No
     )
 
 
+def _apply_security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    return resp
+
+
 @app.middleware("http")
 async def require_backup_session(request: Request, call_next):
     path = request.url.path
     if path in PUBLIC_PATHS or path.startswith("/static/"):
-        return await call_next(request)
+        return _apply_security_headers(await call_next(request))
 
     # First-run setup page is public HTML via /login
     if not backup_auth.password_is_set():
         if path.startswith("/api/") and path not in ("/api/setup/status", "/api/setup/password"):
-            return JSONResponse({"detail": "setup_required"}, status_code=403)
+            return _apply_security_headers(JSONResponse({"detail": "setup_required"}, status_code=403))
         if not path.startswith("/api/"):
-            return await call_next(request)
+            return _apply_security_headers(await call_next(request))
 
     cookie = request.cookies.get(backup_auth.COOKIE_NAME)
     if backup_auth.password_is_set() and not backup_auth.session_cookie_valid(cookie):
         if path.startswith("/api/"):
-            return _unauthorized()
-        return HTMLResponse(_login_redirect_hint(), status_code=401)
+            return _apply_security_headers(_unauthorized())
+        return _apply_security_headers(HTMLResponse(_login_redirect_hint(), status_code=401))
 
-    return await call_next(request)
+    return _apply_security_headers(await call_next(request))
 
 
 def _login_redirect_hint() -> str:
@@ -250,12 +257,16 @@ async def setup_status():
 
 @app.post("/api/setup/password")
 async def setup_password(body: PasswordSetup, request: Request):
+    client_key = (request.client.host if request.client else None) or "unknown"
+    if backup_auth.login_is_throttled(client_key):
+        raise HTTPException(429, "too_many_attempts")
     if backup_auth.password_is_set():
         raise HTTPException(400, "password_already_set")
     if body.password != body.password_confirm:
         raise HTTPException(400, "password_mismatch")
     # Validate first (do not burn the one-time token on password write failures).
     if not backup_auth.verify_setup_token(body.setup_token):
+        backup_auth.record_login_failure(client_key)
         raise HTTPException(403, "setup_token_invalid")
     backup_auth.clear_empty_password_file()
     try:
@@ -265,6 +276,7 @@ async def setup_password(body: PasswordSetup, request: Request):
     except OSError as exc:
         raise HTTPException(500, f"password_write_failed:{exc}") from exc
     # Only consume after the password is safely stored.
+    backup_auth.clear_login_failures(client_key)
     backup_auth.consume_setup_token(body.setup_token)
     cookie = backup_auth.create_session_cookie()
     resp = JSONResponse({"ok": True})
@@ -683,14 +695,19 @@ async def api_update_job():
 
 @app.post("/api/password/change")
 async def api_change_password(body: PasswordChange, request: Request):
+    client_key = (request.client.host if request.client else None) or "unknown"
+    if backup_auth.login_is_throttled(client_key):
+        raise HTTPException(429, "too_many_attempts")
     if body.password != body.password_confirm:
         raise HTTPException(400, "password_mismatch")
     if not backup_auth.check_password(body.current_password):
+        backup_auth.record_login_failure(client_key)
         raise HTTPException(401, "invalid_password")
     try:
         backup_auth.set_password(body.password)
     except backup_auth.PasswordPolicyError as exc:
         raise HTTPException(400, f"weak_password:{exc}") from exc
+    backup_auth.clear_login_failures(client_key)
     backup_auth.rotate_session_secret()
     cookie = backup_auth.create_session_cookie()
     resp = JSONResponse({"ok": True})
