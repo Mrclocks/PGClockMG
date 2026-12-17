@@ -434,11 +434,28 @@ async def _prepare_target_for_migration(migrator, target_db: str) -> None:
                 migrator, target_db, admin, password=preferred_pwd,
             )
 
+    prev_params = dict(migrator.params or {})
     migrator.params = migration_params_from_connection(
-        migrator.params.get("source_db") or migrator.params.get("source_db_type") or "sqlite",
+        prev_params.get("source_db") or prev_params.get("source_db_type") or "sqlite",
         target_db,
         admin,
     )
+    for opt_key in (
+        "skip_bad_user_rows",
+        "stronger_heal",
+        "disable_nodes_after_migrate",
+        "disable_nodes",
+        "relocate_inbound_certs",
+        "install_redirect",
+        "accept_experimental",
+        "source_panel",
+        "marzban_mode",
+        "upload_id",
+        "upload_bundle_id",
+        "force",
+    ):
+        if opt_key in prev_params:
+            migrator.params[opt_key] = prev_params[opt_key]
     migrator.params["_auto_db_credentials"] = True
 
 

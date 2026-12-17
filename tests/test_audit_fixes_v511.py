@@ -600,6 +600,52 @@ def test_high01_sync_alembic_for_startup_passes_allow_live_flag(monkeypatch):
     assert captured.get("conn", {}).get("_allow_live_alembic_heal") is True
 
 
+# ---------------------------------------------------------------------------
+# HIGH-19: _prepare_target_for_migration preserves user/job option flags
+# (e.g. skip_bad_user_rows=False) without retaining stale connection keys.
+# ---------------------------------------------------------------------------
+
+def test_high19_prepare_target_preserves_user_option_flags(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.services.native_migration import cross_db as cdb
+    from app.services.migrators.base import MigrationJob
+    import app.services.db_auth as db_auth
+
+    async def fake_ensure_admin(migrator, target_db, **kwargs):
+        return {
+            "host": "127.0.0.1",
+            "port": 5432,
+            "user": "pasarguard",
+            "password": "new_target_pwd",
+            "database": "pasarguard",
+        }
+
+    async def fake_ensure_db(migrator, target_db):
+        return None
+
+    monkeypatch.setattr(cdb, "_ensure_db_running", fake_ensure_db)
+    monkeypatch.setattr(db_auth, "ensure_target_auth_ready", fake_ensure_admin)
+
+    migrator = SimpleNamespace(
+        job=MigrationJob(),
+        params={
+            "source_db": "sqlite",
+            "target_db": "postgresql",
+            "target_db_password": "stale_password",
+            "skip_bad_user_rows": False,
+            "stronger_heal": True,
+            "source_panel": "marzban",
+        },
+    )
+    asyncio.run(cdb._prepare_target_for_migration(migrator, "postgresql"))
+    assert migrator.params["target_db_password"] == "new_target_pwd"
+    assert migrator.params.get("skip_bad_user_rows") is False
+    assert migrator.params.get("stronger_heal") is True
+    assert migrator.params.get("source_panel") == "marzban"
+
+
+
 
 
 
