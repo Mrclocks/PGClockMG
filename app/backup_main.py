@@ -46,7 +46,7 @@ from app.services.backup_telegram import (
 )
 from app.services.prerequisites import get_system_status, is_pasarguard_installed
 
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.1.1"
 
 
 def _dashboard_update_info() -> dict:
