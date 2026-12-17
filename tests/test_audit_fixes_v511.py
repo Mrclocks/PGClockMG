@@ -188,3 +188,48 @@ def test_crit01_postgres_flush_batch_recovers_single_bad_row():
     finally:
         _extras.execute_batch = orig_exec_batch
 
+
+# ---------------------------------------------------------------------------
+# CRIT-06: Cross-process .panel_busy lock seen across migrator / backup homes
+# ---------------------------------------------------------------------------
+
+def test_crit06_panel_busy_visible_across_different_backup_homes(tmp_path, monkeypatch):
+    import importlib
+    import app.config as cfg
+    import app.services.panel_job_lock as lock
+
+    dir_x = tmp_path / "pg-migrator"
+    dir_y = tmp_path / "pg-backup"
+    dir_x.mkdir()
+    dir_y.mkdir()
+
+    try:
+        # Process 1 (wizard) has BACKUP_HOME=dir_x, writes .panel_busy in dir_x
+        monkeypatch.setenv("PG_MIGRATOR_HOME", str(dir_x))
+        monkeypatch.setenv("PG_BACKUP_HOME", str(dir_x))
+        importlib.reload(cfg)
+        importlib.reload(lock)
+        lock.acquire_panel_busy(kind="migrate", job_id="job-cross-1")
+        assert (dir_x / ".panel_busy").is_file()
+
+        # Process 2 (backup panel) has BACKUP_HOME=dir_y, BASE_DIR=dir_y,
+        # and default migrator install dir pointed at dir_x
+        monkeypatch.setenv("PG_MIGRATOR_HOME", str(dir_y))
+        monkeypatch.setenv("PG_BACKUP_HOME", str(dir_y))
+        importlib.reload(cfg)
+        monkeypatch.setattr(cfg, "PG_MIGRATOR_INSTALL_DIR", dir_x, raising=False)
+        monkeypatch.setattr(cfg, "PG_BACKUP_INSTALL_DIR", dir_y, raising=False)
+        importlib.reload(lock)
+
+        busy = lock.read_panel_busy()
+        assert busy is not None, "backup process should see lock written in migrator dir"
+        assert busy["job_id"] == "job-cross-1"
+        assert lock.is_panel_busy_locked() is True
+    finally:
+        (dir_x / ".panel_busy").unlink(missing_ok=True)
+        monkeypatch.delenv("PG_MIGRATOR_HOME", raising=False)
+        monkeypatch.delenv("PG_BACKUP_HOME", raising=False)
+        importlib.reload(cfg)
+        importlib.reload(lock)
+
+
