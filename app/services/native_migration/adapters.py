@@ -1295,6 +1295,7 @@ class PostgresWriter(TableWriter):
         self._conn.commit()
 
     def reset_sequence(self, table: str) -> None:
+        self._flush_batch()
         cur = self._conn.cursor()
         safe = "".join(c for c in table if c.isalnum() or c == "_")
         if safe != table:
