@@ -8296,7 +8296,7 @@ async def _restore_data_files(job: MigrationJob, root: Path) -> None:
         if not data_src.is_dir():
             continue
         for item in data_src.iterdir():
-            if item.name in ("db.sqlite3", "certs", "templates"):
+            if item.name in ("db.sqlite3", "certs", "templates", "xray_config.json"):
                 continue  # already handled / skip sqlite
             dest = PASARGUARD_DATA / item.name
             try:

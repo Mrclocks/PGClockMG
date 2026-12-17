@@ -304,5 +304,38 @@ def test_crit08_update_step_buttons_reenables_btn_step4():
     assert res.returncode == 0, res.stderr
 
 
+# ---------------------------------------------------------------------------
+# HIGH-03: _restore_data_files must not overwrite rewritten xray_config.json
+# ---------------------------------------------------------------------------
+
+def test_high03_restore_data_files_preserves_rewritten_xray_config(tmp_path, monkeypatch):
+    from app.services import pg_restore as pr
+    from app.services.migrators.base import MigrationJob
+
+    backup_root = tmp_path / "backup"
+    marz_dir = backup_root / "var" / "lib" / "marzban"
+    marz_dir.mkdir(parents=True)
+    (marz_dir / "xray_config.json").write_text(
+        '{"log": {"access": "/var/lib/marzban/access.log"}}',
+        encoding="utf-8",
+    )
+
+    pg_data = tmp_path / "pg_data"
+    pg_dir = tmp_path / "pg_dir"
+    pg_data.mkdir()
+    pg_dir.mkdir()
+    monkeypatch.setattr(pr, "PASARGUARD_DATA", pg_data)
+    monkeypatch.setattr(pr, "PASARGUARD_DIR", pg_dir)
+
+    import asyncio
+    job = MigrationJob()
+    asyncio.run(pr._restore_data_files(job, backup_root))
+
+    out = (pg_data / "xray_config.json").read_text(encoding="utf-8")
+    assert "/var/lib/pasarguard/access.log" in out
+    assert "/var/lib/marzban/" not in out
+
+
+
 
 
