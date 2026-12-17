@@ -271,4 +271,38 @@ def test_crit07_self_uninstall_uses_systemd_run_and_falls_back(monkeypatch):
     assert kw2.get("start_new_session") is True
 
 
+# ---------------------------------------------------------------------------
+# CRIT-08: updateStepButtons re-enables #btnStep4 when not submitting
+# ---------------------------------------------------------------------------
+
+def test_crit08_update_step_buttons_reenables_btn_step4():
+    import subprocess
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parent.parent / "app/static/js/app.js").read_text(encoding="utf-8")
+    # Extract updateStepButtons function and verify behavior via Node
+    start = js.index("function updateStepButtons()")
+    end = js.index("async function goStep(", start)
+    fn_src = js[start:end]
+
+    script = f"""
+    const b4 = {{ disabled: true }};
+    const state = {{ _migrateStarting: false, phase: 'migrate', currentStep: 4 }};
+    const document = {{ getElementById: (id) => (id === 'btnStep4' ? b4 : null) }};
+    const canProceedStep1 = () => null;
+    const canProceedStep2 = () => null;
+    const canProceedStep3 = () => null;
+    const showStepBlock = () => {{}};
+    {fn_src}
+    updateStepButtons();
+    if (b4.disabled !== false) {{ console.error('expected b4.disabled=false'); process.exit(1); }}
+    state._migrateStarting = true;
+    updateStepButtons();
+    if (b4.disabled !== true) {{ console.error('expected b4.disabled=true while starting'); process.exit(2); }}
+    """
+    res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+
 

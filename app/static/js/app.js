@@ -1025,6 +1025,7 @@ function updateStepButtons() {
     if (b1) b1.disabled = !!canProceedStep1();
     if (b2) b2.disabled = !!canProceedStep2();
     if (b3) b3.disabled = !!canProceedStep3();
+    if (b4) b4.disabled = !!state._migrateStarting;
     if (state.phase === 'migrate' || state.currentStep >= 1) {
       if (state.currentStep === 1) showStepBlock(1, canProceedStep1());
       if (state.currentStep === 2) showStepBlock(2, canProceedStep2());
