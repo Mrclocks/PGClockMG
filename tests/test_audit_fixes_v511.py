@@ -756,6 +756,44 @@ def test_high33_backup_security_headers_and_setup_throttle(tmp_path, monkeypatch
     ba._LOGIN_LOCK_UNTIL.clear()
 
 
+# ---------------------------------------------------------------------------
+# MED-09: non-ASCII session cookie returns False (401, not 500) and concurrent
+# exclusive set_password returns "password_already_set" (not "weak_password:...").
+# ---------------------------------------------------------------------------
+
+def test_med09_non_ascii_cookie_and_concurrent_password_set(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.backup_main as bm
+    from app.services import backup_auth as ba
+
+    monkeypatch.setattr(ba, "BACKUP_PASSWORD_FILE", tmp_path / ".password")
+    monkeypatch.setattr(ba, "BACKUP_SECRET_FILE", tmp_path / ".session_secret")
+    monkeypatch.setattr(ba, "BACKUP_SETUP_TOKEN_FILE", tmp_path / ".setup_token")
+    ba._LOGIN_HITS.clear()
+    ba._LOGIN_LOCK_UNTIL.clear()
+
+    # Non-ASCII cookie must return False, never raise UnicodeEncodeError
+    assert ba.session_cookie_valid("سلام.امضا") is False
+
+    # Concurrent setup race: password_is_set() False initially, but exclusive open hits FileExistsError
+    tok = ba.issue_setup_token()
+    monkeypatch.setattr(ba, "password_is_set", lambda: False)
+    (tmp_path / ".password").write_text("already-there\n", encoding="utf-8")
+    monkeypatch.setattr(ba, "clear_empty_password_file", lambda: None)
+    client = TestClient(bm.app)
+    resp = client.post(
+        "/api/setup/password",
+        json={
+            "password": "StrongPassword!123",
+            "password_confirm": "StrongPassword!123",
+            "setup_token": tok,
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json().get("detail") == "password_already_set"
+
+
+
 
 
 

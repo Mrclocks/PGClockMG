@@ -176,7 +176,12 @@ def session_cookie_valid(value: str | None) -> bool:
     if not value or "." not in value:
         return False
     body, sig = value.rsplit(".", 1)
-    expected = hmac.new(get_session_secret(), body.encode("ascii"), hashlib.sha256).hexdigest()
+    try:
+        body_bytes = body.encode("ascii")
+        sig.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    expected = hmac.new(get_session_secret(), body_bytes, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return False
     try:

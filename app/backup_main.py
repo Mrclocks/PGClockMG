@@ -272,6 +272,8 @@ async def setup_password(body: PasswordSetup, request: Request):
     try:
         backup_auth.set_password(body.password, exclusive=True)
     except backup_auth.PasswordPolicyError as exc:
+        if str(exc) == "password_already_set":
+            raise HTTPException(400, "password_already_set") from exc
         raise HTTPException(400, f"weak_password:{exc}") from exc
     except OSError as exc:
         raise HTTPException(500, f"password_write_failed:{exc}") from exc
