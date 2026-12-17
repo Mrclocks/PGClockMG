@@ -233,3 +233,42 @@ def test_crit06_panel_busy_visible_across_different_backup_homes(tmp_path, monke
         importlib.reload(lock)
 
 
+# ---------------------------------------------------------------------------
+# CRIT-07: self_uninstall uses systemd-run to escape pg-migrator cgroup
+# ---------------------------------------------------------------------------
+
+def test_crit07_self_uninstall_uses_systemd_run_and_falls_back(monkeypatch):
+    import asyncio
+    import shutil
+    from app.services import self_uninstall as su
+
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return object()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    # Case 1: systemd-run available
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else None)
+    asyncio.run(su._do_uninstall(0))
+    assert len(calls) == 1
+    argv, _kw = calls[0]
+    assert argv[0] == "/usr/bin/systemd-run" or argv[0] == "systemd-run"
+    assert any(a.startswith("--unit=pg-migrator-uninstall-") for a in argv)
+    assert "--collect" in argv
+    assert "--no-block" in argv
+    assert "bash" in argv
+
+    # Case 2: systemd-run unavailable -> fallback to start_new_session bash
+    calls.clear()
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    asyncio.run(su._do_uninstall(0))
+    assert len(calls) == 1
+    argv2, kw2 = calls[0]
+    assert argv2[0] == "bash"
+    assert kw2.get("start_new_session") is True
+
+
+

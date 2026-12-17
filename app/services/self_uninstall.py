@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import tempfile
+import time
 from pathlib import Path
 
 INSTALL_DIR = Path("/opt/pg-migrator")
@@ -94,10 +96,25 @@ async def _do_uninstall(delay_sec: float) -> None:
         script = script.replace(placeholder, value)
     path.write_text(script, encoding="utf-8")
     os.chmod(path, 0o700)
-    # Detach so HTTP can finish
-    await asyncio.create_subprocess_exec(
-        "bash", str(path),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    # Detach so HTTP can finish; prefer systemd-run so systemctl stop pg-migrator
+    # does not kill the uninstall script inside the service cgroup.
+    systemd_run = shutil.which("systemd-run")
+    if systemd_run:
+        unit = f"pg-migrator-uninstall-{int(time.time())}"
+        await asyncio.create_subprocess_exec(
+            systemd_run,
+            f"--unit={unit}",
+            "--collect",
+            "--no-block",
+            "bash",
+            str(path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    else:
+        await asyncio.create_subprocess_exec(
+            "bash", str(path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
