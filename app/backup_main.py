@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -211,17 +212,28 @@ Redirecting to login…
 </body></html>"""
 
 
+_STATIC_VER_RE = re.compile(r'(/static/[^"\'\s?]+\?v=)[^"\'\s&>]+')
+
+
+def _render_backup_html() -> HTMLResponse:
+    body = _STATIC_VER_RE.sub(
+        rf"\g<1>{APP_VERSION}",
+        (STATIC_DIR / "backup.html").read_text(encoding="utf-8"),
+    )
+    return HTMLResponse(
+        body,
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
 @app.get("/login", response_class=HTMLResponse)
 async def login_page():
-    path = STATIC_DIR / "backup.html"
-    return FileResponse(path)
+    return _render_backup_html()
 
 
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
 async def index():
-    if not backup_auth.password_is_set():
-        return FileResponse(STATIC_DIR / "backup.html")
-    return FileResponse(STATIC_DIR / "backup.html")
+    return _render_backup_html()
 
 
 @app.get("/api/setup/status")

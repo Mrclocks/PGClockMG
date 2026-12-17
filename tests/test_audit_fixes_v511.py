@@ -479,6 +479,28 @@ def test_high34_auto_restore_toggle_uses_visible_ios_markup():
     assert "checked" in snippet
 
 
+# ---------------------------------------------------------------------------
+# HIGH-36 (cache): index.html and backup.html stamp APP_VERSION on /static/?v=
+# ---------------------------------------------------------------------------
+
+def test_high36_static_asset_version_stamped_at_serve_time():
+    import app.main as wizard_main
+    import app.backup_main as backup_main
+
+    wiz_resp = wizard_main._render_html_with_version(wizard_main.STATIC_DIR / "index.html")
+    wiz_html = wiz_resp.body.decode("utf-8")
+    assert f"/static/css/style.css?v={wizard_main.APP_VERSION}" in wiz_html
+    assert f"/static/js/app.js?v={wizard_main.APP_VERSION}" in wiz_html
+    assert "?v=4.5.8" not in wiz_html
+
+    bk_resp = backup_main._render_backup_html()
+    bk_html = bk_resp.body.decode("utf-8")
+    assert f"/static/js/backup.js?v={backup_main.APP_VERSION}" in bk_html
+    assert "?v=4.6.0" not in bk_html
+    assert "?v=4.5.8" not in bk_html
+
+
+
 
 
 
