@@ -437,6 +437,31 @@ def test_high26_start_migration_nonblocking_and_ordered(monkeypatch):
     asyncio.run(_run())
 
 
+# ---------------------------------------------------------------------------
+# HIGH-27: get_marzban_db_type ignores commented sample MySQL/MariaDB lines
+# ---------------------------------------------------------------------------
+
+def test_high27_get_marzban_db_type_ignores_comments(tmp_path, monkeypatch):
+    from app.services import prerequisites as pre
+
+    marz_dir = tmp_path / "marzban"
+    marz_data = tmp_path / "marzban_data"
+    marz_dir.mkdir()
+    marz_data.mkdir()
+    (marz_dir / ".env").write_text(
+        "# SQLALCHEMY_DATABASE_URL = 'mysql+pymysql://marzban:pass@127.0.0.1/marzban'\n"
+        "# MYSQL_ROOT_PASSWORD = secret\n"
+        "# mariadb sample\n"
+        "SQLALCHEMY_DATABASE_URL = 'sqlite:////var/lib/marzban/db.sqlite3'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pre, "MARZBAN_DIR", marz_dir)
+    monkeypatch.setattr(pre, "MARZBAN_DATA", marz_data)
+
+    assert pre.get_marzban_db_type() == "sqlite"
+
+
+
 
 
 
