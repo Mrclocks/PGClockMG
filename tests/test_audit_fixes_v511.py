@@ -336,6 +336,50 @@ def test_high03_restore_data_files_preserves_rewritten_xray_config(tmp_path, mon
     assert "/var/lib/marzban/" not in out
 
 
+# ---------------------------------------------------------------------------
+# HIGH-11: find_user_by_uuid O(1) lookup when uuid_index is a dict + no dupes
+# ---------------------------------------------------------------------------
+
+def test_high11_hiddify_find_user_by_uuid_no_full_scan_and_no_duplicates():
+    import asyncio
+    from uuid import UUID
+    from app.services.migrators.hiddify_pg_import import IMPORT_SCRIPT
+
+    # Extract find_user_by_uuid from IMPORT_SCRIPT
+    start = IMPORT_SCRIPT.index("async def find_user_by_uuid(")
+    end = IMPORT_SCRIPT.index("async def build_uuid_index(", start)
+    fn_src = IMPORT_SCRIPT[start:end]
+    ns = {"UUID": UUID}
+    exec(fn_src, ns)
+    find_user_by_uuid = ns["find_user_by_uuid"]
+
+    class CountingDB:
+        def __init__(self):
+            self.exec_calls = 0
+
+        async def execute(self, *args, **kwargs):
+            self.exec_calls += 1
+            raise AssertionError("DB full-table scan should not run when uuid_index dict is provided")
+
+    db = CountingDB()
+    uid1 = UUID("11111111-1111-1111-1111-111111111111")
+    uid2 = UUID("22222222-2222-2222-2222-222222222222")
+    idx = {}
+
+    # Missing user: must return None without querying DB
+    assert asyncio.run(find_user_by_uuid(db, uid1, idx)) is None
+    assert db.exec_calls == 0
+
+    # After creating user, script inserts into uuid_index; second lookup finds it (no duplicate)
+    fake_user = {"id": 42, "username": "alice"}
+    idx[str(uid1).lower()] = fake_user
+    assert asyncio.run(find_user_by_uuid(db, uid1, idx)) is fake_user
+    assert asyncio.run(find_user_by_uuid(db, uid2, idx)) is None
+    assert db.exec_calls == 0
+    assert "uuid_index[str(uid).lower()] = user" in IMPORT_SCRIPT
+
+
+
 
 
 
