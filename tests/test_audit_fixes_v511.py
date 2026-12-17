@@ -679,6 +679,34 @@ def test_high29_pg_redirect_mapping_skips_empty_and_root_old_path(tmp_path):
     assert idx.get("/old/u1") == "/sub/secret_u1"
 
 
+# ---------------------------------------------------------------------------
+# CRIT-04: pg-redirect _read_request drains HTTP headers before responding
+# ---------------------------------------------------------------------------
+
+def test_crit04_pg_redirect_drains_request_headers():
+    import asyncio
+    from tools.pg_redirect.server import _read_request
+
+    async def _run():
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b"GET /sub/old123 HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"User-Agent: v2rayNG/1.8\r\n"
+            b"Accept: */*\r\n"
+            b"\r\n"
+        )
+        reader.feed_eof()
+        method, path = await _read_request(reader)
+        assert (method, path) == ("GET", "/sub/old123")
+        # All header bytes must be drained so closing the socket won't send TCP RST
+        remaining = await reader.read()
+        assert remaining == b"", f"unread header bytes remained: {remaining!r}"
+
+    asyncio.run(_run())
+
+
+
 
 
 
