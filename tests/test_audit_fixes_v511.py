@@ -75,3 +75,116 @@ def test_crit02_postgres_reset_sequence_flushes_batch_before_max_id():
     nextval = w._conn.state["seq"] + 1
     assert max_id == 730
     assert nextval > max_id, f"expected nextval ({nextval}) > max_id ({max_id})"
+
+
+# ---------------------------------------------------------------------------
+# CRIT-01: PostgresWriter._flush_batch_insert savepoint + row-by-row fallback
+# ---------------------------------------------------------------------------
+
+def test_crit01_postgres_flush_batch_recovers_single_bad_row():
+    from psycopg2 import sql as psql
+    from app.services.native_migration.adapters import PostgresWriter
+
+    class FakeCursor:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, query, params=None):
+            s = str(query)
+            if s.startswith("SAVEPOINT "):
+                sp = s.split(" ", 1)[1].strip()
+                self.conn.savepoints[sp] = list(self.conn.uncommitted)
+                return
+            if s.startswith("ROLLBACK TO SAVEPOINT "):
+                sp = s.split(" ", 3)[3].strip()
+                self.conn.uncommitted = list(self.conn.savepoints[sp])
+                self.conn.in_error = False
+                return
+            if s.startswith("RELEASE SAVEPOINT "):
+                sp = s.split(" ", 2)[2].strip()
+                self.conn.savepoints.pop(sp, None)
+                return
+            if self.conn.in_error:
+                raise RuntimeError("current transaction is aborted")
+            if params is not None:
+                # Simulate execute_batch sending single-row params or list
+                row_id, name = params
+                if name == "BAD_ROW":
+                    self.conn.in_error = True
+                    raise ValueError("invalid input syntax for row")
+                self.conn.uncommitted.append((row_id, name))
+
+        def copy_expert(self, sql, stream):
+            if self.conn.in_error:
+                raise RuntimeError("current transaction is aborted")
+            buf_rows = []
+            for line in stream.getvalue().splitlines():
+                if not line:
+                    continue
+                rid, name = line.split("\t", 1)
+                if name == "BAD_ROW":
+                    self.conn.in_error = True
+                    raise ValueError("COPY bad row")
+                buf_rows.append((int(rid), name))
+            self.conn.uncommitted.extend(buf_rows)
+
+        def mogrify(self, query, params):
+            return b"INSERT"
+
+    class FakeConn:
+        def __init__(self):
+            self.committed = []
+            self.uncommitted = []
+            self.savepoints = {}
+            self.in_error = False
+
+        def cursor(self):
+            return FakeCursor(self)
+
+        def commit(self):
+            if self.in_error:
+                raise RuntimeError("cannot commit aborted txn")
+            self.committed.extend(self.uncommitted)
+            self.uncommitted.clear()
+
+        def rollback(self):
+            self.uncommitted.clear()
+            self.in_error = False
+
+    # Monkeypatch execute_batch to iterate cur.execute(q, row) just like psycopg2
+    import psycopg2.extras as _extras
+    orig_exec_batch = _extras.execute_batch
+
+    def fake_execute_batch(cur, q, argslist, page_size=100):
+        for row in argslist:
+            cur.execute(q, row)
+
+    _extras.execute_batch = fake_execute_batch
+    try:
+        conn = FakeConn()
+        w = object.__new__(PostgresWriter)
+        w._conn = conn
+        w._bulk_load_active = True
+        w._batch_buf = []
+        w._batch_table = None
+        w._batch_columns = None
+        w._col_types = {"groups": {"id": "integer", "name": "text"}}
+        w._enum_labels = {}
+        w._not_null = {"groups": set()}
+        w._max_len = {"groups": {}}
+        w._value_clears = {}
+        notes = []
+        w._log = notes.append
+        w._psql = psql
+        w._Json = None
+
+        for i in range(1, 601):
+            name = "BAD_ROW" if i == 300 else f"g{i}"
+            w.insert("groups", ["id", "name"], (i, name))
+        w.commit()
+
+        assert len(conn.committed) == 599
+        assert any("skipped 1/500" in n.lower() for n in notes)
+    finally:
+        _extras.execute_batch = orig_exec_batch
+
