@@ -557,6 +557,50 @@ def test_crit05_marzban_finalize_keeps_pristine_target_password(tmp_path, monkey
     assert "8443" in final_env
 
 
+# ---------------------------------------------------------------------------
+# HIGH-01: sync_alembic_for_startup passes _allow_live_alembic_heal=True for
+# the PasarGuard target DB, while source guard remains intact.
+# ---------------------------------------------------------------------------
+
+def test_high01_sync_alembic_for_startup_passes_allow_live_flag(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.services import pasarguard_ops as ops
+    from app.services.migrators.base import MigrationJob
+
+    captured = {}
+
+    async def fake_read_ver(migrator, target_db):
+        return "old_unknown_rev"
+
+    async def fake_heads(migrator):
+        return ["new_head_rev"]
+
+    async def fake_known(migrator, rev):
+        return False
+
+    async def fake_heal(migrator, target_db, conn, missing_revision=None):
+        captured["conn"] = dict(conn)
+        return True
+
+    async def fake_upgrade(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(ops, "read_target_alembic_version", fake_read_ver)
+    monkeypatch.setattr(ops, "get_alembic_head_revisions", fake_heads)
+    monkeypatch.setattr(ops, "_revision_known_to_pasarguard", fake_known)
+    monkeypatch.setattr(ops, "heal_unknown_alembic_revision", fake_heal)
+    monkeypatch.setattr(ops, "_run_alembic_upgrade_head_with_heal", fake_upgrade)
+
+    migrator = SimpleNamespace(
+        job=MigrationJob(),
+        params={"target_db": "postgresql", "target_db_name": "pasarguard"},
+    )
+    asyncio.run(ops.sync_alembic_for_startup(migrator, "postgresql", data_filled=True))
+    assert captured.get("conn", {}).get("_allow_live_alembic_heal") is True
+
+
+
 
 
 
