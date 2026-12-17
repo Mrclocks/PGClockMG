@@ -500,6 +500,64 @@ def test_high36_static_asset_version_stamped_at_serve_time():
     assert "?v=4.5.8" not in bk_html
 
 
+# ---------------------------------------------------------------------------
+# CRIT-05: Marzban _finalize_env_after_convert preserves pristine target DB
+# credentials captured before Marzban .env merge, while keeping merged keys.
+# ---------------------------------------------------------------------------
+
+def test_crit05_marzban_finalize_keeps_pristine_target_password(tmp_path, monkeypatch):
+    import asyncio
+    from app.services.migrators import marzban as mz
+    from app.services.migrators.base import MigrationJob
+
+    pg_dir = tmp_path / "pasarguard"
+    marz_dir = tmp_path / "marzban"
+    backup_dir = tmp_path / "backups"
+    pg_dir.mkdir()
+    marz_dir.mkdir()
+    backup_dir.mkdir()
+
+    pg_env_path = pg_dir / ".env"
+    pg_env_path.write_text(
+        "SQLALCHEMY_DATABASE_URL = 'postgresql+asyncpg://pasarguard:TARGET_SECRET@127.0.0.1:5432/pasarguard'\n"
+        "POSTGRES_USER = 'pasarguard'\n"
+        "POSTGRES_PASSWORD = 'TARGET_SECRET'\n"
+        "POSTGRES_DB = 'pasarguard'\n"
+        "PASARGUARD_DB_ENGINE = 'postgresql'\n",
+        encoding="utf-8",
+    )
+    (marz_dir / ".env").write_text(
+        "SQLALCHEMY_DATABASE_URL = 'mysql+pymysql://marzban:MARZBAN_OLD_PASS@127.0.0.1:3306/marzban'\n"
+        "MYSQL_ROOT_PASSWORD = 'MARZBAN_OLD_PASS'\n"
+        "UVICORN_PORT = 8443\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(mz, "PASARGUARD_ENV", pg_env_path)
+    monkeypatch.setattr(mz, "MARZBAN_DIR", marz_dir)
+    monkeypatch.setattr(mz, "BACKUP_DIR", backup_dir)
+    monkeypatch.setattr(mz, "pin_xray_json_env", lambda **k: None)
+
+    job = MigrationJob()
+    migrator = mz.MarzbanMigrator(
+        job,
+        {"source_panel": "marzban", "source_db": "mysql", "target_db": "postgresql"},
+    )
+    # Simulate _migrate capturing pristine env BEFORE _apply_live_marzban_env
+    migrator._capture_pristine_target_env()
+    asyncio.run(migrator._apply_live_marzban_env("postgresql"))
+    # Snapshot taken after merge (existing behavior for _force_env_sqlite)
+    post_merge_snapshot = pg_env_path.read_text(encoding="utf-8")
+    # Finalize with no explicit target password in params
+    asyncio.run(migrator._finalize_env_after_convert("postgresql", post_merge_snapshot))
+
+    final_env = pg_env_path.read_text(encoding="utf-8")
+    assert "TARGET_SECRET" in final_env
+    assert "MARZBAN_OLD_PASS" not in final_env
+    assert "8443" in final_env
+
+
+
 
 
 
