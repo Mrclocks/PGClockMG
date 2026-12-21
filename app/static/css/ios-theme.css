@@ -1,0 +1,1712 @@
+/* ==========================================================================
+   PGClockMG × PGClockBot — Unified iOS Liquid Glass Design System
+   Applies consistently to both Wizard (index.html) and Backup (backup.html).
+   Supports Dark (default) and Light themes, RTL (fa) and LTR (en, ru).
+   ========================================================================== */
+
+:root,
+:root[data-theme="dark"] {
+  /* Core surfaces */
+  --bg: #09090b;
+  --bg-mesh-1: rgba(249, 115, 22, 0.085);
+  --bg-mesh-2: rgba(59, 130, 246, 0.055);
+  --surface: #111114;
+  --surface-2: #18181c;
+  --bg-card: #111114;
+  --bg-elevated: #18181c;
+  --box-bg: rgba(255, 255, 255, 0.032);
+
+  /* Text */
+  --text: #fafafa;
+  --fg: #fafafa;
+  --text-muted: #a1a1aa;
+  --muted: #a1a1aa;
+  --text-dim: #71717a;
+  --dim: #71717a;
+
+  /* Borders */
+  --line: rgba(255, 255, 255, 0.085);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-soft: rgba(255, 255, 255, 0.085);
+  --border-hover: rgba(255, 255, 255, 0.18);
+
+  /* Brand (PGClockBot Signature Orange) */
+  --brand: #f97316;
+  --brand-fg: #fb923c;
+  --brand-soft: rgba(249, 115, 22, 0.14);
+  --brand-line: rgba(249, 115, 22, 0.65);
+  --primary: #f97316;
+  --primary-hover: #ea580c;
+  --primary-glow: rgba(249, 115, 22, 0.22);
+  --primary-soft: rgba(249, 115, 22, 0.14);
+  --sel-bg: rgba(249, 115, 22, 0.12);
+  --sel-line: rgba(249, 115, 22, 0.72);
+  --orange: #fb923c;
+
+  /* Semantic Status */
+  --ok: #22c55e;
+  --ok-fg: #86efac;
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --ok-line: rgba(34, 197, 94, 0.38);
+  --success: #22c55e;
+  --success-bg: rgba(34, 197, 94, 0.13);
+  --success-border: rgba(34, 197, 94, 0.38);
+
+  --warn: #eab308;
+  --warn-fg: #fde047;
+  --warn-soft: rgba(234, 179, 8, 0.13);
+  --warn-line: rgba(234, 179, 8, 0.36);
+  --warning: #eab308;
+  --warning-bg: rgba(234, 179, 8, 0.12);
+  --warning-border: rgba(234, 179, 8, 0.36);
+
+  --danger: #ef4444;
+  --danger-fg: #fca5a5;
+  --danger-soft: rgba(239, 68, 68, 0.14);
+  --danger-line: rgba(239, 68, 68, 0.48);
+  --error: #ef4444;
+  --error-bg: rgba(239, 68, 68, 0.13);
+  --error-border: rgba(239, 68, 68, 0.45);
+
+  --info-bg: #111114;
+  --info-border: rgba(255, 255, 255, 0.085);
+
+  /* Tinted Icon Tiles */
+  --blue-bg: rgba(59, 130, 246, 0.16);   --blue-fg: #93c5fd;
+  --green-bg: rgba(34, 197, 94, 0.16);   --green-fg: #86efac;
+  --orange-bg: rgba(249, 115, 22, 0.16); --orange-fg: #fb923c;
+  --purple-bg: rgba(168, 85, 247, 0.16); --purple-fg: #d8b4fe;
+  --sky-bg: rgba(14, 165, 233, 0.16);    --sky-fg: #7dd3fc;
+  --cyan-bg: rgba(14, 165, 233, 0.16);   --cyan-fg: #7dd3fc;
+  --red-bg: rgba(239, 68, 68, 0.16);     --red-fg: #fca5a5;
+
+  /* Frosted Liquid Glass */
+  --glass-bg: rgba(24, 24, 28, 0.66);
+  --glass-line: rgba(255, 255, 255, 0.12);
+  --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 8px 30px rgba(0, 0, 0, 0.36);
+  --pop-glass: rgba(20, 20, 24, 0.88);
+  --pop-shadow: 0 20px 48px rgba(0, 0, 0, 0.48);
+
+  --track: rgba(255, 255, 255, 0.12);
+  --code-bg: rgba(0, 0, 0, 0.42);
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+
+  /* Consistent Geometry & Spacing Scale */
+  --radius: 22px;
+  --inner-radius: 16px;
+  --radius-sm: 12px;
+  --r-sm: 10px;
+  --radius-pill: 999px;
+  --control-h: 44px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+}
+
+:root[data-theme="light"] {
+  --bg: #f5f5f7;
+  --bg-mesh-1: rgba(249, 115, 22, 0.075);
+  --bg-mesh-2: rgba(59, 130, 246, 0.05);
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --bg-card: #ffffff;
+  --bg-elevated: #f4f4f5;
+  --box-bg: rgba(0, 0, 0, 0.028);
+
+  --text: #18181b;
+  --fg: #18181b;
+  --text-muted: #52525b;
+  --muted: #52525b;
+  --text-dim: #71717a;
+  --dim: #71717a;
+
+  --line: rgba(0, 0, 0, 0.08);
+  --line-strong: rgba(0, 0, 0, 0.15);
+  --border: rgba(0, 0, 0, 0.085);
+  --border-soft: rgba(0, 0, 0, 0.08);
+  --border-hover: rgba(0, 0, 0, 0.18);
+
+  --brand: #f97316;
+  --brand-fg: #c2410c;
+  --brand-soft: rgba(249, 115, 22, 0.11);
+  --brand-line: rgba(234, 88, 12, 0.62);
+  --primary: #ea580c;
+  --primary-hover: #c2410c;
+  --primary-glow: rgba(249, 115, 22, 0.18);
+  --primary-soft: rgba(249, 115, 22, 0.11);
+  --sel-bg: rgba(249, 115, 22, 0.1);
+  --sel-line: rgba(234, 88, 12, 0.65);
+  --orange: #c2410c;
+
+  --ok: #16a34a;
+  --ok-fg: #15803d;
+  --ok-soft: rgba(22, 163, 74, 0.11);
+  --ok-line: rgba(22, 163, 74, 0.35);
+  --success: #16a34a;
+  --success-bg: rgba(22, 163, 74, 0.1);
+  --success-border: rgba(22, 163, 74, 0.34);
+
+  --warn: #ca8a04;
+  --warn-fg: #a16207;
+  --warn-soft: rgba(202, 138, 4, 0.12);
+  --warn-line: rgba(202, 138, 4, 0.35);
+  --warning: #ca8a04;
+  --warning-bg: rgba(202, 138, 4, 0.11);
+  --warning-border: rgba(202, 138, 4, 0.35);
+
+  --danger: #dc2626;
+  --danger-fg: #b91c1c;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --danger-line: rgba(220, 38, 38, 0.42);
+  --error: #dc2626;
+  --error-bg: rgba(220, 38, 38, 0.09);
+  --error-border: rgba(220, 38, 38, 0.38);
+
+  --info-bg: #ffffff;
+  --info-border: rgba(0, 0, 0, 0.08);
+
+  --blue-bg: #dbeafe;   --blue-fg: #1d4ed8;
+  --green-bg: #dcfce7;  --green-fg: #15803d;
+  --orange-bg: #ffedd5; --orange-fg: #c2410c;
+  --purple-bg: #f3e8ff; --purple-fg: #7e22ce;
+  --sky-bg: #e0f2fe;    --sky-fg: #0369a1;
+  --cyan-bg: #e0f2fe;   --cyan-fg: #0369a1;
+  --red-bg: #fee2e2;    --red-fg: #b91c1c;
+
+  --glass-bg: rgba(255, 255, 255, 0.74);
+  --glass-line: rgba(0, 0, 0, 0.08);
+  --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 8px 26px rgba(0, 0, 0, 0.08);
+  --pop-glass: rgba(255, 255, 255, 0.94);
+  --pop-shadow: 0 20px 48px rgba(0, 0, 0, 0.14);
+
+  --track: rgba(0, 0, 0, 0.09);
+  --code-bg: rgba(0, 0, 0, 0.045);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.06);
+}
+
+/* ==========================================================================
+   Base & Zero-Overflow Guardrails
+   ========================================================================== */
+
+body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(640px 420px at 85% -5%, var(--bg-mesh-1), transparent 70%),
+    radial-gradient(560px 380px at 10% 10%, var(--bg-mesh-2), transparent 70%);
+  background-attachment: fixed;
+  color: var(--fg);
+  transition: background-color 200ms ease, color 200ms ease;
+}
+
+.app {
+  max-width: 720px;
+  padding: 14px 16px 56px;
+}
+
+.app.backup-app {
+  max-width: 740px;
+  padding-bottom: calc(108px + env(safe-area-inset-bottom, 0px));
+}
+
+/* Strict zero-overflow protection for all grids, flex rows, and inputs */
+.form-row,
+.db-cred-grid,
+.specs-grid,
+.panel-grid,
+.db-grid,
+.choice-grid,
+.backup-split-grid,
+.backup-icon-grid,
+.transfer-summary-grid,
+.incomplete-transfer-grid {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.form-row > *,
+.db-cred-grid > *,
+.specs-grid > *,
+.panel-grid > *,
+.db-grid > *,
+.choice-grid > *,
+.backup-split-grid > *,
+.backup-icon-grid > *,
+.pwd-field-row,
+.pwd-field-row > *,
+.install-cmd-row,
+.install-cmd-row > *,
+.form-group,
+.backup-select,
+.backup-settings-head-body,
+.backup-section-head-body,
+.toggle-text {
+  min-width: 0;
+  max-width: 100%;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea,
+.text-input,
+.pwd-field-input {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--box-bg);
+  color: var(--fg);
+  padding: 0 16px;
+  min-height: var(--control-h);
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+textarea,
+textarea.text-input {
+  border-radius: var(--inner-radius);
+  padding: 12px 16px;
+  min-height: 96px;
+  resize: vertical;
+}
+
+input[type="time"],
+input[type="date"],
+input[type="number"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus,
+select:focus,
+textarea:focus,
+.text-input:focus,
+.pwd-field-input:focus {
+  outline: none;
+  border-color: var(--brand-line);
+  box-shadow: 0 0 0 3px var(--brand-soft);
+  background: var(--surface);
+}
+
+.form-group {
+  margin-bottom: 14px;
+}
+
+.form-group label,
+.pwd-field-label {
+  display: block;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 6px;
+  padding-inline: 4px;
+}
+
+.pwd-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.form-row:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.form-row .form-group {
+  margin-bottom: 0;
+}
+
+.db-cred-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 520px) {
+  .form-row,
+  .db-cred-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ==========================================================================
+   Floating iOS Liquid Glass Header + Brand Lockup + Language Dropdown
+   ========================================================================== */
+
+.header {
+  position: sticky;
+  top: 12px;
+  z-index: 40;
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(1.65);
+  -webkit-backdrop-filter: blur(20px) saturate(1.65);
+  border: 1px solid var(--glass-line);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--glass-shadow);
+  padding: 8px 12px;
+  margin-bottom: 22px;
+  gap: 12px;
+  border-bottom: 1px solid var(--glass-line);
+}
+
+.header-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* Circular 40px emblem; stacked title + borderless version stays <= 40px */
+.header .logo {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  border-radius: var(--radius-pill);
+  padding: 4px;
+  background: linear-gradient(135deg, #fb923c 0%, #ea580c 100%);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 2px 10px rgba(249, 115, 22, 0.28);
+}
+
+.header-brand > div:last-child,
+.header-titles {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  max-height: 40px;
+}
+
+.header h1 {
+  font-size: 0.96rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  margin: 0;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-version {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 500;
+  line-height: 1.05;
+  color: var(--muted);
+  direction: ltr;
+  letter-spacing: 0.02em;
+}
+
+html[dir="rtl"] .header-version {
+  text-align: right;
+}
+
+html[dir="ltr"] .header-version {
+  text-align: left;
+}
+
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* Unified Compact Language Dropdown (Wizard & Backup) */
+.lang-dropdown,
+.backup-lang {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.lang-trigger,
+.backup-lang-trigger {
+  height: 36px;
+  min-width: 62px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--box-bg);
+  color: var(--fg);
+  font-size: 0.78rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.lang-trigger:hover,
+.backup-lang-trigger:hover {
+  background: var(--surface-2);
+  border-color: var(--border-hover);
+}
+
+.lang-caret,
+.backup-lang-caret {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  transition: transform 160ms ease;
+}
+
+.lang-dropdown.is-open .lang-caret,
+.backup-lang.is-open .backup-lang-caret {
+  transform: rotate(180deg);
+}
+
+.lang-menu,
+.backup-lang-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  inset-inline-end: 0;
+  min-width: 144px;
+  padding: 6px;
+  margin: 0;
+  list-style: none;
+  border-radius: var(--inner-radius);
+  background: var(--pop-glass);
+  backdrop-filter: blur(22px) saturate(1.65);
+  -webkit-backdrop-filter: blur(22px) saturate(1.65);
+  border: 1px solid var(--glass-line);
+  box-shadow: var(--pop-shadow);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lang-menu.hidden,
+.backup-lang-menu.hidden {
+  display: none !important;
+}
+
+.lang-menu .lang-btn,
+.backup-lang-menu li {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 0.82rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: start;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.lang-menu .lang-btn:hover,
+.backup-lang-menu li:hover {
+  background: var(--box-bg);
+}
+
+.lang-menu .lang-btn.is-active,
+.backup-lang-menu li[aria-selected="true"] {
+  background: var(--sel-bg);
+  color: var(--brand-fg);
+}
+
+.lang-code-tag {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+.lang-menu .lang-btn.is-active .lang-code-tag {
+  color: var(--brand-fg);
+}
+
+/* Circular Theme Toggle Button */
+.theme-toggle-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--box-bg);
+  color: var(--fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease;
+}
+
+.theme-toggle-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-hover);
+}
+
+.theme-toggle-btn:active {
+  transform: scale(0.94);
+}
+
+.theme-toggle-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.theme-toggle-btn .ico-moon { display: none; }
+:root[data-theme="light"] .theme-toggle-btn .ico-sun { display: none; }
+:root[data-theme="light"] .theme-toggle-btn .ico-moon { display: block; }
+
+/* Backup logout button in header */
+.backup-logout-btn {
+  height: 36px !important;
+  min-height: 36px !important;
+  padding: 0 12px !important;
+  font-size: 0.78rem !important;
+  border-radius: var(--radius-pill) !important;
+}
+
+/* ==========================================================================
+   Compact Pill Stepper (.steps)
+   ========================================================================== */
+
+.steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  margin-bottom: 20px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.steps::-webkit-scrollbar { display: none; }
+
+.steps:empty {
+  display: none;
+}
+
+.step {
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 5px 13px;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--box-bg);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.step.active {
+  background: var(--sel-bg);
+  color: var(--brand-fg);
+}
+
+.step.active .step-num {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #ffffff;
+}
+
+.step.done {
+  color: var(--ok-fg);
+}
+
+.step.done .step-num {
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+  color: var(--ok-fg);
+}
+
+.step-line {
+  display: none;
+}
+
+/* ==========================================================================
+   Panels, Cards, Typography & Spacing
+   ========================================================================== */
+
+.panel {
+  animation: iosViewIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes iosViewIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.panel > h2 {
+  font-size: 1.2rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+  margin-bottom: 6px;
+}
+
+.desc {
+  font-size: 0.875rem;
+  color: var(--muted);
+  margin-bottom: 16px;
+  line-height: 1.65;
+}
+
+.desc-sm {
+  font-size: 0.8rem;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.section-title {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--fg);
+  margin-bottom: 6px;
+}
+
+/* Unified Surface Cards */
+.welcome-card,
+.info-box,
+.summary-card,
+.db-info-card,
+.detected-db-card,
+.cleanup-card,
+.restore-options,
+.progress-panel,
+.result-card,
+.success-card,
+.warning-card,
+.warnings-box,
+.block-msg,
+.uninstall-card,
+.upload-resource-card,
+.redirect-verify-box,
+.backup-section-card,
+.backup-settings-card,
+.backup-run-box,
+.backup-item {
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+.welcome-card {
+  padding: 20px;
+}
+
+.welcome-header {
+  margin-bottom: 16px;
+}
+
+.welcome-header h2 {
+  font-size: 1.25rem;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.welcome-note {
+  font-size: 0.82rem;
+  color: var(--muted);
+  margin-bottom: 14px;
+}
+
+.info-box,
+.summary-card,
+.db-info-card,
+.detected-db-card,
+.cleanup-card,
+.restore-options,
+.progress-panel,
+.success-card,
+.uninstall-card,
+.upload-resource-card,
+.redirect-verify-box {
+  padding: 16px 18px;
+  margin-bottom: 14px;
+}
+
+.warning-card,
+.warnings-box {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--fg);
+  border-radius: var(--inner-radius);
+}
+
+.block-msg {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-fg);
+  border-radius: var(--inner-radius);
+}
+
+.success-card {
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+/* Welcome Goals — iOS Grouped Vertical Rows */
+.choice-grid.welcome-goals,
+.choice-grid.choice-grid-3 {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  background: var(--box-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  margin: 14px 0;
+}
+
+.choice-grid.welcome-goals .choice-card,
+.choice-grid.choice-grid-3 .choice-card {
+  width: 100%;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  text-align: start;
+  gap: 14px;
+  padding: 15px 16px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  position: relative;
+  transition: background-color 150ms ease;
+}
+
+.choice-grid.welcome-goals .choice-card + .choice-card,
+.choice-grid.choice-grid-3 .choice-card + .choice-card {
+  border-top: 1px solid var(--line);
+}
+
+.choice-grid.welcome-goals .choice-card:hover,
+.choice-grid.choice-grid-3 .choice-card:hover {
+  background: var(--surface-2);
+  transform: none;
+}
+
+.choice-grid.welcome-goals .choice-card:active,
+.choice-grid.choice-grid-3 .choice-card:active {
+  background: var(--sel-bg);
+}
+
+.choice-grid.welcome-goals .choice-card .choice-copy,
+.choice-grid.choice-grid-3 .choice-card .choice-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.choice-card strong {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.choice-card .choice-copy span,
+.choice-card > span:not(.choice-icon):not(.choice-chevron) {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.choice-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--dim);
+  flex-shrink: 0;
+}
+
+html[dir="ltr"] .choice-chevron {
+  transform: rotate(180deg);
+}
+
+/* Rounded-Square Non-Interactive Icon Tiles (PGClockBot Rule) */
+.choice-icon {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  border-radius: var(--inner-radius);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--orange-bg);
+  color: var(--orange-fg);
+  border: none;
+  flex-shrink: 0;
+}
+
+.choice-icon .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.icon-tone-orange { background: var(--orange-bg) !important; color: var(--orange-fg) !important; }
+.icon-tone-blue   { background: var(--blue-bg) !important;   color: var(--blue-fg) !important; }
+.icon-tone-green  { background: var(--green-bg) !important;  color: var(--green-fg) !important; }
+.icon-tone-cyan   { background: var(--sky-bg) !important;    color: var(--sky-fg) !important; }
+.icon-tone-purple { background: var(--purple-bg) !important; color: var(--purple-fg) !important; }
+.icon-tone-red    { background: var(--red-bg) !important;    color: var(--red-fg) !important; }
+.icon-tone-neutral { background: var(--box-bg) !important;   color: var(--muted) !important; }
+
+/* Selectable Panel / DB Grid Cards */
+.panel-grid,
+.db-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 520px) {
+  .panel-grid,
+  .db-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.panel-card,
+.db-card {
+  border-radius: var(--inner-radius);
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  padding: 14px 16px;
+  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+
+.panel-card:hover,
+.db-card:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+.panel-card.selected,
+.db-card.selected {
+  background: var(--sel-bg);
+  border-color: var(--sel-line);
+  box-shadow: none;
+}
+
+/* ==========================================================================
+   PGClockBot Pill Buttons
+   ========================================================================== */
+
+.btn {
+  min-height: var(--control-h);
+  padding: 0 20px;
+  border-radius: var(--radius-pill);
+  font-size: 0.88rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  border: 1px solid var(--line-strong);
+  background: var(--box-bg);
+  color: var(--fg);
+  transition: background-color 150ms ease, border-color 150ms ease, transform 140ms ease, opacity 140ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.btn-sm {
+  min-height: 36px;
+  height: 36px;
+  padding: 0 14px;
+  font-size: 0.8rem;
+}
+
+.btn-lg {
+  min-height: 46px;
+  padding: 0 24px;
+  font-size: 0.92rem;
+}
+
+/* Primary: PGClockBot translucent brand tint + 1.5px vivid brand border */
+.btn-primary,
+.btn-panel-enter,
+.backup-app .btn-primary,
+.backup-update-banner .btn-primary,
+#btnDashUpdateGo.btn-primary {
+  background: var(--brand-soft);
+  border: 1.5px solid var(--brand-line);
+  color: var(--brand-fg);
+  box-shadow: none;
+}
+
+.btn-primary:hover:not(:disabled),
+.btn-panel-enter:hover:not(:disabled),
+.backup-app .btn-primary:hover:not(:disabled),
+.backup-update-banner .btn-primary:hover:not(:disabled),
+#btnDashUpdateGo.btn-primary:hover:not(:disabled) {
+  background: rgba(249, 115, 22, 0.22);
+  border-color: var(--brand);
+  color: var(--brand-fg);
+  box-shadow: none;
+}
+
+.btn-back,
+.btn-secondary,
+.btn-ghost,
+.btn-copy,
+.btn-github-star,
+.backup-app #btnUpdateCheck.btn-back {
+  background: var(--box-bg);
+  border: 1px solid var(--line-strong);
+  color: var(--fg);
+}
+
+.btn-back:hover:not(:disabled),
+.btn-secondary:hover:not(:disabled),
+.btn-ghost:hover:not(:disabled),
+.btn-copy:hover:not(:disabled),
+.btn-github-star:hover:not(:disabled),
+.backup-app #btnUpdateCheck.btn-back:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-hover);
+}
+
+.btn-orange,
+.backup-app .btn-orange {
+  background: var(--warn-soft);
+  border: 1.5px solid var(--warn-line);
+  color: var(--warn-fg);
+}
+
+.btn-orange:hover:not(:disabled),
+.backup-app .btn-orange:hover:not(:disabled) {
+  background: rgba(234, 179, 8, 0.22);
+  border-color: var(--warn);
+  color: var(--warn-fg);
+}
+
+.btn-danger,
+.btn-danger-solid {
+  background: var(--danger-soft);
+  border: 1.5px solid var(--danger-line);
+  color: var(--danger-fg);
+}
+
+.btn-danger:hover:not(:disabled),
+.btn-danger-solid:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: var(--danger);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 18px;
+  flex-wrap: wrap;
+}
+
+.actions-center {
+  justify-content: center;
+}
+
+/* ==========================================================================
+   Segmented Controls, Upload Zone, Code Boxes & Collapsible Log Drawer
+   ========================================================================== */
+
+.upload-mode-tabs,
+.restore-mode-tabs {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--box-bg);
+  border: 1px solid var(--line);
+  gap: 2px;
+  margin-bottom: 14px;
+  max-width: 100%;
+}
+
+.upload-mode-btn,
+.restore-mode-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+  white-space: nowrap;
+}
+
+.upload-mode-btn.active,
+.restore-mode-btn.active {
+  background: var(--sel-bg);
+  color: var(--brand-fg);
+}
+
+.upload-zone {
+  border-radius: var(--radius);
+  border: 1.5px dashed var(--line-strong);
+  background: var(--box-bg);
+  padding: 28px 18px;
+  text-align: center;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.upload-zone:hover,
+.upload-zone.dragover {
+  border-color: var(--brand-line);
+  background: var(--sel-bg);
+}
+
+.upload-zone .link {
+  color: var(--brand-fg);
+  font-weight: 600;
+}
+
+.install-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.install-cmd-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 10px 14px;
+  overflow-x: auto;
+}
+
+.install-cmd-box code {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.btn-copy {
+  min-height: 38px;
+  height: 38px;
+  padding: 0 14px;
+  font-size: 0.78rem;
+  flex-shrink: 0;
+}
+
+/* Progress Bars */
+.progress-track,
+.backup-progress-track {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--track);
+  overflow: hidden;
+}
+
+.progress-fill,
+.backup-progress-bar {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--brand);
+  transition: width 300ms ease;
+}
+
+.progress-pct,
+.backup-progress-pct {
+  color: var(--brand-fg);
+  font-weight: 700;
+}
+
+/* Collapsible Log Drawer */
+.log-toggle-btn {
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.log-terminal.is-collapsed {
+  display: none;
+}
+
+.log-terminal,
+.backup-log {
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--inner-radius);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Native iOS Switches */
+.ios-toggle {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-block;
+  cursor: pointer;
+}
+
+.ios-toggle input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.ios-toggle-track {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  background: var(--track);
+  border: 1px solid var(--line);
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.ios-toggle-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  right: auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  transform: translateX(0);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[dir="rtl"] .ios-toggle-thumb {
+  left: auto;
+  right: 2px;
+  transform: translateX(0);
+}
+
+.ios-toggle input:checked ~ .ios-toggle-track,
+.ios-toggle input:checked + .ios-toggle-track {
+  background: var(--ok);
+  border-color: var(--ok);
+}
+
+.ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb,
+html[dir="ltr"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb {
+  transform: translateX(20px);
+}
+
+html[dir="rtl"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb {
+  transform: translateX(-20px);
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+}
+
+.toggle-row + .toggle-row {
+  border-top: 1px solid var(--line);
+}
+
+/* ==========================================================================
+   Modals (Frosted Liquid Glass)
+   ========================================================================== */
+
+.modal-overlay {
+  background: rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.modal-card {
+  background: var(--pop-glass);
+  backdrop-filter: blur(24px) saturate(1.65);
+  -webkit-backdrop-filter: blur(24px) saturate(1.65);
+  border: 1px solid var(--glass-line);
+  border-radius: var(--radius);
+  box-shadow: var(--pop-shadow);
+  padding: 22px;
+}
+
+/* ==========================================================================
+   Calm PGClockBot Footer Capsule
+   ========================================================================== */
+
+.footer {
+  margin-top: 36px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.footer-social {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--box-bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  height: 36px;
+  gap: 0;
+}
+
+.social-btn {
+  height: 36px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 0;
+  background: transparent !important;
+  color: var(--fg) !important;
+  font-size: 0.78rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.social-btn + .social-btn {
+  border-inline-start: 1px solid var(--line);
+}
+
+.social-btn:hover {
+  background: var(--surface-2) !important;
+}
+
+.social-btn .social-ico {
+  width: 14px;
+  height: 14px;
+  color: var(--brand-fg);
+}
+
+.footer-meta {
+  font-size: 0.72rem;
+  color: var(--dim);
+}
+
+.footer-meta a {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.footer-meta a:hover {
+  color: var(--brand-fg);
+}
+
+/* ==========================================================================
+   Backup Panel (backup.html) — Floating Bottom Glass Dock & Settings Hub
+   ========================================================================== */
+
+/* Floating iOS Bottom Tab Bar */
+.backup-app .backup-tabs {
+  position: fixed;
+  bottom: max(14px, env(safe-area-inset-bottom, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  width: min(calc(100% - 28px), 420px);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  margin: 0;
+  border-radius: var(--radius-pill);
+  background: var(--glass-bg);
+  backdrop-filter: blur(22px) saturate(1.65);
+  -webkit-backdrop-filter: blur(22px) saturate(1.65);
+  border: 1px solid var(--glass-line);
+  box-shadow: var(--glass-shadow);
+}
+
+.backup-app .backup-tabs.hidden {
+  display: none !important;
+}
+
+.backup-app .backup-tabs .backup-tab {
+  flex: 1 1 0;
+  height: 46px;
+  min-height: 46px;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.backup-app .backup-tabs .backup-tab:hover:not(.active) {
+  color: var(--fg);
+  background: var(--box-bg);
+}
+
+.backup-app .backup-tabs .backup-tab.active,
+.backup-app .backup-tabs .backup-tab[data-tab="dash"].active,
+.backup-app .backup-tabs .backup-tab[data-tab="list"].active,
+.backup-app .backup-tabs .backup-tab[data-tab="list"].active:hover,
+.backup-app .backup-tabs .backup-tab[data-tab="settings"].active {
+  background: var(--sel-bg);
+  color: var(--brand-fg);
+  border: none;
+  box-shadow: none;
+}
+
+.backup-app .header-brand .logo {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  border-radius: var(--radius-pill);
+}
+
+.backup-tab-ico {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.backup-tab-ico svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* Backup Page Header */
+.backup-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+/* Backup Update Banner */
+.backup-update-banner {
+  border-radius: var(--radius);
+  border: 1px solid var(--brand-line);
+  background: var(--brand-soft);
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+
+/* Backup Health KPI Grid */
+.backup-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  gap: 10px;
+}
+
+.backup-health-card {
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  padding: 14px;
+}
+
+/* Backup Custom Select Dropdown */
+.backup-select {
+  position: relative;
+  width: 100%;
+}
+
+.backup-select-trigger {
+  width: 100%;
+  height: var(--control-h);
+  padding: 0 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--box-bg);
+  color: var(--fg);
+  font-size: 0.9rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.backup-select-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  inset-inline: 0;
+  padding: 6px;
+  border-radius: var(--inner-radius);
+  background: var(--pop-glass);
+  backdrop-filter: blur(22px) saturate(1.65);
+  -webkit-backdrop-filter: blur(22px) saturate(1.65);
+  border: 1px solid var(--glass-line);
+  box-shadow: var(--pop-shadow);
+  z-index: 50;
+}
+
+.backup-select-menu li {
+  border-radius: var(--r-sm);
+  padding: 8px 12px;
+  color: var(--fg);
+}
+
+.backup-select-menu li[aria-selected="true"] {
+  background: var(--sel-bg);
+  color: var(--brand-fg);
+}
+
+/* Backup Switch Rows */
+.backup-switch-row-inset {
+  border-radius: var(--inner-radius);
+  background: var(--box-bg);
+  border: 1px solid var(--line);
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+
+/* Backup Status Tags */
+.backup-status-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--box-bg);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+
+.backup-status-tag.is-ok,
+.backup-status-tag.is-connected {
+  background: var(--ok-soft);
+  color: var(--ok-fg);
+  border-color: var(--ok-line);
+}
+
+.backup-status-tag.is-warn,
+.backup-status-tag.is-listening {
+  background: var(--warn-soft);
+  color: var(--warn-fg);
+  border-color: var(--warn-line);
+}
+
+.backup-status-tag.is-err,
+.backup-status-tag.is-error {
+  background: var(--danger-soft);
+  color: var(--danger-fg);
+  border-color: var(--danger-line);
+}
+
+/* Backup Settings Hub (Collapsible Accordion Cards) */
+.backup-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.backup-settings-card {
+  padding: 0;
+  overflow: hidden;
+  transition: border-color 160ms ease;
+}
+
+.backup-settings-card.is-open {
+  border-color: var(--line-strong);
+}
+
+.backup-settings-card .backup-settings-head {
+  padding: 15px 16px;
+  margin: 0;
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  transition: background-color 140ms ease;
+}
+
+.backup-settings-card .backup-settings-head:hover {
+  background: var(--box-bg);
+}
+
+.backup-settings-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--dim);
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  transition: transform 180ms ease;
+}
+
+html[dir="ltr"] .backup-settings-chevron {
+  transform: rotate(180deg);
+}
+
+.backup-settings-card.is-open .backup-settings-chevron {
+  transform: rotate(-90deg);
+}
+
+html[dir="ltr"] .backup-settings-card.is-open .backup-settings-chevron {
+  transform: rotate(90deg);
+}
+
+.backup-settings-body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+
+.backup-settings-card:not(.is-open) .backup-settings-body {
+  display: none;
+}
+
+/* Backup Auth Card */
+.backup-auth-card {
+  max-width: 420px;
+  margin: 24px auto;
+  padding: 24px 22px;
+}
+
+.backup-auth-card .welcome-header {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Backup List Items */
+.backup-item {
+  padding: 15px 16px;
+  margin-bottom: 10px;
+}
+
+.backup-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.backup-item-actions .btn {
+  min-height: 36px;
+  height: 36px;
+  padding: 0 13px;
+  font-size: 0.78rem;
+}
+
+/* Toast notifications */
+.backup-toast {
+  border-radius: var(--radius-pill);
+  background: var(--pop-glass);
+  backdrop-filter: blur(20px) saturate(1.6);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  border: 1px solid var(--glass-line);
+  box-shadow: var(--pop-shadow);
+  color: var(--fg);
+}
+
+/* Responsive polish for narrow mobile screens */
+@media (max-width: 480px) {
+  .app {
+    padding: 10px 12px 48px;
+  }
+  .header {
+    top: 8px;
+    padding: 6px 10px;
+  }
+  .welcome-card,
+  .info-box,
+  .summary-card,
+  .db-info-card,
+  .restore-options,
+  .progress-panel {
+    padding: 14px;
+  }
+  .actions .btn {
+    flex: 1 1 auto;
+  }
+}

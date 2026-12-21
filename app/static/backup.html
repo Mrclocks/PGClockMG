@@ -3,10 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#0f1218">
+  <meta name="theme-color" content="#09090b">
   <title>PGClockMG Backup</title>
   <link rel="stylesheet" href="/static/css/style.css?v=4.5.8">
   <link rel="stylesheet" href="/static/css/backup.css?v=4.5.8">
+  <link rel="stylesheet" href="/static/css/ios-theme.css?v=5.1.1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Vazirmatn:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
@@ -23,7 +24,7 @@
       justify-content: center;
       flex-direction: column;
       gap: 10px;
-      color: #9aa3b5;
+      color: #a1a1aa;
       font-family: system-ui, -apple-system, Segoe UI, sans-serif;
       font-size: 0.95rem;
       letter-spacing: 0.01em;
@@ -31,7 +32,7 @@
     html.is-booting .boot-splash { display: flex; }
     .boot-splash-dot {
       width: 28px; height: 28px; border-radius: 50%;
-      border: 2px solid #3d7dff; border-top-color: transparent;
+      border: 2px solid #f97316; border-top-color: transparent;
       animation: bootspin 0.8s linear infinite;
     }
     @keyframes bootspin { to { transform: rotate(360deg); } }
@@ -91,6 +92,14 @@
             <li role="option" tabindex="-1" data-lang="ru" aria-selected="false">Русский · RU</li>
           </ul>
         </div>
+        <button type="button" class="theme-toggle-btn" id="themeToggleBtn" aria-label="Toggle theme" title="Toggle theme">
+          <svg class="ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg class="ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
         <button type="button" class="btn btn-back btn-sm backup-logout-btn hidden" id="btnLogout" onclick="logoutBackup()"></button>
       </div>
     </header>
@@ -621,5 +630,6 @@
   </div>
 
   <script src="/static/js/backup.js?v=4.5.8"></script>
+  <script src="/static/js/ui-theme.js?v=5.1.1"></script>
 </body>
 </html>
