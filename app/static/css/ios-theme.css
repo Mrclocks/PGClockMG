@@ -1017,6 +1017,7 @@ html[dir="ltr"] .choice-chevron {
 .btn-ghost,
 .btn-copy,
 .btn-github-star,
+.backup-app #btnUpdateCheck,
 .backup-app #btnUpdateCheck.btn-back {
   background: var(--box-bg);
   border: 1px solid var(--line-strong);
@@ -1028,20 +1029,44 @@ html[dir="ltr"] .choice-chevron {
 .btn-ghost:hover:not(:disabled),
 .btn-copy:hover:not(:disabled),
 .btn-github-star:hover:not(:disabled),
+.backup-app #btnUpdateCheck:hover:not(:disabled),
 .backup-app #btnUpdateCheck.btn-back:hover:not(:disabled) {
   background: var(--surface-2);
   border-color: var(--border-hover);
+  color: var(--fg);
+}
+
+.backup-app #btnUpdateCheck:focus,
+.backup-app #btnUpdateCheck:focus-visible,
+.backup-app #btnUpdateCheck:active {
+  background: var(--surface-2);
+  border-color: var(--brand-line);
+  color: var(--fg);
+}
+
+.backup-app .btn-success {
+  background: var(--ok-soft);
+  border: 1.5px solid var(--ok-line);
+  color: var(--ok-fg);
+}
+
+.backup-app .btn-success:hover:not(:disabled) {
+  background: rgba(34, 197, 94, 0.22);
+  border-color: var(--ok);
+  color: var(--ok-fg);
 }
 
 .btn-orange,
-.backup-app .btn-orange {
+.backup-app .btn-orange,
+.backup-app #btnTgTest {
   background: var(--warn-soft);
   border: 1.5px solid var(--warn-line);
   color: var(--warn-fg);
 }
 
 .btn-orange:hover:not(:disabled),
-.backup-app .btn-orange:hover:not(:disabled) {
+.backup-app .btn-orange:hover:not(:disabled),
+.backup-app #btnTgTest:hover:not(:disabled) {
   background: rgba(234, 179, 8, 0.22);
   border-color: var(--warn);
   color: var(--warn-fg);
@@ -1058,6 +1083,55 @@ html[dir="ltr"] .choice-chevron {
 .btn-danger-solid:hover:not(:disabled) {
   background: rgba(239, 68, 68, 0.22);
   border-color: var(--danger);
+  color: var(--danger-fg);
+}
+
+/* Backup list row action pills (semantic Dark + Light contrast) */
+.btn-list-action,
+a.btn-list-action {
+  border-radius: var(--radius-pill) !important;
+  font-weight: 600;
+}
+
+.btn-list-action.is-download,
+a.btn-list-action.is-download {
+  color: var(--ok-fg) !important;
+  border-color: var(--ok-line) !important;
+  background: var(--ok-soft) !important;
+}
+
+.btn-list-action.is-tg,
+a.btn-list-action.is-tg {
+  color: var(--blue-fg) !important;
+  border-color: rgba(59, 130, 246, 0.45) !important;
+  background: var(--blue-bg) !important;
+}
+
+.btn-list-action.is-stream,
+a.btn-list-action.is-stream {
+  color: var(--brand-fg) !important;
+  border-color: var(--brand-line) !important;
+  background: var(--brand-soft) !important;
+}
+
+.btn-list-action.is-delete,
+a.btn-list-action.is-delete {
+  color: var(--danger-fg) !important;
+  border-color: var(--danger-line) !important;
+  background: var(--danger-soft) !important;
+}
+
+.btn-confirm-pwd {
+  background: var(--brand-soft);
+  border: 1.5px solid var(--brand-line);
+  color: var(--brand-fg);
+  border-radius: var(--radius-pill);
+}
+
+.btn-confirm-pwd.confirmed {
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+  color: var(--ok-fg);
 }
 
 .actions {
@@ -1270,14 +1344,43 @@ html[dir="rtl"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb 
 
 .toggle-row {
   display: flex;
+  flex-direction: row-reverse;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
   padding: 10px 0;
 }
 
+.toggle-text {
+  flex: 1 1 auto;
+  text-align: start;
+}
+
 .toggle-row + .toggle-row {
   border-top: 1px solid var(--line);
+}
+
+/* Light-safe subtle surfaces for inner cards & key-value specs */
+.specs-item,
+.summary-row,
+.check-item,
+.upload-slot,
+.pwd-candidate,
+.backup-chip {
+  background: var(--box-bg);
+  border-color: var(--line);
+  color: var(--fg);
+}
+
+.specs-label,
+.summary-label,
+.check-detail {
+  color: var(--muted);
+}
+
+.specs-value,
+.summary-value {
+  color: var(--fg);
 }
 
 /* ==========================================================================

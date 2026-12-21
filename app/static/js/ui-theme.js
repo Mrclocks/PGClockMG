@@ -85,8 +85,12 @@
     }
 
     function syncLabel(lang) {
+      var code = String(lang || getLangCode()).toLowerCase();
       var lbl = document.getElementById('langCurrentLabel');
-      if (lbl) lbl.textContent = String(lang || getLangCode()).toUpperCase();
+      if (lbl) lbl.textContent = code.toUpperCase();
+      menu.querySelectorAll('.lang-btn').forEach(function (btn) {
+        btn.setAttribute('aria-selected', btn.dataset.lang === code ? 'true' : 'false');
+      });
     }
 
     trigger.addEventListener('click', function (e) {
@@ -148,6 +152,16 @@
         setMode(btn.dataset.restoreMode || 'upload');
       });
     });
+
+    if (typeof window.startStreamListen === 'function' && !window.startStreamListen.__uiWrapped) {
+      var origStream = window.startStreamListen;
+      var wrappedStream = function () {
+        setMode('stream');
+        return origStream.apply(this, arguments);
+      };
+      wrappedStream.__uiWrapped = true;
+      window.startStreamListen = wrappedStream;
+    }
 
     setMode('upload');
   }
