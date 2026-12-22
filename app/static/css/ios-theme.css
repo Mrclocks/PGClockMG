@@ -1922,3 +1922,256 @@ html[dir="ltr"] .backup-settings-card.is-open .backup-settings-chevron {
 @media (max-width: 380px) {
   .backup-app .header h1 { font-size: 0.8rem; }
 }
+
+/* ==========================================================================
+   Consistency layer — one size scale for both pages.
+   Kept last so it settles leftovers from style.css / backup.css.
+   ========================================================================== */
+
+/* Type scale: page title 1.35rem, card title 1rem, body copy 0.875rem */
+.panel h2,
+.panel > h2,
+.welcome-header h2 {
+  font-size: 1.35rem;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+}
+
+.section-title,
+.backup-settings-card .section-title,
+.backup-section-card h3,
+.upload-section h3,
+.panel-card-top h3,
+.detected-db-card h3,
+.success-card > h3,
+.modal-card h3,
+.result-card .transfer-summary-title,
+.post-migrate-title {
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.info-box > p:not(.desc-sm),
+.upload-zone > p:not(.desc-sm),
+.welcome-pg-status,
+.warning-card,
+.block-msg {
+  font-size: 0.875rem;
+  line-height: 1.65;
+}
+
+/* Same card padding as the wizard */
+.backup-app { --backup-box-pad-y: 16px; }
+
+/* Header: same brand and padding on both pages */
+.backup-app .header {
+  padding: 8px 12px;
+  margin-bottom: 22px;
+}
+
+.backup-app .header h1 {
+  font-size: 0.96rem;
+  line-height: 1.15;
+}
+
+/* Buttons: 46 (call to action) / 44 (default) / 36 (compact) */
+a.btn-panel-enter,
+a.btn-github-star {
+  min-height: 46px;
+  padding: 0 24px;
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.btn-copy {
+  min-height: 36px;
+  height: 36px;
+  font-size: 0.8rem;
+}
+
+.btn-list-action,
+a.btn-list-action {
+  min-height: 36px;
+  font-size: 0.8rem !important;
+  font-weight: 600 !important;
+}
+
+.backup-select-trigger { font-size: 1rem; }
+
+.backup-auth-card .actions .btn { flex: 1 1 100%; }
+
+/* Badges: one pill */
+.support-badge,
+.backup-latest-tag,
+.backup-item-badge,
+.backup-chip,
+.backup-status-tag,
+.cleanup-badge,
+.upload-resource-badge,
+.install-cmd-card .db-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  margin-top: 0;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.install-cmd-card .db-badge { background: var(--ok-soft); }
+
+/* Cards */
+.install-cmd-card { border-radius: var(--inner-radius); }
+.choice-card-lg { min-height: 0; }
+.result-card { padding: 28px 20px; }
+.result-card .log-terminal { margin-bottom: 16px; }
+
+.post-migrate { max-width: none; }
+
+.backup-health-card .choice-icon {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  border-radius: var(--radius-sm);
+}
+
+@media (min-width: 641px) {
+  .backup-icon-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 640px) {
+  .backup-icon-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Icon + text notes: full-size icon, text aligned with it */
+.warn-line,
+.info-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: start;
+}
+
+.warn-line .icon,
+.info-note .icon { flex: 0 0 auto; }
+
+.info-note {
+  background: var(--box-bg);
+  border-color: var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+}
+
+/* Commands, URLs and changelogs read left-to-right, from their first character */
+.install-cmd-box {
+  direction: ltr;
+  text-align: left;
+}
+
+.backup-changelog-body,
+textarea.text-input {
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+.guide-steps {
+  margin: 4px 0 16px;
+  margin-inline-start: 0;
+  padding-inline-start: 1.6rem;
+}
+
+.upload-mode-tabs,
+.restore-mode-tabs {
+  display: flex;
+  width: fit-content;
+}
+
+/* Stepper: let all eight migration steps fit on desktop */
+@media (min-width: 641px) {
+  .step {
+    min-width: 0;
+    padding-inline: 10px;
+  }
+  .step-rail {
+    min-width: 6px;
+    margin-inline: 0;
+  }
+}
+
+/* Footer: two equal halves */
+.footer-social { width: min(100%, 340px); }
+
+.social-btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .install-cmd-row { align-items: stretch; }
+  .install-cmd-box { flex: 0 0 auto; }
+  .footer-sep { display: none; }
+}
+
+@media (max-width: 480px) {
+  .backup-app .header { padding: 6px 10px; }
+  .backup-app .header h1 { font-size: 0.86rem; }
+}
+
+@media (max-width: 380px) {
+  .backup-app .header h1 { font-size: 0.8rem; }
+}
+
+/* Leftovers: block widths, field fonts, and stray space at the end of cards */
+.transfer-summary { max-width: none; }
+
+.info-box {
+  font-size: 0.875rem;
+  line-height: 1.65;
+}
+
+.warning-card .actions { justify-content: center; }
+
+.pwd-field-row { border-bottom: 0; }
+
+.pwd-field-input::placeholder {
+  font-family: var(--font);
+  font-size: 0.9rem;
+}
+
+.warnings-box > :last-child,
+.post-success-tips > :last-child,
+.result-card > :last-child,
+.result-card .uninstall-card:last-child,
+.backup-settings-card .backup-settings-head-body > :last-child,
+.backup-section-head-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Same space above and below the content of a card */
+.welcome-body > :last-child { margin-bottom: 0; }
+.upload-resource-card > .upload-resource-override { padding-bottom: 0; }
+#dashPgActions > :empty { display: none; }
+
+.pwd-field-row { padding: 6px 0; }
+
+/* Status tag next to a title: even gap, no indent when it wraps */
+.backup-section-head-body > h3,
+.backup-settings-head-body > h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.backup-section-head-body > h3 .backup-status-tag,
+.backup-settings-head-body > h3 .backup-status-tag { margin: 0; }
+
+/* Long step names (Russian) must stay inside their pill */
+@media (max-width: 640px) {
+  .step { max-width: none; }
+}

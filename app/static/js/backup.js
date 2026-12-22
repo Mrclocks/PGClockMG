@@ -788,7 +788,7 @@ function showBackupModal({ title, body, okText, cancelText, danger = false, show
     titleEl.textContent = title || t("modalNotice");
     bodyEl.textContent = body || "";
     okBtn.textContent = okText || t("modalOk");
-    okBtn.className = danger ? "btn btn-back" : "btn btn-primary";
+    okBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
     if (showCancel) {
       cancelBtn.classList.remove("hidden");
       cancelBtn.textContent = cancelText || t("modalCancel");

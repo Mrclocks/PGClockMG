@@ -606,6 +606,7 @@ function applyPhaseI18n() {
   set('chkAutoRestoreOnStreamHint', 'restore.autoRestoreOnStreamHint');
   set('restoreStreamUrlHint', 'restore.streamPairHint');
   set('btnCopyStreamToken', 'copy');
+  set('btnCopyStreamPair', 'copy');
   const streamSteps = document.getElementById('restoreStreamSteps');
   if (streamSteps) {
     streamSteps.innerHTML = [t('restore.streamStep1'), t('restore.streamStep2'), t('restore.streamStep3')]
