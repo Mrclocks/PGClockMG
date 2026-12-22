@@ -6,6 +6,8 @@
 
 :root,
 :root[data-theme="dark"] {
+  color-scheme: dark;
+
   /* Core surfaces */
   --bg: #09090b;
   --bg-mesh-1: rgba(249, 115, 22, 0.085);
@@ -21,8 +23,8 @@
   --fg: #fafafa;
   --text-muted: #a1a1aa;
   --muted: #a1a1aa;
-  --text-dim: #71717a;
-  --dim: #71717a;
+  --text-dim: #8e8e98;
+  --dim: #8e8e98;
 
   /* Borders */
   --line: rgba(255, 255, 255, 0.085);
@@ -92,6 +94,8 @@
   --code-bg: rgba(0, 0, 0, 0.42);
   --shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
 
+  --ico-logout: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/%3E%3C/svg%3E");
+
   /* Consistent Geometry & Spacing Scale */
   --radius: 22px;
   --inner-radius: 16px;
@@ -108,6 +112,8 @@
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
+
   --bg: #f5f5f7;
   --bg-mesh-1: rgba(249, 115, 22, 0.075);
   --bg-mesh-2: rgba(59, 130, 246, 0.05);
@@ -191,6 +197,15 @@
 /* ==========================================================================
    Base & Zero-Overflow Guardrails
    ========================================================================== */
+
+/* Anchored scrolling must clear the sticky header (toasts, settings cards, focus). */
+html {
+  scroll-padding-top: 88px;
+}
+
+html:has(.backup-app) {
+  scroll-padding-bottom: 92px;
+}
 
 body {
   background-color: var(--bg);
@@ -654,9 +669,13 @@ html[dir="ltr"] .header-version {
   color: var(--brand-fg);
 }
 
+.step:not(.active):not(.done) {
+  opacity: 0.8;
+}
+
 .step.active .step-num {
-  background: var(--brand);
-  border-color: var(--brand);
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
   color: #ffffff;
 }
 
@@ -905,6 +924,7 @@ html[dir="ltr"] .choice-chevron {
 .icon-tone-green  { background: var(--green-bg) !important;  color: var(--green-fg) !important; }
 .icon-tone-cyan   { background: var(--sky-bg) !important;    color: var(--sky-fg) !important; }
 .icon-tone-purple { background: var(--purple-bg) !important; color: var(--purple-fg) !important; }
+.icon-tone-yellow { background: var(--warn-soft) !important; color: var(--warn-fg) !important; }
 .icon-tone-red    { background: var(--red-bg) !important;    color: var(--red-fg) !important; }
 .icon-tone-neutral { background: var(--box-bg) !important;   color: var(--muted) !important; }
 
@@ -992,6 +1012,7 @@ html[dir="ltr"] .choice-chevron {
 /* Primary: PGClockBot translucent brand tint + 1.5px vivid brand border */
 .btn-primary,
 .btn-panel-enter,
+a.btn-panel-enter,
 .backup-app .btn-primary,
 .backup-update-banner .btn-primary,
 #btnDashUpdateGo.btn-primary {
@@ -1003,6 +1024,8 @@ html[dir="ltr"] .choice-chevron {
 
 .btn-primary:hover:not(:disabled),
 .btn-panel-enter:hover:not(:disabled),
+a.btn-panel-enter:hover,
+a.btn-panel-enter:focus,
 .backup-app .btn-primary:hover:not(:disabled),
 .backup-update-banner .btn-primary:hover:not(:disabled),
 #btnDashUpdateGo.btn-primary:hover:not(:disabled) {
@@ -1017,6 +1040,7 @@ html[dir="ltr"] .choice-chevron {
 .btn-ghost,
 .btn-copy,
 .btn-github-star,
+a.btn-github-star,
 .backup-app #btnUpdateCheck,
 .backup-app #btnUpdateCheck.btn-back {
   background: var(--box-bg);
@@ -1029,6 +1053,7 @@ html[dir="ltr"] .choice-chevron {
 .btn-ghost:hover:not(:disabled),
 .btn-copy:hover:not(:disabled),
 .btn-github-star:hover:not(:disabled),
+a.btn-github-star:hover,
 .backup-app #btnUpdateCheck:hover:not(:disabled),
 .backup-app #btnUpdateCheck.btn-back:hover:not(:disabled) {
   background: var(--surface-2);
@@ -1084,6 +1109,11 @@ html[dir="ltr"] .choice-chevron {
   background: rgba(239, 68, 68, 0.22);
   border-color: var(--danger);
   color: var(--danger-fg);
+}
+
+a.btn-panel-enter,
+a.btn-github-star {
+  border-radius: var(--radius-pill);
 }
 
 /* Backup list row action pills (semantic Dark + Light contrast) */
@@ -1236,6 +1266,13 @@ a.btn-list-action.is-delete {
   flex-shrink: 0;
 }
 
+/* Restore mode switch. Separate from `.hidden`, which tracks upload state. */
+#restoreFormStage[data-restore-mode="stream"] #restoreUploadZone,
+#restoreFormStage[data-restore-mode="stream"] #restoreDbTip,
+#restoreFormStage[data-restore-mode="upload"] #restoreStreamBox {
+  display: none;
+}
+
 /* Progress Bars */
 .progress-track,
 .backup-progress-track {
@@ -1372,15 +1409,52 @@ html[dir="rtl"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb 
   color: var(--fg);
 }
 
-.specs-label,
+.specs-item .specs-label,
+#pgInstalledCard .specs-label,
 .summary-label,
 .check-detail {
   color: var(--muted);
 }
 
 .specs-value,
-.summary-value {
+.summary-value,
+.specs-item a.specs-value:hover {
   color: var(--fg);
+}
+
+/* Status text and tinted badges: *-fg tokens stay readable in both themes */
+.support-full,
+.sub-yes,
+.backup-latest-tag { color: var(--ok-fg); }
+
+.support-partial,
+.sub-no,
+.backup-health-value.is-warn,
+.incomplete-transfer-card .itc-missing,
+#incompleteTransferTitle { color: var(--warn-fg); }
+
+.transfer-summary-grid .transfer-summary-card .tsc-name { color: var(--muted); }
+
+.icon-ok,
+.check-icon .icon-ok { color: var(--ok-fg); }
+
+.icon-warn,
+.check-icon .icon-warn { color: var(--warn-fg); }
+
+.support-experimental { color: var(--danger-fg); }
+.support-db_only { background: var(--purple-bg); color: var(--purple-fg); }
+
+.db-badge { color: var(--ok-fg); }
+.db-badge-backup { background: var(--blue-bg); color: var(--blue-fg); }
+.db-badge-installed { background: var(--green-bg); color: var(--green-fg); }
+
+.db-match-ok { background: var(--ok-soft); color: var(--ok-fg); border-color: var(--ok-line); }
+.db-match-soft { background: var(--sky-bg); color: var(--sky-fg); }
+.db-match-convert { background: var(--warn-soft); color: var(--warn-fg); border-color: var(--warn-line); }
+.db-match-blocked { background: var(--danger-soft); color: var(--danger-fg); border-color: var(--danger-line); }
+
+:root[data-theme="light"] * {
+  scrollbar-color: rgba(0, 0, 0, 0.28) transparent;
 }
 
 /* ==========================================================================
@@ -1569,6 +1643,13 @@ html[dir="rtl"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb 
   margin-bottom: 16px;
 }
 
+/* backup.css stacks this row on phones; centering would shift the titles */
+@media (max-width: 640px) {
+  .backup-page-head {
+    align-items: stretch;
+  }
+}
+
 /* Backup Update Banner */
 .backup-update-banner {
   border-radius: var(--radius);
@@ -1691,7 +1772,8 @@ html[dir="rtl"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb 
   gap: 10px;
 }
 
-.backup-settings-card {
+/* Accordion only: cards outside the stack (stream panel) keep their padding */
+.backup-settings-stack .backup-settings-card {
   padding: 0;
   overflow: hidden;
   transition: border-color 160ms ease;
@@ -1812,4 +1894,31 @@ html[dir="ltr"] .backup-settings-card.is-open .backup-settings-chevron {
   .actions .btn {
     flex: 1 1 auto;
   }
+
+  /* Leave room for the full "PGClockMG Backup" title next to three controls */
+  .backup-app .header-brand { gap: 8px; }
+  .backup-app .header h1 { font-size: 0.86rem; }
+  .backup-app .header-meta { gap: 5px; }
+  .backup-app .header .logo { width: 36px; height: 36px; min-width: 36px; }
+  .backup-app .backup-lang-trigger { min-width: 0; padding: 0 9px; gap: 3px; }
+
+  /* Logout becomes an icon; its text stays in the DOM for screen readers */
+  .backup-app .backup-logout-btn {
+    width: 36px;
+    padding: 0 !important;
+    font-size: 0 !important;
+    gap: 0;
+  }
+  .backup-app .backup-logout-btn::before {
+    content: "";
+    width: 16px;
+    height: 16px;
+    background: currentColor;
+    -webkit-mask: var(--ico-logout) center / contain no-repeat;
+    mask: var(--ico-logout) center / contain no-repeat;
+  }
+}
+
+@media (max-width: 380px) {
+  .backup-app .header h1 { font-size: 0.8rem; }
 }

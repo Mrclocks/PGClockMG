@@ -45,6 +45,43 @@
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', t === 'light' ? '#f5f5f7' : '#09090b');
     try { localStorage.setItem(THEME_KEY, t); } catch (_) {}
+    syncThemeLabel();
+  }
+
+  /* Label the toggle with the theme it switches to, in the current language. */
+  function syncThemeLabel() {
+    var btn = document.getElementById('themeToggleBtn');
+    if (!btn) return;
+    var isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    var copy = UI_COPY[getLangCode()];
+    var label = isLight ? copy.themeDark : copy.themeLight;
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+  }
+
+  /* Both pages set <html lang> on language change; follow it from one place. */
+  function watchLang() {
+    if (typeof MutationObserver !== 'function') return;
+    new MutationObserver(function () {
+      syncThemeLabel();
+      syncUiCopy();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+  }
+
+  /* Keep the active wizard step visible when the stepper overflows (mobile). */
+  function initStepsAutoScroll() {
+    var nav = document.getElementById('stepsNav');
+    if (!nav || typeof MutationObserver !== 'function') return;
+    function reveal() {
+      var active = nav.querySelector('.step.active');
+      if (!active || nav.scrollWidth <= nav.clientWidth) return;
+      var n = nav.getBoundingClientRect();
+      var a = active.getBoundingClientRect();
+      nav.scrollLeft += (a.left + a.width / 2) - (n.left + n.width / 2);
+    }
+    new MutationObserver(reveal).observe(nav, { childList: true });
+    window.addEventListener('resize', reveal);
+    reveal();
   }
 
   function initTheme() {
@@ -130,21 +167,18 @@
   /* Restore Segmented Switcher (Upload vs Stream) in index.html */
   function initRestoreModeTabs() {
     var tabs = document.getElementById('restoreModeTabs');
-    var uploadZone = document.getElementById('restoreUploadZone');
-    var dbTip = document.getElementById('restoreDbTip');
-    var streamBox = document.getElementById('restoreStreamBox');
-    if (!tabs || !uploadZone || !streamBox) return;
+    var stage = document.getElementById('restoreFormStage');
+    if (!tabs || !stage) return;
 
     function setMode(mode) {
-      var isStream = mode === 'stream';
+      // CSS hides the other mode. Never touch `.hidden` here: wizard-flow.js owns
+      // it to track upload state (uploading / uploaded / replace).
+      stage.setAttribute('data-restore-mode', mode === 'stream' ? 'stream' : 'upload');
       tabs.querySelectorAll('.restore-mode-btn').forEach(function (btn) {
         var active = btn.dataset.restoreMode === mode;
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       });
-      uploadZone.classList.toggle('hidden', isStream);
-      if (dbTip) dbTip.classList.toggle('hidden', isStream);
-      streamBox.classList.toggle('hidden', !isStream);
     }
 
     tabs.querySelectorAll('.restore-mode-btn').forEach(function (btn) {
@@ -273,7 +307,6 @@
           upCard.classList.add('is-open');
           var h = upCard.querySelector('.backup-settings-head');
           if (h) h.setAttribute('aria-expanded', 'true');
-          upCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
         return res;
       };
@@ -288,10 +321,12 @@
     initRestoreModeTabs();
     initLogToggles();
     syncUiCopy();
+    watchLang();
+    initStepsAutoScroll();
     initBackupSettingsAccordion();
   }
 
-  // Apply saved theme immediately to avoid flash
+  // The inline <head> script already set data-theme; bind the toggle right away.
   initTheme();
 
   if (document.readyState === 'loading') {

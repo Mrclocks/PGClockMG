@@ -1853,6 +1853,7 @@ async function applyStreamedBackup(uploadId, fileName) {
       state.restoreAnalysis = null;
       if (btn) btn.disabled = true;
       document.getElementById('restoreUploadZone')?.classList.remove('hidden');
+      document.getElementById('restoreUploadStatus')?.classList.add('hidden');
       document.getElementById('restoreStreamTokenBox')?.classList.add('hidden');
       document.getElementById('restoreStreamPairBox')?.classList.add('hidden');
     },

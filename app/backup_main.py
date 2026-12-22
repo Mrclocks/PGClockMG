@@ -46,7 +46,7 @@ from app.services.backup_telegram import (
 )
 from app.services.prerequisites import get_system_status, is_pasarguard_installed
 
-APP_VERSION = "5.1.1"
+APP_VERSION = "5.2.0"
 
 
 def _dashboard_update_info() -> dict:
@@ -214,7 +214,7 @@ def _login_redirect_hint() -> str:
     return """<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="0;url=/login">
 <title>PGClockMG Backup</title></head>
-<body style="background:#0f1218;color:#e6e9ef;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh">
+<body style="background:#09090b;color:#fafafa;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh">
 Redirecting to login…
 </body></html>"""
 
