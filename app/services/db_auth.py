@@ -2701,6 +2701,8 @@ async def sync_postgres_roles_to_app_password(
         if ok:
             any_ok = True
             continue
+        if f'role "{role}" does not exist' in (out or "") and role != admin_user:
+            continue  # nothing to align: PasarGuard names its only role after DB_USER
         # Password auth failed — try local socket trust (omit PGPASSWORD).
         if await _pg_alter_role_via_trust(
             migrator,

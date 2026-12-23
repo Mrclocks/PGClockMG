@@ -1672,3 +1672,26 @@ if __name__ == "__main__":
     test_pick_pg_migration_endpoint_skips_pgbouncer()
     test_parse_published_port_prefers_loopback()
     print("\nAll db_auth tests passed")
+
+
+def test_missing_postgres_role_is_not_a_password_problem():
+    """PasarGuard's compose has only the DB_USER role; that must not start a password recovery."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import db_auth
+
+    async def run(cmd, **_):
+        if '"postgres"' in cmd[-1]:
+            return False, 'ERROR:  role "postgres" does not exist'
+        return True, "ALTER ROLE"
+
+    migrator = SimpleNamespace(job=SimpleNamespace(log=lambda *_: None), _run_cmd=run)
+    env = "DB_USER=pasarguard\nDB_PASSWORD=pw\nDB_NAME=pasarguard\n"
+    with patch.object(db_auth, "force_align_postgres_password", AsyncMock()) as heal, \
+            patch.object(db_auth, "refresh_pgbouncer_if_stale", AsyncMock()):
+        ok = asyncio.run(db_auth.sync_postgres_roles_to_app_password(
+            migrator, "postgresql", {"user": "pasarguard", "password": "pw"}, env))
+    assert ok
+    heal.assert_not_awaited()
