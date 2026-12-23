@@ -291,10 +291,7 @@ def test_preboot_heal_noop_and_dirty_sqlite():
 
 
 def test_dump_rewrite_safe_for_mysql_source():
-    from app.services.env_migration import (
-        fix_mysql_dump_for_pasarguard,
-        rewrite_mysql_dump_file_for_pasarguard,
-    )
+    from app.services.env_migration import rewrite_mysql_dump_file_for_pasarguard
 
     raw = (
         "CREATE DATABASE marzban;\n"
@@ -307,5 +304,5 @@ def test_dump_rewrite_safe_for_mysql_source():
         src.write_text(raw, encoding="utf-8")
         n = rewrite_mysql_dump_file_for_pasarguard(src, dst)
         assert n >= 2
-        assert dst.read_text(encoding="utf-8") == fix_mysql_dump_for_pasarguard(raw)
+        assert dst.read_text(encoding="utf-8") == raw.replace("marzban", "pasarguard")
     print("OK: mysql dump rewrite")

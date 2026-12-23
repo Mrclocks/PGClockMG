@@ -49,7 +49,6 @@ def test_build_local_alembic_url_encodes_special_password():
 
 
 def test_app_and_env_urls_quote_special_password():
-    from app.services.db_credentials import build_app_sqlalchemy_url
     from app.services.env_migration import (
         build_db_migration_target_url,
         build_sqlalchemy_url_for_target,
@@ -63,10 +62,6 @@ def test_app_and_env_urls_quote_special_password():
         "target_db_host": "127.0.0.1",
         "target_db_port": "3306",
     }
-    app = build_app_sqlalchemy_url(params)
-    assert "u%40ser" in app
-    assert "p%40ss%3Aword%2Fx" in app
-
     env = (
         'DB_USER="u@ser"\n'
         'DB_PASSWORD="p@ss:word/x"\n'

@@ -9,7 +9,6 @@ sys.path.insert(0, str(ROOT))
 from app.services.env_migration import (
     transform_marzban_env,
     transform_compose_marzban_to_pasarguard,
-    fix_mysql_dump_for_pasarguard,
     rewrite_mysql_dump_file_for_pasarguard,
     read_env_var,
     extract_env_password_candidates,
@@ -53,18 +52,8 @@ def test_compose_transform():
     print("OK: compose transform")
 
 
-def test_mysql_dump_fix():
-    sql = "CREATE DATABASE marzban;\nUSE marzban;\nINSERT INTO users VALUES (1);"
-    out = fix_mysql_dump_for_pasarguard(sql)
-    assert "CREATE DATABASE pasarguard" in out
-    assert "USE pasarguard" in out
-    assert "marzban" not in out.lower()
-    print("OK: mysql dump fix")
-
-
 def test_mysql_dump_strips_gtid_and_sql_log_bin():
     from app.services.env_migration import (
-        fix_mysql_dump_for_pasarguard,
         rewrite_mysql_dump_file_for_import,
         sanitize_mysql_dump_line_for_import,
     )
@@ -79,20 +68,6 @@ def test_mysql_dump_strips_gtid_and_sql_log_bin():
         "INSERT INTO users VALUES (1);\n"
         "SET foreign_key_checks=0;\n"
     )
-    out = fix_mysql_dump_for_pasarguard(preamble)
-    assert "GTID_PURGED" not in out or "pgclockmg-stripped" in out
-    assert "CREATE DATABASE pasarguard" in out
-    assert "INSERT INTO users VALUES (1);" in out
-    assert "SET foreign_key_checks=0;" in out
-    # Stripped lines become comments — executable SET GTID/SQL_LOG_BIN gone
-    for line in out.splitlines():
-        body = line.strip()
-        if body.startswith("--"):
-            continue
-        assert "GTID_PURGED" not in body
-        assert "SQL_LOG_BIN" not in body
-        assert "MYSQLDUMP_TEMP_LOG_BIN" not in body
-
     # PasarGuard restore path: sanitize only (no marzban rename)
     import tempfile
     from pathlib import Path
@@ -137,7 +112,7 @@ def test_mysql_dump_file_rewrite_streams(tmp_path=None):
         changed = rewrite_mysql_dump_file_for_pasarguard(src, dest)
         assert changed >= 2
         out = dest.read_text(encoding="utf-8")
-        assert out == fix_mysql_dump_for_pasarguard(sql)
+        assert "USE `pasarguard`;" in out and "INSERT INTO users VALUES (1, 'hello');" in out
         assert "pasarguard" in out
         assert "marzban" not in out.lower()
         # in-place
@@ -253,7 +228,6 @@ if __name__ == "__main__":
     test_sqlite_env_transform()
     test_mysql_env_uses_root_password()
     test_compose_transform()
-    test_mysql_dump_fix()
     test_mysql_dump_strips_gtid_and_sql_log_bin()
     test_mysql_dump_file_rewrite_streams()
     test_read_env_var()

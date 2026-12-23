@@ -408,12 +408,6 @@ def _is_panel_ops_noise_line(line: str) -> bool:
     return _is_telegram_noise_line(line) or _is_node_control_noise_line(line)
 
 
-def _strip_telegram_noise(output: str) -> str:
-    return "\n".join(
-        ln for ln in (output or "").splitlines() if not _is_panel_ops_noise_line(ln)
-    )
-
-
 def _logs_dominated_by_telegram_noise(output: str) -> bool:
     """True when most non-empty log lines are Telegram getUpdates conflict spam."""
     lines = [
@@ -2092,16 +2086,6 @@ def read_sqlite_alembic_version(sqlite_path: str | Path) -> str | None:
         return None
 
 
-def read_source_alembic_version(
-    source_db: str,
-    source_path: str | Path | None,
-    password: str | None = None,
-) -> str | None:
-    if source_db == "sqlite" and source_path:
-        return read_sqlite_alembic_version(source_path)
-    return None
-
-
 async def docker_compose_up(migrator, services: list[str] | None = None) -> bool:
     cwd = str(PASARGUARD_DIR)
     cmd = ["docker", "compose", *compose_file_prefix(), "up", "-d"]
@@ -2109,50 +2093,6 @@ async def docker_compose_up(migrator, services: list[str] | None = None) -> bool
         cmd.extend(services)
     ok, _ = await migrator._run_cmd(cmd, cwd=cwd, timeout=180)
     return ok
-
-
-async def wait_pasarguard_ready(migrator, max_wait: int = 90, strict: bool = False) -> bool:
-    from app.services.multiworker_stack import detect_multiworker_stack
-
-    cwd = str(PASARGUARD_DIR)
-    stack = detect_multiworker_stack()
-    migrator.job.log("Waiting for PasarGuard to become ready...")
-
-    for attempt in range(max(1, max_wait // 3)):
-        out = await fetch_pasarguard_logs(migrator, tail=100)
-        hit = _check_logs_for_failure(out)
-        if hit:
-            if strict:
-                raise RuntimeError(
-                    "PasarGuard startup error:\n" + _extract_failure_snippet(out)
-                )
-            migrator.job.log(f"Detected PasarGuard log error: {hit}")
-
-        if _logs_show_panel_startup(out, stack):
-            migrator.job.log("PasarGuard ready")
-            return True
-
-        ok_run, running = await migrator._run_cmd(
-            [
-                "docker", "compose", *compose_file_prefix(),
-                "ps", "--status", "running", "-q", panel_compose_service(),
-            ],
-            cwd=cwd,
-            timeout=15,
-        )
-        if ok_run and running.strip() and attempt >= 4:
-            migrator.job.log("PasarGuard container running — waiting for application startup...")
-            # Do not return True here — caller must use verify_pasarguard_healthy
-
-        await asyncio.sleep(3)
-
-    if strict:
-        out = await fetch_pasarguard_logs(migrator, tail=120)
-        raise RuntimeError(
-            "PasarGuard readiness timeout.\n" + _extract_failure_snippet(out)
-        )
-    migrator.job.log("PasarGuard readiness timeout — continuing")
-    return False
 
 
 async def _wait_db_service(migrator, target_db: str, service: str, attempts: int = 60) -> None:
@@ -2895,19 +2835,6 @@ def sanitize_env_text_for_docker(text: str) -> str:
             value = value[1:-1]
         lines.append(f"{key}={value}")
     return "\n".join(lines) + ("\n" if lines else "")
-
-
-def write_docker_env_file(src: Path) -> Path:
-    """Write a temp env file safe for `docker run --env-file`."""
-    text = src.read_text(encoding="utf-8", errors="ignore")
-    fd, path = tempfile.mkstemp(prefix="pgmig-env-", suffix=".env")
-    try:
-        with open(fd, "w", encoding="utf-8") as fh:
-            fh.write(sanitize_env_text_for_docker(text))
-    except Exception:
-        Path(path).unlink(missing_ok=True)
-        raise
-    return Path(path)
 
 
 async def _run_pasarguard_alembic_once(
@@ -3928,5 +3855,3 @@ async def set_target_alembic_version(
         migrator.job.log(f"Target alembic_version set to {version} (db={db}, user={user})")
         return True
     return False
-
-

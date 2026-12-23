@@ -924,16 +924,6 @@ def _unset_env_var(text: str, key: str) -> str:
     return re.sub(pattern, "", text)
 
 
-def _compose_has_pgadmin() -> bool:
-    from app.config import PASARGUARD_DIR
-
-    compose = PASARGUARD_DIR / "docker-compose.yml"
-    if not compose.exists():
-        return False
-    body = compose.read_text(encoding="utf-8", errors="ignore")
-    return bool(re.search(r"^\s*pgadmin\s*:", body, re.MULTILINE))
-
-
 def _resolve_ssl_cert_path(path_str: str | None) -> Path | None:
     """Map container SSL paths to host paths under PasarGuard install."""
     from app.config import PASARGUARD_DIR
@@ -1346,16 +1336,6 @@ def fix_mysql_dump_line_for_pasarguard(line: str) -> str:
 _MARZBAN_PATH_RE = re.compile(r"(/var/lib/|/opt/)marzban(?=[/'\"\\\s,;)]|$)")
 
 
-def fix_mysql_dump_for_pasarguard(sql_text: str) -> str:
-    """Rewrite Marzban MySQL dump text for PasarGuard (line-oriented)."""
-    if not sql_text:
-        return sql_text
-    return "".join(
-        fix_mysql_dump_line_for_pasarguard(line)
-        for line in sql_text.splitlines(keepends=True)
-    )
-
-
 def rewrite_mysql_dump_file_for_import(src: Path, dest: Path) -> int:
     """Stream-sanitize mysqldump GTID/SQL_LOG_BIN preamble for safe import.
 
@@ -1493,67 +1473,6 @@ def pick_marzban_db_from_mysql_dump(src: Path) -> tuple[str | None, list[str]]:
     return best, seen
 
 
-def rewrite_marzban_mysql_dump_for_target_db(src: Path, dest: Path) -> dict:
-    """Rewrite a Marzban mysqldump so *all* rows land in the client-selected DB.
-
-    The import client already connects to the PasarGuard target database. A
-    dump made with ``mysqldump --databases marzban`` (the Marzban default) carries
-    ``CREATE DATABASE``/``USE`` lines that switch the session to another schema;
-    if that name differs from the PasarGuard database, users/hosts/admins land
-    in a side database while the panel boots on an empty one and only re-seeds
-    core config from ``xray_config.json`` — a "successful" migration with no users.
-
-    Strips database create/drop/switch statements, keeps only the Marzban DB
-    section of multi-database dumps, then applies the usual GTID sanitize +
-    marzban→pasarguard rename. Returns stats for logging.
-    """
-    src = Path(src)
-    dest = Path(dest)
-    if not src.exists():
-        raise RuntimeError(f"MySQL dump not found: {src}")
-    keep_db, all_dbs = pick_marzban_db_from_mysql_dump(src)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    stats = {
-        "changed": 0,
-        "db_statements_stripped": 0,
-        "skipped_lines": 0,
-        "kept_db": keep_db,
-        "databases": all_dbs,
-    }
-    tmp = dest if dest.resolve() != src.resolve() else dest.with_suffix(dest.suffix + ".rewriting")
-    current: str | None = None
-    try:
-        with src.open("r", encoding="utf-8", errors="ignore") as fin, tmp.open(
-            "w", encoding="utf-8", newline=""
-        ) as fout:
-            for line in fin:
-                head = line[:512]
-                db = _dump_use_db(head)
-                if db is not None:
-                    current = db
-                    stats["db_statements_stripped"] += 1
-                    continue
-                if _DUMP_CREATE_DB_RE.match(head) or _DUMP_DROP_DB_RE.match(head):
-                    stats["db_statements_stripped"] += 1
-                    continue
-                if keep_db is not None and current is not None and current != keep_db:
-                    stats["skipped_lines"] += 1
-                    continue
-                new_line = fix_mysql_dump_line_for_pasarguard(line)
-                if new_line != line:
-                    stats["changed"] += 1
-                fout.write(new_line)
-        if tmp != dest:
-            tmp.replace(dest)
-    finally:
-        if tmp != dest and tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-    return stats
-
-
 MIGRATE_ENV_KEYS = {
     "XRAY_SUBSCRIPTION_TEMPLATE",
     "V2RAY_SUBSCRIPTION_TEMPLATE",
@@ -1627,4 +1546,3 @@ def merge_marzban_env_into_pasarguard(
             result.append(f"{key} = {val}")
 
     return "\n".join(result) + "\n"
-

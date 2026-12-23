@@ -622,44 +622,6 @@ async def pg_redirect_is_active(migrator) -> bool:
     return "active" in (out or "").split()
 
 
-async def pg_redirect_healthz_ok(
-    migrator,
-    *,
-    listen_port: int,
-    ssl: bool,
-) -> bool:
-    """Probe /healthz on the live redirect port (do not trust systemctl alone)."""
-    port = int(listen_port)
-    ssl_py = "True" if ssl else "False"
-    script = f'''
-python3 - <<'PY'
-import socket, ssl, sys
-port = {port}
-ssl_on = {ssl_py}
-req = b"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n"
-try:
-    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
-    sock = raw
-    if ssl_on:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        sock = ctx.wrap_socket(raw, server_hostname="127.0.0.1")
-    sock.sendall(req)
-    data = sock.recv(256).decode("iso-8859-1", "replace")
-    sock.close()
-    sys.exit(0 if "200" in data.split("\\r\\n", 1)[0] else 1)
-except Exception as e:
-    print(e, file=sys.stderr)
-    sys.exit(1)
-PY
-'''
-    ok, out = await migrator._run_cmd(["bash", "-c", script], timeout=20)
-    if not ok:
-        migrator.job.log(f"pg-redirect healthz probe failed: {(out or '')[-200:]}")
-    return ok
-
-
 # ---------------------------------------------------------------------------
 # Self-test: prove old subscription links still reach PasarGuard (read-only).
 # ---------------------------------------------------------------------------

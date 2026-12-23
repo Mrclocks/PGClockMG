@@ -17,7 +17,6 @@ sys.path.insert(0, str(ROOT))
 
 from app.services.env_migration import (  # noqa: E402
     pick_marzban_db_from_mysql_dump,
-    rewrite_marzban_mysql_dump_for_target_db,
 )
 from app.services.migrators.base import MigrationJob  # noqa: E402
 from app.services.migrators.marzban import MarzbanMigrator  # noqa: E402
@@ -53,51 +52,6 @@ CREATE TABLE `sys_config` (`variable` varchar(128));
 """
 
 
-def _exec_lines(text: str) -> list[str]:
-    return [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("--")]
-
-
-def test_strips_db_switch_statements(tmp_path):
-    src = tmp_path / "marzban.sql"
-    dest = tmp_path / "fixed_import.sql"
-    src.write_text(MARZBAN_DUMP, encoding="utf-8")
-    stats = rewrite_marzban_mysql_dump_for_target_db(src, dest)
-    out = dest.read_text(encoding="utf-8")
-    for ln in _exec_lines(out):
-        up = ln.upper()
-        assert not up.lstrip().startswith("USE "), ln
-        assert "CREATE DATABASE" not in up, ln
-        assert "DROP DATABASE" not in up, ln
-        assert "GTID_PURGED" not in up, ln
-    assert "INSERT INTO `users` VALUES (1,'a'),(2,'b'),(3,'c');" in out
-    assert stats["db_statements_stripped"] == 3
-    assert stats["kept_db"] == "marzban"
-
-
-def test_multi_db_dump_keeps_only_marzban_section(tmp_path):
-    src = tmp_path / "all.sql"
-    dest = tmp_path / "fixed_import.sql"
-    src.write_text(ALL_DBS_DUMP, encoding="utf-8")
-    keep, seen = pick_marzban_db_from_mysql_dump(src)
-    assert keep == "marzban_db"
-    assert seen == ["mysql", "marzban_db", "sys"]
-    stats = rewrite_marzban_mysql_dump_for_target_db(src, dest)
-    out = dest.read_text(encoding="utf-8")
-    assert "INSERT INTO `users` VALUES (1),(2);" in out
-    assert "`user`" not in out
-    assert "sys_config" not in out
-    assert stats["skipped_lines"] >= 3
-
-
-def test_plain_dump_without_use_is_kept_whole(tmp_path):
-    src = tmp_path / "marzban.sql"
-    dest = tmp_path / "out.sql"
-    src.write_text("CREATE TABLE `users` (`id` int);\nINSERT INTO `users` VALUES (1);\n")
-    stats = rewrite_marzban_mysql_dump_for_target_db(src, dest)
-    assert stats["kept_db"] is None
-    assert "INSERT INTO `users` VALUES (1);" in dest.read_text()
-
-
 def test_pick_marzban_sql_prefers_file_with_users(tmp_path):
     (tmp_path / "a_mysql.sql").write_text(
         "CREATE TABLE `user` (`Host` char(255));\nINSERT INTO `user` VALUES ('x');\n"
@@ -120,24 +74,6 @@ def test_post_boot_refuses_core_only_result():
         )
 
 
-def test_usernames_and_hosts_containing_marzban_are_preserved():
-    """PasarGuard still resolves legacy Marzban sub links by exact username."""
-    from app.services.env_migration import fix_mysql_dump_for_pasarguard
-
-    sql = (
-        "USE `marzban`;\n"
-        "INSERT INTO `users` VALUES (1,'marzban_ali'),(2,'Marzban.vip');\n"
-        "INSERT INTO `admins` VALUES (1,'marzban');\n"
-        "INSERT INTO `hosts` VALUES (1,'marzban.example.com','/var/lib/marzban/certs/a.pem');\n"
-    )
-    out = fix_mysql_dump_for_pasarguard(sql)
-    assert "USE `pasarguard`;" in out
-    assert "'marzban_ali'" in out and "'Marzban.vip'" in out
-    assert "(1,'marzban')" in out
-    assert "'marzban.example.com'" in out
-    assert "/var/lib/pasarguard/certs/a.pem" in out
-
-
 def _mk_sqlite(path, users):
     import sqlite3
 
@@ -146,6 +82,19 @@ def _mk_sqlite(path, users):
     c.executemany("INSERT INTO users (username) VALUES (?)", [(f"u{i}",) for i in range(users)])
     c.commit()
     c.close()
+
+
+def test_other_databases_in_the_dump_stay_out_of_staging(tmp_path):
+    from app.services.native_migration.sql_staging import write_mysql_dump_for_staging
+
+    dump = tmp_path / "all.sql"
+    dump.write_text(
+        "CREATE DATABASE `shop`;\nUSE `shop`;\nCREATE TABLE `orders` (`id` int);\nINSERT INTO `orders` VALUES (1);\n"
+        "CREATE DATABASE `marzban`;\nUSE `marzban`;\nCREATE TABLE `users` (`id` int);\n"
+        "INSERT INTO `users` VALUES (1,'marzban_ali');\nCREATE TABLE `admins` (`id` int);\n"
+    )
+    text = write_mysql_dump_for_staging(dump, "pgmig_x")[0].read_text()
+    assert "marzban_ali" in text and "orders" not in text and "USE" not in text
 
 
 def test_auto_pick_prefers_sql_over_stale_sqlite(tmp_path):
