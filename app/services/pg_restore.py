@@ -1843,9 +1843,17 @@ def _zip_allow_large(zip_path: Path) -> bool:
 
 
 def _unpack_backup(path: Path, dest: Path) -> None:
-    """The backup is a zip; repacked as tar.gz it works too."""
-    from app.services.archive_guard import safe_extract_archive
+    """A zip or tar.gz, or the database file alone (also gzipped), laid out like a backup."""
+    from app.services.archive_guard import is_tar_or_zip, safe_extract_archive
 
+    if not is_tar_or_zip(path):
+        plain = dest / "database"
+        with path.open("rb") as raw:
+            packed = raw.read(2) == b"\x1f\x8b"
+        with (gzip.open if packed else open)(path, "rb") as src, plain.open("wb") as out:
+            shutil.copyfileobj(src, out, 1 << 20)
+        plain.rename(dest / ("db.sqlite3" if _is_sqlite_file(plain) else "db_backup.sql"))
+        return
     safe_extract_archive(path, dest, allow_large=_zip_allow_large(path))
 
 

@@ -198,6 +198,8 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
     if imported:
         kind = {"sqlite": "sqlite", "json": "json"}.get(database["engine"], "sql")
         paths[kind] = database["path"]
+    elif database and database["engine"] not in ("sqlite", "json") and not paths["sql"]:
+        paths["sql"] = database["path"]  # db.sql.gz
     env_text = ""
     if paths["env"]:
         env_text = Path(paths["env"]).read_text(encoding="utf-8", errors="ignore")
