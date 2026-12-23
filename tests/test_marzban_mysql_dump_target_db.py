@@ -7,6 +7,7 @@ only core config arrived — no users/hosts. The dump's ``CREATE DATABASE``/
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -130,3 +131,43 @@ def test_sqlite_path_refuses_core_only_when_source_had_users():
             tables_present={"users", "admins", "inbounds", "core_configs"},
             engine="sqlite",
         )
+
+
+def _ready_db(path, flows, hosts=1):
+    import json
+
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            "CREATE TABLE users (id INTEGER, proxy_settings TEXT); CREATE TABLE inbounds (id INTEGER, tag TEXT);"
+            "CREATE TABLE hosts (inbound_tag TEXT); CREATE TABLE users_groups_association (user_id INT, groups_id INT);"
+            "CREATE TABLE inbounds_groups_association (inbound_id INT, group_id INT);"
+            "INSERT INTO inbounds VALUES (1,'R'); INSERT INTO inbounds_groups_association VALUES (1,1);")
+        for n, flow in enumerate(flows):
+            db.execute("INSERT INTO users VALUES (?,?)", (n, json.dumps({"vless": {"flow": flow}})))
+            db.execute("INSERT INTO users_groups_association VALUES (?,1)", (n,))
+        db.executemany("INSERT INTO hosts VALUES (?)", [("R",)] * hosts)
+
+
+@pytest.mark.parametrize("flows, expected, changed", [
+    (["", "", "xtls-rprx-vision"], None, 1), (["xtls-rprx-vision"] * 2 + [""], "xtls-rprx-vision", 1), (["", ""], None, 0),
+])
+def test_flow_most_users_have_wins(tmp_path, flows, expected, changed):
+    path = tmp_path / "r.sqlite3"
+    _ready_db(path, flows)
+    m = MarzbanMigrator(MigrationJob())
+    config = {"inbounds": [{"tag": "R", "protocol": "vless", "settings": {},
+                            "streamSettings": {"network": "tcp", "security": "reality"}}]}
+    with sqlite3.connect(path) as db:
+        m._choose_vision(db, config)
+    assert config["inbounds"][0]["settings"].get("flow") == expected and m._flow_changed == changed
+
+
+def test_lost_hosts_stop_the_migration(tmp_path):
+    from app.services.migrators.marzban import MarzbanDataLandingError
+
+    path = tmp_path / "r.sqlite3"
+    _ready_db(path, [""], hosts=0)
+    m = MarzbanMigrator(MigrationJob())
+    m._source_hosts = 5
+    with pytest.raises(MarzbanDataLandingError):
+        m._assert_hosts_survived(path)

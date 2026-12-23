@@ -90,7 +90,7 @@ def direct_database_url(env: str) -> str:
 
 
 async def upgrade_to_head(migrator: BaseMigrator, url: str, folder: Path, *, tries: int = 1) -> None:
-    """Bring an empty database to the installed panel's schema."""
+    """Bring a database to the installed panel's schema, with the settings the panel has."""
     from app.services.pasarguard_ops import resolve_pasarguard_image
 
     out = ""
@@ -102,6 +102,9 @@ async def upgrade_to_head(migrator: BaseMigrator, url: str, folder: Path, *, tri
         proc = await asyncio.create_subprocess_exec(
             "docker", "run", "--rm", "--network", "host", "-e", "SQLALCHEMY_DATABASE_URL",
             "-v", f"{PASARGUARD_DATA}:/var/lib/pasarguard", "-v", f"{folder}:{folder}",
+            # Old settings move from here to the database, and hosts whose inbound is not in
+            # the xray file named here are deleted.
+            *(["-v", f"{PASARGUARD_ENV}:/code/.env:ro"] if PASARGUARD_ENV.is_file() else []),
             "-w", "/code", "--entrypoint", "python", image, "-m", "alembic", "upgrade", "head",
             env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )

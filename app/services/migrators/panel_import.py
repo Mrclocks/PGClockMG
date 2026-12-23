@@ -526,9 +526,12 @@ WARNINGS: dict[str, dict[str, str]] = {
         "{count} کاربر که در پنل قبلی حذف شده بودند منتقل نشدند.",
         "Удалённые в старой панели пользователи не перенесены: {count}."),
     "renamed_user": _msg(
-        "{count} user name(s) differed only in letter case and were renamed: {items}.",
-        "نام {count} کاربر تکراری بود (فرق فقط در بزرگی حروف) و عوض شد: {items}.",
-        "Имена, отличавшиеся только регистром, изменены ({count}): {items}."),
+        "{count} user name(s) were changed because PasarGuard cannot use them (not Latin, or the same as another); "
+        "the old name is in the note of the user: {items}.",
+        "نام {count} کاربر عوض شد چون پاسارگارد آن را قبول نمی‌کند (حروف غیرلاتین یا نام تکراری)؛ "
+        "نام قبلی در یادداشت کاربر است: {items}.",
+        "Изменено имён: {count} – PasarGuard их не принимает (не латиница или повтор); "
+        "прежнее имя в заметке пользователя: {items}."),
     "ss_password_extended": _msg(
         "{count} Shadowsocks password(s) were too short for PasarGuard and were extended; "
         "these users must update their subscription: {items}.",

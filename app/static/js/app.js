@@ -1573,7 +1573,8 @@ function renderPostMigrateSection(result) {
   if (!section || !tipEl || !grid) return;
 
   const panelId = state.selectedPanel?.id;
-  const showGroupTip = panelId === 'marzban' || panelId === 'pasarguard';
+  const groups = (result?.transfer_summary || []).find((row) => row.table === 'groups');
+  const showGroupTip = (panelId === 'marzban' || panelId === 'pasarguard') && !(Number(groups?.count) > 0);
   const report = result?.copy_report;
   const incomplete = report?.incomplete || [];
   const rowSkips = report?.row_skips || result?.skip_report || {};
@@ -1692,8 +1693,6 @@ async function showSuccess(result) {
   if (tipsEl) {
     const tips = result?.old_panel_stopped ? []
       : [`<p class="warn-line">${statusIcon('warn')}<span>${t('step6.disableOldPanelTip')}</span></p>`];
-    const groups = (result?.transfer_summary || []).find((row) => row.table === 'groups');
-    document.getElementById('groupBulkTip')?.classList.toggle('hidden', Number(groups?.count) > 0);
     if (result?.nodes_disabled) {
       tips.push(`<p class="info-note">${t('step6.nodesDisabledNote')}</p>`);
     }

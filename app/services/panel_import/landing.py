@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -100,6 +101,27 @@ def subscription_token(user_id: int, secret: str) -> str:
     return f"{data}.{b64(hmac.new(secret.encode(), data.encode(), hashlib.sha256).digest())}"
 
 
+_LATIN = {
+    **dict(zip("اآبپتثجحخدذرزژسشصضطظعغفقکكگلمنوهیيئة", (
+        "a a b p t s j h kh d z r z zh s sh s z t z a gh f gh k k g l m n v h y y y h").split())), "چ": "ch",
+    **dict(zip("абвгдеёжзийклмнопрстуфхцчшщыэюя", (
+        "a b v g d e e zh z i y k l m n o p r s t u f kh ts ch sh sch y e yu ya").split())),
+}
+
+
+def panel_username(name: str) -> str:
+    """PasarGuard puts the name in a header of the subscription and answers with an error
+    when that is not possible (Persian, Cyrillic, emoji). Such names are written in Latin."""
+    if name.isascii():
+        return name
+    out = "".join(_LATIN.get(c, _LATIN.get(c.lower(), c)) for c in unicodedata.normalize("NFKC", name))
+    out = "".join(str(unicodedata.digit(c, "")) or c for c in out)
+    out = unicodedata.normalize("NFKD", out).encode("ascii", "ignore").decode()
+    out = re.sub(r"[^A-Za-z0-9@.-]+", "_", out)
+    out = re.sub(r"([-_@.])[-_@.]+", r"\1", out).strip("-_@.")
+    return out if len(out) >= 3 else f"user_{out}".rstrip("_")
+
+
 class Landing:
     """One open target database plus everything worth telling the operator."""
 
@@ -179,8 +201,6 @@ class Landing:
             tail = f"_{n}"
             name = base[: limit - len(tail)] + tail
         used.add(name.casefold())
-        if n > 1 and kind == "users":
-            self.note("renamed_user", f"{base} → {name}")
         return name
 
     def by_uuid(self) -> dict[str, dict]:
@@ -333,7 +353,11 @@ class Landing:
     ) -> int:
         """Create a user. ``old_paths`` are the subscription paths it had before and
         ``typed_paths`` those that always answered in one client's format."""
-        name = self.unique("users", username, 128, "user")
+        asked = str(username or "").strip()
+        name = self.unique("users", panel_username(asked), 128, "user")
+        if asked and name != asked:
+            self.note("renamed_user", f"{asked} → {name}")
+            extra["note"] = " – ".join(x for x in (asked, str(extra.get("note") or "")) if x)
         vless = valid_uuid(uid) or str(uuid.UUID(bytes=derived(name, "uuid")[:16], version=4))
         password = str(trojan or "") or derived(name, "trojan").hex()[:32]
         ss = str(ss_password or "") or password

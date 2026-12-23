@@ -64,15 +64,17 @@ def test_states_resets_and_existing_data(tmp_path, panel_db):
     ])
     out, result = _import(path, panel_db)
     users = _users(out)
-    assert result["users"] == 5 and set(users) == {"Ali", "ali_2", "u1", "u2", "u3", "علی - vip"}
+    assert result["users"] == 5 and set(users) == {"Ali", "ali_2", "u1", "u2", "u3", "aly_vip"}
     assert {n: u["status"] for n, u in users.items() if n != "Ali"} == {
-        "ali_2": "active", "u1": "on_hold", "u2": "disabled", "u3": "expired", "علی - vip": "limited"}
+        "ali_2": "active", "u1": "on_hold", "u2": "disabled", "u3": "expired", "aly_vip": "limited"}
     first = users["ali_2"]
     assert first["proxy"]["vless"]["id"] == first["proxy"]["trojan"]["password"] == UUIDS[0]
     assert (first["data_limit"], first["used_traffic"]) == (3 * 1024**3 // 2, 1024**3 // 2)
-    assert (first["data_limit_reset_strategy"], users["علی - vip"]["data_limit_reset_strategy"]) == ("month", "week")
+    assert (first["data_limit_reset_strategy"], users["aly_vip"]["data_limit_reset_strategy"]) == ("month", "week")
     assert first["groups"] == {"Hiddify"} and users["u1"]["on_hold_expire_duration"] == 30 * 86400
     assert out.notes["removed_user"] == 1
+    # PasarGuard answers a subscription of a non-Latin name with an error; the name is kept in the note
+    assert users["aly_vip"]["note"].startswith("علی / vip")
     # what was there before is untouched, and the new group reaches its inbound
     assert out.db.execute("SELECT count(*) FROM core_configs").fetchone()[0] == 1
     assert out.db.execute("SELECT inbound_id FROM inbounds_groups_association").fetchone()[0] == 1

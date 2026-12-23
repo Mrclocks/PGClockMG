@@ -1,9 +1,11 @@
 """Marzban → PasarGuard migration (fresh install only — PasarGuard must be pre-installed)."""
 
 import asyncio
+import copy
 import json
 import shutil
 import sqlite3
+from collections import Counter
 from pathlib import Path
 
 from app.config import (
@@ -202,6 +204,7 @@ class MarzbanMigrator(BaseMigrator):
         self.job.set_progress(35, "Upgrading the Marzban database to PasarGuard's schema...")
         ready = work_dir / "pasarguard-ready.sqlite3"
         await self._upgraded_sqlite(source, source_db, ready)
+        self._assert_hosts_survived(ready)
         self._assert_sqlite_pasarguard_ready(ready)
         self._finish_core(ready, extra_data_dir)
 
@@ -232,6 +235,7 @@ class MarzbanMigrator(BaseMigrator):
             conn = {"sqlite_path": str(ready), "_allow_live_alembic_heal": True}
             await _heal_staging_alembic_if_unknown(self, "sqlite", conn)
             await self._heal_source("sqlite", conn)
+            await asyncio.to_thread(self._count_source_hosts, "sqlite", conn)
             await upgrade_to_head(self, ready_url, ready.parent)
             await restore_heavy_usage_tables(self, conn=conn, db_type="sqlite")
             return
@@ -240,6 +244,7 @@ class MarzbanMigrator(BaseMigrator):
             engine, conn = staged.engine, {**staged.dsn, "_allow_live_alembic_heal": True}
             await _heal_staging_alembic_if_unknown(self, engine, conn)
             await self._heal_source(engine, conn)
+            await asyncio.to_thread(self._count_source_hosts, engine, conn)
             url = build_alembic_url_from_conn(engine, conn)
             await upgrade_to_head(self, url, ready.parent)
             await restore_heavy_usage_tables(self, conn=conn, db_type=engine)
@@ -249,6 +254,25 @@ class MarzbanMigrator(BaseMigrator):
             )
         finally:
             await close_source(self, staged)
+
+    def _count_source_hosts(self, engine: str, conn: dict) -> None:
+        """Hosts of the old panel whose inbound still exists in its xray file."""
+        from app.services.marzban_core_sync import inbound_tags_from_config, load_xray_config, xray_config_path
+        from app.services.native_migration.adapters import create_reader
+
+        tags = set(inbound_tags_from_config(load_xray_config(xray_config_path().read_text(encoding="utf-8"))))
+        reader = create_reader(engine, conn.get("sqlite_path"), conn)
+        try:
+            self._source_hosts = sum(tag in tags for (tag,) in reader.fetch_rows("hosts", ["inbound_tag"]))
+        finally:
+            reader.close()
+
+    def _assert_hosts_survived(self, ready: Path) -> None:
+        """The panel's own upgrade deletes hosts whose inbound it does not know."""
+        with sqlite3.connect(ready) as db:
+            left = db.execute("SELECT count(*) FROM hosts").fetchone()[0]
+        if left < getattr(self, "_source_hosts", 0):
+            raise MarzbanDataLandingError(f"Only {left} of {self._source_hosts} hosts survived the schema upgrade")
 
     async def _heal_source(self, engine: str, conn: dict) -> None:
         """Repairs that let the schema upgrade pass. Nothing happens on clean data."""
@@ -270,14 +294,9 @@ class MarzbanMigrator(BaseMigrator):
     def _finish_core(self, ready: Path, assets: Path | None) -> None:
         """VLESS flow and certificates of the core, as PasarGuard needs them."""
         with sqlite3.connect(ready) as db:
-            flows = {
-                (json.loads(raw or "{}").get("vless") or {}).get("flow")
-                for (raw,) in db.execute("SELECT proxy_settings FROM users")
-            }
             for core_id, raw in db.execute("SELECT id, config FROM core_configs").fetchall():
                 config = json.loads(raw)
-                if VISION in flows:
-                    set_vision_flow(config)
+                self._choose_vision(db, config)
                 self._certificates = certificates.transfer(
                     config, upload_roots=[assets] if assets else [], log=self.job.log,
                 )
@@ -285,6 +304,35 @@ class MarzbanMigrator(BaseMigrator):
                 db.execute("UPDATE core_configs SET config=? WHERE id=?", (text, core_id))
                 # Later checks compare the core with this file.
                 (PASARGUARD_DATA / "xray_config.json").write_text(text, encoding="utf-8")
+
+    def _choose_vision(self, db: sqlite3.Connection, config: dict) -> None:
+        """Marzban kept the flow on each user, PasarGuard has one for the whole inbound.
+
+        A client whose flow differs cannot connect until it updates its subscription, so
+        the flow most users of these inbounds have wins and the others are reported.
+        """
+        offered = copy.deepcopy(config)
+        set_vision_flow(offered)
+        tags = [
+            new.get("tag") for old, new in zip(config.get("inbounds") or [], offered.get("inbounds") or [])
+            if old != new
+        ]
+        if not tags:
+            return
+        marks = ",".join("?" * len(tags))
+        flows = Counter(
+            (json.loads(raw or "{}").get("vless") or {}).get("flow") == VISION
+            for (raw,) in db.execute(
+                "SELECT proxy_settings FROM users WHERE id IN (SELECT ug.user_id FROM users_groups_association ug "
+                "JOIN inbounds_groups_association ig ON ig.group_id = ug.groups_id "
+                f"JOIN inbounds i ON i.id = ig.inbound_id WHERE i.tag IN ({marks}))", tags)
+        )
+        use = flows[True] > flows[False]
+        if use:
+            set_vision_flow(config)
+        self._flow_changed = flows[not use]
+        self.job.log(f"VLESS flow: {flows[True]} user(s) with Vision, {flows[False]} without → "
+                     f"{'Vision' if use else 'no flow'} on {', '.join(tags)}")
 
     async def _convert_pg_sqlite_to_target(
         self, sqlite_path: Path, target_db: str, install_env_snapshot: str,
@@ -1427,7 +1475,8 @@ class MarzbanMigrator(BaseMigrator):
         root = (read_env_var(env_text, "UVICORN_ROOT_PATH") or "").rstrip("/") if env_text else ""
         from app.services.pg_restore import build_transfer_summary
 
-        stats = getattr(self, "copy_stats", None) or {}
+        landing = getattr(self, "_landing_counts", None) or {}
+        stats = getattr(self, "copy_stats", None) or landing.get("landed") or {}
         out = {
             "panel_url": access.get("login_url") or get_panel_url_from_env(env_text),
             "panel_port": port or access.get("port") or "8000",
@@ -1444,7 +1493,15 @@ class MarzbanMigrator(BaseMigrator):
             "verified_counts": stats,
             "transfer_summary": build_transfer_summary(stats),
         }
-        landing = getattr(self, "_landing_counts", None)
+        if changed := getattr(self, "_flow_changed", 0):
+            out["warnings"] = {
+                "en": [f"PasarGuard has one VLESS flow for a whole inbound, not one for each user. {changed} user(s) "
+                       "had another flow than the rest and must update their subscription once."],
+                "fa": [f"در پاسارگارد flow پروتکل VLESS برای کل اینباند یکی است، نه برای هر کاربر. {changed} کاربر flow "
+                       "متفاوتی داشتند و باید یک بار اشتراکشان را به‌روز کنند."],
+                "ru": ["В PasarGuard flow VLESS один на весь inbound, а не у каждого пользователя. Пользователей с другим "
+                       f"flow: {changed}; им нужно один раз обновить подписку."],
+            }
         if landing:
             out["marzban_landing"] = landing
         heal = getattr(self, "_preboot_heal", None) or {}
