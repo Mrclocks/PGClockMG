@@ -1234,6 +1234,19 @@ def sniff_mysql_family_from_dump(path: Path, declared: str) -> str:
     return declared
 
 
+def _drop_live_staging(live: dict, log) -> None:
+    """Remove a half-filled staging database from the installed server."""
+    import pymysql
+
+    try:
+        with pymysql.connect(
+            host=live["host"], port=int(live["port"]), user=live["user"], password=live["password"],
+        ) as db, db.cursor() as cur:
+            cur.execute(f"DROP DATABASE IF EXISTS `{_safe_mysql_ident(live['database'])}`")
+    except Exception as exc:
+        log(f"Staging database {live['database']} was not removed: {exc}")
+
+
 async def import_sql_dump_to_live_db(
     migrator,
     dump_path: str,
@@ -1293,25 +1306,32 @@ async def import_sql_dump_to_live_db(
             source_db = sniffed
         service = resolve_db_service(source_db)
         # Only stage into a matching engine family — never into the wrong service
-        if service and service in ("mysql", "mariadb") and _compose_has_service(service):
-            migrator.job.log(f"Staging SQL dump into compose service {service}...")
-            await docker_compose_up(migrator, [service])
-            await asyncio.sleep(5)
-            await _import_via_compose_service(
-                migrator, path, source_db, service, conn, staging_db,
-            )
+        if service == source_db and _compose_has_service(service):
             from app.services.db_credentials import migration_port
-            return {
+
+            live = {
                 "host": conn.get("host") or "127.0.0.1",
                 "port": migration_port(conn, source_db),
                 "database": staging_db,
                 "user": conn.get("user") or "root",
                 "password": conn.get("password") or "",
             }
+            migrator.job.log(f"Staging SQL dump into compose service {service}...")
+            try:
+                await docker_compose_up(migrator, [service])
+                await asyncio.sleep(5)
+                await _import_via_compose_service(
+                    migrator, path, source_db, service, conn, staging_db,
+                )
+                return live
+            except RuntimeError as exc:
+                # Older server than the dump, for example: a container of its own can still read it.
+                migrator.job.log(f"The installed {service} did not take the dump: {str(exc)[-300:]}")
+                await asyncio.to_thread(_drop_live_staging, live, migrator.job.log)
         container = f"pgmig-mysql-{uuid.uuid4().hex[:6]}"
         migrator.job.log(
             f"Staging {source_db} SQL dump into ephemeral container "
-            f"(no {source_db} compose service — Timescale/PG target path)..."
+            "beside the installed database..."
         )
         try:
             return await _import_via_ephemeral_mysql(
