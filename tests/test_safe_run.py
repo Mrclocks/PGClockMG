@@ -20,8 +20,10 @@ def world(monkeypatch):
         return {"backup_id": "b1", "path": "/x/b1.zip"}
 
     monkeypatch.setattr(safe_run, "try_pre_restore_backup", safety)
-    monkeypatch.setattr(safe_run, "write_incomplete_job_marker", lambda **k: log.append(("mark", k["rollback"])))
+    monkeypatch.setattr(safe_run, "write_incomplete_job_marker", lambda **k: log.append(("mark", k.get("rollback", False))))
     monkeypatch.setattr(safe_run, "clear_incomplete_job_marker", lambda **k: log.append("unmark"))
+    monkeypatch.setattr(safe_run, "read_incomplete_job_marker", lambda: None)
+    monkeypatch.setattr(safe_run, "put_marker_back", lambda _m, **k: log.append("unmark"))
     monkeypatch.setattr(rollback_point, "create", lambda job_id, _log: log.append("point") or {"job_id": job_id})
     monkeypatch.setattr(rollback_point, "prune", lambda everything=False: log.append("discard"))
     monkeypatch.setattr(
@@ -42,7 +44,7 @@ def test_success_orders_backup_then_point_then_work(world):
         return {"users": 3}
 
     _job, result = run(attempt)
-    assert world == ["safety", "point", ("mark", True), ("work", False), "discard", "unmark"]
+    assert world == ["safety", ("mark", False), "point", ("mark", True), ("work", False), "discard", "unmark"]
     assert result == {"users": 3, "pre_restore_backup": {"backup_id": "b1", "path": "/x/b1.zip"}, "attempts": 1}
 
 

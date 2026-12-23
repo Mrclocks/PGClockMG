@@ -26,6 +26,7 @@ from app.services.migrators.import_base import ImportBase, detect_public_ip, hos
 from app.services.panel_import import IMPORTERS, identify, live
 from app.services.panel_import.landing import Landing, as_json
 from app.services.panel_import.source_db import SourceDb, candidates, close_source, open_source
+from app.services.panel_job_lock import remember_undo
 from app.services.sqlite_files import copy_sqlite
 
 # What the installed PasarGuard keeps. Users, groups, cores and hosts come from the import.
@@ -83,7 +84,7 @@ class PanelImportMigrator(ImportBase):
 
             job.set_progress(58, "Stopping the panels...")
             if live.is_installed(panel):
-                undo = await asyncio.to_thread(live.switch_off, panel)
+                undo = await asyncio.to_thread(live.switch_off, panel, remember_undo)
                 if undo:
                     self.old_panel_stopped = True
                     self._warn("old_panel_stopped", panel=panel)
@@ -110,10 +111,15 @@ class PanelImportMigrator(ImportBase):
 
             job.set_progress(88, "Starting PasarGuard...")
             await self._start_panel(target_db)
+            if undo and not await self._redirect_running():
+                # It takes the old panel's port, which the old panel needs if this fails.
+                undo.insert(0, ["systemctl", "disable", "--now", "pg-redirect"])
+                remember_undo(undo)
             links = await self._keep_old_links(redirect, mapping, old, old_pair, public["base"], work)
         except BaseException:
             if undo:
                 await asyncio.shield(asyncio.to_thread(live.switch_on, undo))
+                remember_undo([])
                 job.log("The old panel was started again")
             raise
         finally:

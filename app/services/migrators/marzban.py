@@ -560,11 +560,9 @@ class MarzbanMigrator(BaseMigrator):
         self.job.log(".env temporarily pointed at SQLite for schema upgrade")
 
     async def _stop_panel(self) -> None:
-        await self._run_cmd(
-            ["docker", "compose", "stop", "pasarguard"],
-            cwd=str(PASARGUARD_DIR),
-            timeout=120,
-        )
+        from app.services.native_migration.cross_db import _stop_panel
+
+        await _stop_panel(self)
 
     def _assert_sqlite_pasarguard_ready(self, path: Path) -> None:
         """Ensure panel-boot upgrade produced PasarGuard-shaped data."""

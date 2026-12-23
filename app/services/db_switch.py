@@ -28,7 +28,8 @@ from app.services.env_migration import (
 from app.services.migrators.base import BaseMigrator, MigrationJob
 from app.services.native_migration.model_copy import exact_copy, report_for_ui
 from app.services.safe_run import run_with_rollback
-from app.services.sqlite_files import copy_sqlite, remove_sqlite
+from app.services.rollback_point import _swap_in, clear_folder
+from app.services.sqlite_files import SIDE_SUFFIXES, copy_sqlite, remove_sqlite
 
 SWAP_ROOT = PASARGUARD_DIR / ".db-switch"
 SQLITE_FILE = PASARGUARD_DATA / "db.sqlite3"
@@ -127,6 +128,12 @@ def _data_dir(service: dict | None) -> Path | None:
     return None
 
 
+def _has_data(path: Path) -> bool:
+    if path.is_dir():
+        return any(p.name != "lost+found" for p in path.iterdir())
+    return path.is_file() and path.stat().st_size > 0
+
+
 def switch_status() -> dict:
     """What the button shows: current engine, possible targets, and why not if blocked."""
     if not PASARGUARD_ENV.is_file():
@@ -165,6 +172,7 @@ async def start_switch(target: str, *, admin_gui: bool = True) -> MigrationJob:
 
     async def _run() -> None:
         source = status["current"]
+        switcher = None
         try:
             job.status = "running"
             switcher = DatabaseSwitch(job, {"target_db": target, "source_db": source})
@@ -176,6 +184,11 @@ async def start_switch(target: str, *, admin_gui: bool = True) -> MigrationJob:
             job.status = "success"
             job.set_progress(100, "Database changed")
         except Exception as exc:
+            if switcher and (job.rollback or {}).get("ok"):
+                try:
+                    await asyncio.to_thread(switcher.clean_target)
+                except OSError as err:
+                    job.log(f"The unused {target} folder could not be tidied up: {err}")
             explain = explain_restore_error(exc, source, target)
             job.status = "error"
             job.message = explain.get("fa") or str(exc)
@@ -196,6 +209,8 @@ class DatabaseSwitch(BaseMigrator):
         super().__init__(job, params)
         self.source, self.target = params["source_db"], params["target_db"]
         self.staging = f"pgclock-switch-{job.job_id}"
+        self.placed: Path | None = None  # target folder that was not part of the live panel
+        self.set_aside: Path | None = None  # data found in it, kept under another name
 
     async def _sh(self, *args: str, timeout: int = 300, quiet: bool = True) -> tuple[bool, str]:
         return await self._run_cmd(list(args), cwd=str(PASARGUARD_DIR), timeout=timeout, quiet=quiet)
@@ -219,6 +234,12 @@ class DatabaseSwitch(BaseMigrator):
         self.root_password = read_env_var(self.new_env, "MYSQL_ROOT_PASSWORD") or ""
         job.add_secret(self.password, self.root_password)
         self.new_doc = compose_stack.rewrite(self.doc, self.target)
+        folder = _data_dir(self.new_doc["services"].get(self.target))
+        if folder and not self._is_source(folder) and _has_data(folder) and rollback_point._mounts_in(folder.resolve()):
+            raise SwitchRefused(
+                f"{folder} is a disk of its own and still holds data of an older database. "
+                "Move that data elsewhere first; it would be lost."
+            )
         rendered = PASARGUARD_DIR / f".compose-check-{job.job_id}.yml"
         env_file = PASARGUARD_DIR / f".env-check-{job.job_id}"
         try:
@@ -298,12 +319,16 @@ class DatabaseSwitch(BaseMigrator):
 
             job.set_progress(40, "Stopping the panel...")
             down = time.monotonic()
-            await self._compose("stop", "-t", "30", "pasarguard", timeout=120)
+            ok, out = await self._compose("stop", "-t", "30", "pasarguard", timeout=120)
+            if not ok:  # it would go on writing into the old database during the copy
+                raise RuntimeError(f"The panel could not be stopped: {out[-300:]}")
             job.set_progress(45, "Copying all data...")
             report = await exact_copy(self, direct_database_url(self.env), new_url, drop_bad_rows=bool(params.get("stronger")))
 
             job.set_progress(80, "Switching to the new database...")
-            await self._compose("down", "-t", "60", timeout=240)
+            ok, out = await self._compose("down", "-t", "60", timeout=240)
+            if not ok:
+                raise RuntimeError(f"The old database could not be stopped: {out[-300:]}")
             if self.target != "sqlite":
                 ok, out = await self._sh("docker", "stop", "-t", "120", self.staging, timeout=180)
                 if not ok:
@@ -329,6 +354,7 @@ class DatabaseSwitch(BaseMigrator):
             "backup_db": self.source, "final_db": self.target, "copy_stats": report["stats"],
             "copy_report": report_for_ui(report), "transfer_summary": build_transfer_summary(report["stats"]),
             "downtime_seconds": seconds, "panel_healthy": True,
+            "set_aside": str(self.set_aside) if self.set_aside else None,
         }
 
     def _swap_files(self, folder: Path, admin_gui: bool) -> None:
@@ -337,16 +363,17 @@ class DatabaseSwitch(BaseMigrator):
         if self.source == "sqlite":
             remove_sqlite(SQLITE_FILE)
         elif old_dir and old_dir.exists():
-            shutil.rmtree(old_dir)
+            clear_folder(old_dir)
         if self.target == "sqlite":
+            self._keep_foreign_data(SQLITE_FILE)
             copy_sqlite(folder / "data" / "db.sqlite3", SQLITE_FILE)
         else:
             new_dir = _data_dir(self.new_doc["services"][self.target])
             if new_dir is None:
                 raise RuntimeError("The new compose file has no data folder")
-            shutil.rmtree(new_dir, ignore_errors=True)
-            new_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(folder / "data"), str(new_dir))
+            if not self._is_source(new_dir):
+                self._keep_foreign_data(new_dir)
+            _swap_in(folder / "data", new_dir.resolve(), keep_copy=False)
         doc = compose_stack.rewrite(self.doc, self.target, keep_admin_gui=admin_gui)
         env = _set_sqlalchemy_url(self.new_env, self._app_url())
         if read_env_var(env, "PASARGUARD_DB_ENGINE"):
@@ -356,6 +383,36 @@ class DatabaseSwitch(BaseMigrator):
             tmp.write_text(text, encoding="utf-8")
             shutil.copystat(path, tmp)
             os.replace(tmp, path)
+
+    def _is_source(self, folder: Path) -> bool:
+        old = _data_dir(self.doc["services"].get(self.source))
+        return bool(old) and old.resolve() == folder.resolve()
+
+    def _keep_foreign_data(self, path: Path) -> None:
+        """Data left by an earlier install is in no rollback point: rename it, never delete it."""
+        real = path.resolve()
+        if self.placed == real:
+            return  # second attempt: what is there now came from the first
+        self.placed = real
+        if not _has_data(real):
+            return
+        self.set_aside = real.with_name(f"{real.name}.bak-{self.job.job_id}")
+        for side in ("", *SIDE_SUFFIXES) if real.is_file() else ("",):
+            if real.with_name(real.name + side).exists():
+                os.rename(real.with_name(real.name + side), self.set_aside.with_name(self.set_aside.name + side))
+        self.job.log(f"{path} held data of an older database; it was kept as {self.set_aside}")
+
+    def clean_target(self) -> None:
+        """After a failed switch: the target folder as it was found."""
+        if not self.placed or self.target == "sqlite":  # the rollback point covers db.sqlite3
+            if self.set_aside:
+                remove_sqlite(self.set_aside)
+            return
+        if self.placed.is_dir():
+            clear_folder(self.placed)
+        if self.set_aside:
+            self.placed.rmdir()
+            os.rename(self.set_aside, self.placed)
 
     async def _wait_healthy(self, timeout: int = 180) -> None:
         deadline = time.monotonic() + timeout

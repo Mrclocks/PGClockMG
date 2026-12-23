@@ -31,6 +31,7 @@ from app.services.env_migration import (
 )
 from app.services.migrators.base import MigrationJob
 from app.services.pg_access import get_panel_access_info
+from app.services.rollback_point import clear_folder
 from app.services.safe_run import run_with_rollback
 from app.services.sqlite_files import copy_sqlite
 from app.services.prerequisites import is_pasarguard_installed, get_pasarguard_db_type
@@ -2926,8 +2927,7 @@ async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data:
     data_dir = Path("/var/lib/postgresql/pasarguard")
     if wipe_data and data_dir.exists():
         job.log(f"Resetting DB data directory {data_dir} for version alignment")
-        shutil.rmtree(data_dir, ignore_errors=True)
-        data_dir.mkdir(parents=True, exist_ok=True)
+        clear_folder(data_dir)
     elif not wipe_data:
         job.log("Timescale image tag updated without wiping data volume")
     ok, out = await _compose_up_services(job, "timescaledb", "pgbouncer", timeout=300)

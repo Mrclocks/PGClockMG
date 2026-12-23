@@ -25,8 +25,8 @@ def remove_sqlite(path: Path) -> None:
 
 def copy_sqlite(src: Path, dest: Path) -> None:
     """Replace ``dest`` with a complete, consistent copy of ``src``."""
-    src, dest = Path(src), Path(dest)
-    if src.resolve() == dest.resolve():
+    src, dest = Path(src), Path(dest).resolve()  # a link to another disk stays a link
+    if src.resolve() == dest:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".incoming")

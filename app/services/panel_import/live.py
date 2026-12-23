@@ -13,6 +13,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from app.config import HIDDIFY_DIR, HIDDIFY_MYSQL_PASS, XUI_DB_PATHS
 from app.services.panel_import.source_db import is_sqlite
@@ -158,20 +159,26 @@ async def fetch(panel: str, work: Path) -> Path | None:
     return live_sqlite(panel)
 
 
-def switch_off(panel: str) -> list[list[str]]:
-    """Stop the old panel (its ports are needed here). Returns the commands that undo it."""
+def switch_off(panel: str, remember: Callable[[list[list[str]]], None] = lambda _undo: None) -> list[list[str]]:
+    """Stop the old panel (its ports are needed here). Returns the commands that undo it.
+
+    ``remember`` gets them before each step, so they survive the wizard itself.
+    """
     undo: list[list[str]] = []
     if panel not in INSTALLS:
         return undo
     folder = compose_dir(panel)
     if folder:
         ok, running = _sh(["docker", "compose", "ps", "-q"], cwd=folder)
-        if ok and running and _sh(["docker", "compose", "stop", "-t", "20"], cwd=folder, timeout=180)[0]:
+        if ok and running:
             undo.append(["docker", "compose", "--project-directory", str(folder), "start"])
+            remember(undo)
+            _sh(["docker", "compose", "stop", "-t", "20"], cwd=folder, timeout=180)
     for unit in INSTALLS[panel].units:
         if _sh(["systemctl", "is-active", "--quiet", unit])[0]:
-            _sh(["systemctl", "disable", "--now", unit], timeout=90)
             undo.append(["systemctl", "enable", "--now", unit])
+            remember(undo)
+            _sh(["systemctl", "disable", "--now", unit], timeout=90)
     return undo
 
 

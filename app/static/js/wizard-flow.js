@@ -1378,6 +1378,9 @@ function showRestoreDone(result) {
       })
       .filter(Boolean);
     tips.push(...certificateNotes(result));
+    if (result?.set_aside) {
+      tips.push(`<p class="info-note">${statusIcon('warn')}<span>${escapeHtml(fmtMsg(t('database.setAside'), { path: result.set_aside }))}</span></p>`);
+    }
     if (skipParts.length) {
       tips.push(
         `<p class="warn-line">${statusIcon('warn')}<span>${t('restore.skippedUsersNote')}: ${skipParts.join(', ')}</span></p>`,
@@ -1476,6 +1479,9 @@ async function startStreamListen() {
     } else if (state === 'ready') {
       el.classList.add('is-connected');
       el.textContent = t('restore.streamReady');
+    } else if (state === 'interrupted') {
+      el.classList.add('is-unknown');
+      el.textContent = t('restore.streamInterruptedTag');
     } else if (state === 'error') {
       el.classList.add('is-disconnected');
       el.textContent = t('restore.streamError');
@@ -1518,9 +1524,22 @@ async function startStreamListen() {
     }
     setTag('listening');
     setProgress(0, t('restore.streamWaiting'));
+    let missed = 0;
     const poll = async () => {
+      let sres;
       try {
-        const sres = await fetch(`/api/stream/status/${encodeURIComponent(data.token)}`);
+        sres = await fetch(`/api/stream/status/${encodeURIComponent(data.token)}`);
+        missed = 0;
+      } catch (_) {
+        // A short network drop between this page and the server is no failed transfer.
+        missed += 1;
+      }
+      if (missed && missed < 30) {
+        _streamPollTimer = setTimeout(poll, 2000);
+        return;
+      }
+      try {
+        if (!sres) throw new Error('connection_lost');
         const st = await sres.json();
         if (!sres.ok) throw new Error(st.detail || 'status failed');
         const got = Number(st.bytes_received) || 0;
@@ -1530,6 +1549,10 @@ async function startStreamListen() {
           const pct = total > 0 ? Math.round((got / total) * 100) : Math.min(95, Math.max(5, Math.round(got / (1024 * 1024))));
           const meta = total > 0 ? `${human(got)} / ${human(total)}` : human(got);
           setProgress(pct, `${t('restore.streamReceiving')} ${meta}`);
+        }
+        if (st.status === 'interrupted') {
+          setTag('interrupted');
+          setProgress(total > 0 ? Math.round((got / total) * 100) : 0, `${t('restore.streamInterrupted')} ${human(got)}`);
         }
         if (st.status === 'ready' && st.upload_id) {
           setTag('ready');

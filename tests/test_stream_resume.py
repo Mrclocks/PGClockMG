@@ -112,7 +112,7 @@ def test_another_file_never_continues_a_partial_one(wizard, backup, monkeypatch)
     token = stream.create_listener()["token"]
     assert not stream.push_backup_file(backup, dest_base_url=proxy.url, token=token)["ok"]
     for _ in range(50):
-        if stream.get_listener(token)["status"] == "error":
+        if stream.get_listener(token)["status"] == "interrupted":
             break
         time.sleep(0.1)
     assert stream.resume_offset(token)["received"] > 0

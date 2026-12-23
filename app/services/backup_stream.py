@@ -137,7 +137,7 @@ def create_listener(*, label: str | None = None) -> dict:
             "label": label or "",
             "created_at": time.time(),
             "expires_at": time.time() + LISTENER_TTL_SEC,
-            "status": "listening",  # listening | receiving | ready | error | consumed
+            "status": "listening",  # listening | receiving | interrupted | ready | error | consumed
             "bytes_received": 0,
             "expected_size": None,
             "expected_sha256": None,
@@ -238,7 +238,7 @@ def _claim_partial(token: str, *, filename, sha256, size, offset: int) -> _Parti
             idle = part and time.time() - part.touched > STALE_WRITER_SEC
             if not (idle and part.same_file(sha256, size)):
                 raise ListenerBusyError()
-        elif info.get("status") not in ("listening", "error"):
+        elif info.get("status") not in ("listening", "interrupted", "error"):
             raise RuntimeError(f"listener_status_{info.get('status')}")
         if offset:
             if not part or not part.same_file(sha256, size) or part.received != offset:
@@ -246,6 +246,7 @@ def _claim_partial(token: str, *, filename, sha256, size, offset: int) -> _Parti
             part.writer, part.touched = object(), time.time()
         else:
             if part:
+                part.writer = None  # a request that still hangs on it has no say any more
                 part.discard()
             part = info["_partial"] = _Partial(sha256, size)
         info.update({
@@ -346,11 +347,14 @@ async def receive_stream(
         keep = not complete and not isinstance(exc, RuntimeError) and bool(part.sha256) and part.received > 0
         if not keep:
             part.discard()
+        # The source connects again by itself after a cut line, from zero if need be.
+        broken = isinstance(exc, OSError) and not isinstance(exc, ConnectionError)
+        lost = not complete and not broken and not isinstance(exc, RuntimeError)
         with _LOCK:
             info = _LISTENERS.get(token)
             if info:
                 info.update({
-                    "status": "error", "error": "connection_lost" if keep else str(exc),
+                    "status": "interrupted" if lost else "error", "error": "connection_lost" if lost else str(exc),
                     "upload_id": None, "_partial": part if keep else None,
                 })
         raise

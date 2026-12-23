@@ -13,6 +13,9 @@ from typing import Any, Awaitable, Callable
 from app.services import rollback_point
 from app.services.panel_job_lock import (
     clear_incomplete_job_marker,
+    put_marker_back,
+    read_incomplete_job_marker,
+    remember_undo,
     try_pre_restore_backup,
     write_incomplete_job_marker,
 )
@@ -30,6 +33,13 @@ _NO_RETRY = (
     "not a valid", "badzipfile", "no owner", "owner found", "no space left",
     "not enough disk", "invalid input syntax", "error in your sql syntax",
     "backup file is damaged",
+    # The file holds nothing to import.
+    "database has no users", "holds no database file", "no database was uploaded",
+    "no supported panel database", "has no inbound that xray", "dump missing",
+    "database not found in backup", "no sqlite database found", "no .sql dump found",
+    "missing dump file", "database file missing", "unsafe ",
+    # Not about the file, but the same on every try.
+    "is not installed on this server", "must be installed manually", "nothing was replaced",
 )
 
 
@@ -58,9 +68,14 @@ async def run_with_rollback(
     safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
     point = None
     reason = ""
+    unfinished = read_incomplete_job_marker()
+    write_incomplete_job_marker(kind=kind, job_id=job.job_id, snapshot=True)  # the panel stops for the copy
     try:
         point = await asyncio.to_thread(rollback_point.create, job.job_id, job.log)
-    except rollback_point.RollbackUnavailable as exc:
+    except Exception as exc:
+        put_marker_back(unfinished, job_id=job.job_id)
+        if not isinstance(exc, rollback_point.RollbackUnavailable):
+            raise
         reason = str(exc)
         job.log(f"Rollback point not available: {reason}")
     if not point and needs_live_panel and not allow_without_rollback:
@@ -165,16 +180,23 @@ def remove_leftovers() -> None:
 
 def recover_interrupted_job(log: Callable[[str], None] = print) -> dict[str, Any] | None:
     """Put the previous panel back if a job died half-way. Blocking."""
-    from app.services.panel_job_lock import is_panel_busy_locked, read_incomplete_job_marker
+    from app.services.panel_import.live import switch_on
+    from app.services.panel_job_lock import is_panel_busy_locked
 
     marker = read_incomplete_job_marker()
     if not marker or is_panel_busy_locked():
         return None
     job_id = str(marker.get("job_id") or "")
-    if not marker.get("rollback") or not rollback_point.load(job_id):
-        return None
-    log(f"Job {job_id} was interrupted — restoring the previous panel")
-    outcome = rollback_point.rollback(job_id, log)
-    if _files_are_back(outcome):
+    outcome = None
+    if marker.get("snapshot"):
+        outcome = rollback_point.finish_snapshot(job_id, log)
+    elif marker.get("rollback") and rollback_point.load(job_id):
+        log(f"Job {job_id} was interrupted — restoring the previous panel")
+        outcome = rollback_point.rollback(job_id, log)
+    if marker.get("undo"):
+        log("Starting the old panel again, which the interrupted job had switched off")
+        switch_on(marker["undo"])
+        remember_undo([])
+    if outcome and _files_are_back(outcome):
         clear_incomplete_job_marker(job_id=job_id)
     return outcome

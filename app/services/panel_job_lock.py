@@ -215,7 +215,9 @@ def write_incomplete_job_marker(
     pre_restore_backup_id: str | None = None,
     pre_restore_path: str | None = None,
     rollback: bool = False,
+    snapshot: bool = False,
 ) -> None:
+    """``snapshot``: the panel is only stopped for its copy, nothing has been changed yet."""
     payload = {
         "kind": kind,
         "job_id": job_id,
@@ -223,9 +225,25 @@ def write_incomplete_job_marker(
         "pre_restore_backup_id": pre_restore_backup_id,
         "pre_restore_path": pre_restore_path,
         "rollback": rollback,
+        "snapshot": snapshot,
         "message": "Last panel operation did not finish cleanly.",
     }
     _write_json_file(INCOMPLETE_JOB_FILE, payload)
+
+
+def put_marker_back(marker: dict[str, Any] | None, *, job_id: str) -> None:
+    """This job never began: an earlier unfinished one is still what the next start must repair."""
+    if marker:
+        _write_json_file(INCOMPLETE_JOB_FILE, marker)
+    else:
+        clear_incomplete_job_marker(job_id=job_id)
+
+
+def remember_undo(commands: list[list[str]]) -> None:
+    """Commands that bring a switched-off old panel back, should the wizard die before it can."""
+    marker = _read_json_file(INCOMPLETE_JOB_FILE)
+    if marker:
+        _write_json_file(INCOMPLETE_JOB_FILE, {**marker, "undo": commands})
 
 
 def clear_incomplete_job_marker(*, job_id: str | None = None) -> None:
