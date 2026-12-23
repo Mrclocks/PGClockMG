@@ -13,12 +13,11 @@ import shutil
 import sqlite3
 import tempfile
 import traceback
-import zipfile
 from pathlib import Path
 from typing import Callable
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA, UPLOAD_DIR, WORK_DIR
-from app.services.archive_guard import safe_extract as _guarded_zip_extract, safe_upload_name
+from app.services.archive_guard import safe_upload_name
 from app.services.command import run_command
 from app.services.env_migration import (
     detect_db_type_from_env,
@@ -1842,8 +1841,11 @@ def _zip_allow_large(zip_path: Path) -> bool:
     return False
 
 
-def _safe_extract(zf: zipfile.ZipFile, dest: Path, *, allow_large: bool = False) -> None:
-    _guarded_zip_extract(zf, dest, allow_large=allow_large)
+def _unpack_backup(path: Path, dest: Path) -> None:
+    """The backup is a zip; repacked as tar.gz it works too."""
+    from app.services.archive_guard import safe_extract_archive
+
+    safe_extract_archive(path, dest, allow_large=_zip_allow_large(path))
 
 
 def _find_env(root: Path) -> Path | None:
@@ -2221,8 +2223,7 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
 
     tmp = Path(tempfile.mkdtemp(prefix="pg-backup-analyze-", dir=str(WORK_DIR)))
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            _safe_extract(zf, tmp, allow_large=_zip_allow_large(zip_path))
+        _unpack_backup(zip_path, tmp)
         # Search the whole extract. Third-party bots nest .env under opt/pasarguard
         # and the dump at the zip root (or the reverse).
         env_path = _find_env(tmp)
@@ -5746,8 +5747,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
     )
     work = Path(tempfile.mkdtemp(prefix="pg-restore-work-", dir=str(UPLOAD_DIR)))
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            _safe_extract(zf, work, allow_large=_zip_allow_large(zip_path))
+        _unpack_backup(zip_path, work)
         root = work
         current_env = _read_current_env()
         # Failed sqlite→server converts can leave PASARGUARD_DB_ENGINE=sqlite while
