@@ -2740,6 +2740,67 @@ async def _wait_for_postgres_ready(
     return False
 
 
+async def _return_to_own_timescale(job: MigrationJob, user: str, password: str, database: str) -> None:
+    """After a restore with the backup's TimescaleDB: update to the version the server had.
+
+    Only upward, with TimescaleDB's own update script. When anything fails the restored
+    version stays; the data is complete in both.
+    """
+    tag, job.timescale_own_tag = getattr(job, "timescale_own_tag", None), None
+    compose = PASARGUARD_DIR / "docker-compose.yml"
+    text = compose.read_text(encoding="utf-8", errors="ignore")
+    now = re.search(r"image:\s*timescale/timescaledb:([^\s\"']+)", text)
+    if not tag or not now or now.group(1) == tag:
+        return
+    mini = _RestoreMini(job, {})
+
+    async def sql(query: str, timeout: int = 60) -> tuple[bool, str]:
+        # A session of its own per statement: the update must be its first command.
+        ok, out = await mini._run_cmd(
+            ["docker", "compose", "exec", "-T", "-e", f"PGPASSWORD={password}", "timescaledb", "psql", "-X",
+             "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database, "-tAc", query],
+            cwd=str(PASARGUARD_DIR), timeout=timeout, quiet=True)
+        return ok, (out or "").strip()
+
+    async def start(new_text: str) -> bool:
+        atomic_write_text(compose, new_text)
+        ok, _ = await _compose_up_services(job, "timescaledb", timeout=300)
+        for _ in range(60):
+            if ok and (await sql("SELECT 1"))[0]:
+                return True
+            await asyncio.sleep(1)
+        return False
+
+    version_sql = "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'"
+    ok, restored = await sql(version_sql)
+    if not ok or not re.fullmatch(r"[\d.]+", restored):
+        return
+    folder = "/usr/local/share/postgresql/extension"
+    ok, out = await mini._run_cmd(
+        ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", f"timescale/timescaledb:{tag}", "-c",
+         f"v=$(sed -n \"s/^default_version *= *'\\(.*\\)'/\\1/p\" {folder}/timescaledb.control); "
+         f"[ -f {folder}/timescaledb--{restored}--$v.sql ] && echo update:$v"], timeout=300, quiet=True)
+    found = re.search(r"update:([\d.]+)", out or "")
+    if not found or _version_tuple(found.group(1)) <= _version_tuple(restored):
+        job.log(f"TimescaleDB stays at {restored}: {tag} cannot update it")
+        return
+    job.log(f"Updating the restored TimescaleDB {restored} → {found.group(1)} (image {tag})")
+    own_text = text.replace(now.group(0), now.group(0).replace(now.group(1), tag), 1)
+    try:
+        if await start(own_text):
+            ok, out = await sql("ALTER EXTENSION timescaledb UPDATE", timeout=600)
+            after = (await sql(version_sql))[1]
+            if ok and after == found.group(1):
+                job.log(f"TimescaleDB is at {after} again, the version this server had")
+                return
+            job.log(f"TimescaleDB update did not pass: {out[-300:]}")
+    except Exception as exc:
+        job.log(f"TimescaleDB update did not pass: {exc}")
+    if not await start(text):
+        raise RuntimeError("TimescaleDB did not come back after the version update")
+    job.log(f"TimescaleDB stays at {restored}")
+
+
 async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data: bool = True) -> None:
     """Pin compose timescaledb image to backup version and optionally recreate volume.
 
@@ -2796,6 +2857,8 @@ async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data:
         )
 
     job.log(f"Aligning TimescaleDB image: {current_tag} → {new_tag}")
+    if wipe_data and not getattr(job, "timescale_own_tag", None):
+        job.timescale_own_tag = current_tag  # the restore goes back to it
     new_text = re.sub(
         r"(image:\s*timescale/timescaledb:)[^\s\"']+",
         rf"\g<1>{new_tag}",
@@ -6373,6 +6436,8 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 "db_type": final_engine,
             }
         mini = _RestoreMini(job, mini_params)
+        if final_engine == "timescaledb":
+            await _return_to_own_timescale(job, verify_user, verify_pass, verify_db)
 
         verify_pass, verify_user, verify_db = await _prepare_panel_boot_after_finalize(
             job,
