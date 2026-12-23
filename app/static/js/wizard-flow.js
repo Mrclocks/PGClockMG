@@ -1387,6 +1387,7 @@ function showRestoreDone(result) {
         return n > 0 ? `${table}: ${n}` : '';
       })
       .filter(Boolean);
+    tips.push(...certificateNotes(result));
     if (skipParts.length) {
       tips.push(
         `<p class="warn-line">${statusIcon('warn')}<span>${t('restore.skippedUsersNote')}: ${skipParts.join(', ')}</span></p>`,

@@ -49,6 +49,8 @@ class MigrationJob:
         self._callbacks: list[Callable] = []
         # Outcome of the automatic rollback after a failed attempt.
         self.rollback: dict | None = None
+        # Certificates of cores that had to be moved or replaced.
+        self.core_certs: dict | None = None
         self._secrets: set[str] = set()
         # Interactive question for the wizard (e.g. which of two backup DBs to restore).
         self.pending_choice: dict | None = None

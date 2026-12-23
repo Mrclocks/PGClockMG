@@ -96,6 +96,7 @@ const I18N = {
       },
     },
     job: {
+      certMissing: "The certificate {path} of inbound {inbound} is not in the backup. A temporary one keeps the panel running; put the real files on the server and set their path in the core.",
       repaired: 'The first try failed. The wizard restored the panel, repaired the data and finished on the second try.',
       rolledBack: 'Your panel is back exactly as it was before.',
       notRolledBack: 'The panel could not be returned automatically. Safety backup:',
@@ -569,6 +570,7 @@ const I18N = {
       },
     },
     job: {
+      certMissing: "گواهی {path} برای اینباند {inbound} در بکاپ نبود. فعلاً یک گواهی موقت گذاشته شد تا پنل کار کند؛ فایل اصلی را روی سرور بگذارید و مسیرش را در هسته تنظیم کنید.",
       repaired: 'تلاش اول خطا داد. ویزارد پنل را برگرداند، داده را ترمیم کرد و بار دوم کار را تمام کرد.',
       rolledBack: 'پنل شما دقیقاً به حالت قبل برگشت.',
       notRolledBack: 'پنل خودکار به حالت قبل برنگشت. بکاپ ایمنی:',
@@ -1042,6 +1044,7 @@ const I18N = {
       },
     },
     job: {
+      certMissing: "Сертификата {path} для inbound {inbound} нет в бэкапе. Панель работает с временным; загрузите настоящие файлы и укажите путь в ядре.",
       repaired: 'Первая попытка не удалась. Мастер вернул панель, исправил данные и закончил со второй.',
       rolledBack: 'Панель возвращена в прежнее состояние.',
       notRolledBack: 'Панель не удалось вернуть автоматически. Страховочная копия:',

@@ -1704,6 +1704,7 @@ async function showSuccess(result) {
     if (Array.isArray(clears) && clears.length) {
       tips.push(`<p class="info-note">${statusIcon('warn')}<span>${t('step6.valueClearsNote')}: ${clears.length}</span></p>`);
     }
+    tips.push(...certificateNotes(result));
     if (Number(result?.attempts || 1) > 1) tips.push(`<p class="info-note">${statusIcon('ok')}<span>${t('job.repaired')}</span></p>`);
     tipsEl.innerHTML = tips.join('');
     tipsEl.classList.remove('hidden');

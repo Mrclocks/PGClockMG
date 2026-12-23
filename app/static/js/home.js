@@ -487,6 +487,12 @@ async function leaveMigration() {
   showPhase('welcome');
 }
 
+/** Certificates that were not on this server; the panel runs, these inbounds need the real files. */
+function certificateNotes(result) {
+  return (result?.core_certs?.placeholder || []).map((c) => `<p class="warn-line">${statusIcon('warn')}<span>${escapeHtml(
+    fmtMsg(t('job.certMissing'), { inbound: c.inbound || '?', path: c.path }))}</span></p>`);
+}
+
 /** After a failure: say whether the panel is back as it was. */
 function renderRollback(elId, result) {
   const el = document.getElementById(elId);

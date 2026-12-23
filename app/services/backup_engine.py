@@ -1577,6 +1577,11 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
                 raise RuntimeError(
                     f"Database dump missing, empty, or incomplete: {dump_path.name}"
                 )
+        from app.services.core_certs import collect_outside
+
+        outside = collect_outside(dump_path, staging)
+        if outside:
+            _log(job, f"Included {len(outside)} certificate file(s) the cores use outside the panel folder")
         _set_progress(job, 55, f"Dump ready: {dump_path.name} ({dump_path.stat().st_size} bytes)")
 
         stats = live_panel_stats()

@@ -6420,6 +6420,9 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
             is_panel_config_boot_failure,
         )
 
+        from app.services.core_certs import repair_core_certs
+
+        await repair_core_certs(mini)
         panel_boot_warning: dict | None = None
         ok, out = await start_panel_stack(job, force_recreate=True)
         if not ok:

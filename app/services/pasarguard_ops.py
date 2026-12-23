@@ -3788,6 +3788,9 @@ async def safe_start_pasarguard(migrator, *, health_max_wait: int | None = None)
             )
             await asyncio.sleep(3)
 
+    from app.services.core_certs import repair_core_certs
+
+    await repair_core_certs(migrator)
     migrator.job.log("Starting PasarGuard panel...")
     from app.services.multiworker_stack import start_panel_stack
 

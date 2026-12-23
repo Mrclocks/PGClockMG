@@ -52,6 +52,7 @@ async def run_with_rollback(
     The outcome of the rollback is stored on ``job.rollback`` for the API.
     """
     job.rollback = None
+    job.core_certs = None
     job.set_progress(0, "Creating safety backup...")
     job.log("Creating safety backup...")
     safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
@@ -82,6 +83,8 @@ async def run_with_rollback(
                 if safety:
                     result["pre_restore_backup"] = safety
                 result["attempts"] = n
+                if job.core_certs:
+                    result["core_certs"] = job.core_certs
                 if point:
                     await asyncio.to_thread(rollback_point.discard, job.job_id)
                 return result
