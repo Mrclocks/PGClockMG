@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 import shutil
 import socket
 import tempfile
@@ -410,6 +411,7 @@ def _log_window(job, since: int, limit: int) -> dict:
         "logs": job.logs[start:],
         "log_start": start,
         "log_total": total,
+        "elapsed": int(time.monotonic() - job.started),
     }
 
 

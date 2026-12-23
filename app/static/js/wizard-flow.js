@@ -1160,16 +1160,6 @@ async function applyCleanupBeforeRestore(term) {
   }
 }
 
-function restoreStageLabel(progress, message) {
-  const pct = Number(progress) || 0;
-  const msg = String(message || '').toLowerCase();
-  if (/convert|→|cross/.test(msg) || pct >= 80 && pct < 92) return t('restore.stageConvert');
-  if (/heal|auth|password|schema/.test(msg) || pct >= 60 && pct < 80) return t('restore.stageHeal');
-  if (/start|boot|panel/.test(msg) || pct >= 92) return t('restore.stageStart');
-  if (/extract|unzip|analy/.test(msg) || pct < 15) return t('restore.stageExtract');
-  return t('restore.stageImport');
-}
-
 async function startRestore() {
   if (!state.restoreUploadId || !state.restoreAnalysis?.ok) {
     const el = document.getElementById('restoreBlock');

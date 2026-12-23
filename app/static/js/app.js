@@ -1690,7 +1690,10 @@ async function showSuccess(result) {
 
   const tipsEl = document.getElementById('resultPostSuccessTips');
   if (tipsEl) {
-    const tips = [`<p class="warn-line">${statusIcon('warn')}<span>${t('step6.disableOldPanelTip')}</span></p>`];
+    const tips = result?.old_panel_stopped ? []
+      : [`<p class="warn-line">${statusIcon('warn')}<span>${t('step6.disableOldPanelTip')}</span></p>`];
+    const groups = (result?.transfer_summary || []).find((row) => row.table === 'groups');
+    document.getElementById('groupBulkTip')?.classList.toggle('hidden', Number(groups?.count) > 0);
     if (result?.nodes_disabled) {
       tips.push(`<p class="info-note">${t('step6.nodesDisabledNote')}</p>`);
     }
@@ -1803,7 +1806,8 @@ function renderOwnerGuideBox(result) {
 function renderRedirectVerifyBox(result) {
   const box = document.getElementById('redirectVerifyBox');
   if (!box) return;
-  const show = !!result?.redirect_installed;
+  // Links that passed the test need no commands to test them.
+  const show = !!result?.redirect_installed && !result?.redirect_selftest?.ok;
   if (!show) {
     box.classList.add('hidden');
     box.innerHTML = '';

@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime
@@ -41,6 +42,7 @@ def redact_secrets(text: str, extra: set[str] | None = None) -> str:
 class MigrationJob:
     def __init__(self, job_id: str | None = None):
         self.job_id = job_id or str(uuid.uuid4())[:8]
+        self.started = time.monotonic()
         self.status = "pending"
         self.progress = 0
         self.message = ""

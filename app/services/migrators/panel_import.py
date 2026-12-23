@@ -84,6 +84,7 @@ class PanelImportMigrator(ImportBase):
             if live.is_installed(panel):
                 undo = await asyncio.to_thread(live.switch_off, panel)
                 if undo:
+                    self.old_panel_stopped = True
                     self._warn("old_panel_stopped", panel=panel)
             from app.services.native_migration.cross_db import _stop_panel
 
@@ -384,7 +385,7 @@ class PanelImportMigrator(ImportBase):
             "certbot_manual_guide": {
                 lang: manual_cert_guide(domains, lang=lang) for lang in ("en", "fa", "ru")
             } if failed else None,
-            "warnings": warnings,
+            "warnings": warnings, "old_panel_stopped": getattr(self, "old_panel_stopped", False),
         }
 
 

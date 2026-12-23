@@ -365,7 +365,6 @@ function watchRestoreJob(kind, id) {
   watchJob(kind, id, {
     fill: 'restoreProgressFill', text: 'restoreProgressText', key: '_restoreUiProgress',
     message: 'restoreStatusMsg', terminal: 'restoreLogTerminal',
-    label: (job) => (kind === 'restore' ? restoreStageLabel(job.progress, job.message) : ''),
     success: (job) => showRestoreDone(job.result || {}),
     error: (job) => showRestoreError(
       job.result?.error_explain || { fa: job.message, en: job.message, ru: job.message, detail: job.result?.error },
@@ -378,13 +377,38 @@ function watchMigration(id) {
   resetJobProgress('progressFill', 'progressText', '_migrateUiProgress');
   watchJob('migrate', id, {
     fill: 'progressFill', text: 'progressText', key: '_migrateUiProgress',
-    message: 'statusMsg', terminal: 'logTerminal', label: () => '',
+    message: 'statusMsg', terminal: 'logTerminal',
     success: (job) => showSuccess(job.result || {}),
     error: (job) => showError(
       tr(job.result?.error_explain, state.lang) || job.message || t('step6.error'),
       state.jobLogs.slice(-200).join('\n'), job.result,
     ),
   });
+}
+
+/** What the server says it is doing, in the words of the page. The log has the details. */
+const JOB_STAGES = [
+  ['retry', /retrying/i],
+  ['safety', /safety backup|backing up/i],
+  ['keepLinks', /links/i],
+  ['download', /pulling|downloading|recreating timescale/i],
+  ['schema', /schema|alembic|revision/i],
+  ['convert', /convert|phase \d|cross-db/i],
+  ['restore', /restoring|replacing|copying|importing|writing the new|refreshing/i],
+  ['read', /extract|reading|locating|looking for|detected|checking|collecting/i],
+  ['stop', /stopping/i],
+  ['settings', /merging|\.env|finaliz|certificate/i],
+  ['prepare', /preparing|waiting for|starting .*migration/i],
+  ['start', /starting pasarguard|starting the panel|switching|verifying|health/i],
+];
+
+function jobStage(message) {
+  return (JOB_STAGES.find(([, words]) => words.test(message || '')) || [''])[0];
+}
+
+function clockTime(seconds) {
+  const s = Math.floor(seconds || 0);
+  return s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : '';
 }
 
 let _jobTimer = null;
@@ -409,6 +433,7 @@ function watchJob(kind, id, ui) {
   _safeStorageSet(JOB_KEY, JSON.stringify({ kind, job_id: id, panel: state.selectedPanel?.id }));
   let next = 0;
   let lost = 0;
+  let stage = '';
   const finish = (show, job) => {
     state.job = null;
     _safeStorageSet(JOB_KEY, '');
@@ -444,7 +469,10 @@ function watchJob(kind, id, ui) {
       if (atEnd) term.scrollTop = term.scrollHeight;
     }
     applyUiProgress(document.getElementById(ui.fill), document.getElementById(ui.text), job.progress, ui.key);
-    document.getElementById(ui.message).textContent = [ui.label(job), job.message].filter(Boolean).join(' — ');
+    stage = jobStage(job.message) || stage;
+    document.getElementById(ui.message).textContent = [
+      stage && t(`stage.${stage}`), clockTime(job.elapsed),
+    ].filter(Boolean).join(' · ') || t('step5.preparing');
     if (job.pending_choice) maybePromptJobChoice(id, job.pending_choice, JOB_URLS[kind]);
     if (job.status === 'success') finish(ui.success, job);
     else if (job.status === 'error') finish(ui.error, job);

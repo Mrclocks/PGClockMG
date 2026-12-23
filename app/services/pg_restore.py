@@ -4550,7 +4550,18 @@ def explain_restore_error(exc: Exception, backup_db: str | None = None, target_d
     tgt = (target_db or "").lower()
     bak = (backup_db or "").lower()
 
-    if "missing 1 required positional argument" in low or (
+    if "error in your sql syntax" in low or "invalid input syntax for type" in low or "unterminated" in low:
+        fa = "فایل بکاپ خراب یا ناقص است و دیتابیس آن را قبول نکرد."
+        en = "The backup file is damaged or incomplete; the database refused it."
+        ru = "Файл бэкапа повреждён или неполный; база его не приняла."
+        where = next((x.strip()[:240] for x in raw.splitlines() if "ERROR" in x), sig.snippet)
+        _causes(
+            [f"محل خرابی: {where}",
+             "یک بکاپ دیگر را امتحان کنید، یا از پنل قبلی دوباره بکاپ بگیرید."],
+            [f"Where it broke: {where}",
+             "Try another backup, or make a new one on the old panel."],
+        )
+    elif "missing 1 required positional argument" in low or (
         "source_path" in low and "required" in low
     ):
         fa = "خطای داخلی تبدیل دیتابیس (پارامتر مسیر منبع)."
