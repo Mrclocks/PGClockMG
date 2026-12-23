@@ -365,8 +365,6 @@ class ImportBase(BaseMigrator):
             apply_subscription_prefix_sqlite,
             default_redirect_fields,
             normalize_public_base,
-            try_certbot_issue,
-            write_ssl_env_paths,
             write_subscription_prefix_env,
         )
 
@@ -375,14 +373,25 @@ class ImportBase(BaseMigrator):
             if PASARGUARD_ENV.exists()
             else ""
         )
-        base = normalize_public_base(
-            params.get("redirect_domain"),
-            params.get("redirect_port"),
-            params.get("redirect_scheme") or defaults.get("scheme") or "https",
-            fallback=defaults.get("base") or pasarguard_subscription_base_url(),
-        )
-        if not base:
-            base = defaults.get("base") or pasarguard_subscription_base_url()
+
+        def public_base(certificate: bool) -> str:
+            # https only when something there really speaks it.
+            scheme = params.get("redirect_scheme") or (
+                "https" if certificate or str(params.get("redirect_port")) == "443" else defaults.get("scheme")
+            )
+            return normalize_public_base(
+                params.get("redirect_domain"), params.get("redirect_port") or defaults.get("port"), scheme,
+                fallback=defaults.get("base"),
+            ) or pasarguard_subscription_base_url()
+
+        base = public_base(False)
+        certbot = self._ask_certbot(params, base, defaults, old_sub_host) if params.get("enable_certbot") else {
+            "attempted": False, "ok": False, "domains": [], "error": "",
+        }
+        if certbot["ok"]:
+            base = public_base(True)
+            if not params.get("redirect_domain") and base.startswith("http://"):
+                base = "https" + base[4:]
 
         env_ok = write_subscription_prefix_env(base)
         self.job.log(
@@ -405,65 +414,64 @@ class ImportBase(BaseMigrator):
             except Exception as e:
                 self.job.log(f"settings url_prefix note ({target_db}): {e}")
 
-        certbot: dict = {
-            "attempted": False,
-            "ok": False,
-            "domains": [],
-            "error": "",
-        }
-        if params.get("enable_certbot"):
-            from urllib.parse import urlparse as _urlparse
-
-            sub_host = _urlparse(base).hostname or defaults.get("domain") or ""
-            panel_host = (params.get("panel_domain") or "").strip()
-            if panel_host.startswith("http://") or panel_host.startswith("https://"):
-                panel_host = _urlparse(panel_host).hostname or ""
-            panel_host = (panel_host or "").split(":")[0].strip().lower().rstrip(".")
-            domains = [h for h in (sub_host, panel_host) if h]
-            old_host = (old_sub_host or "").strip().lower().rstrip(".")
-            if old_host and old_host not in domains:
-                if host_points_to_this_server(old_host, also_like=sub_host):
-                    domains.append(old_host)
-                    self.job.log(f"Certbot: adding old 3x-ui subscription domain {old_host}")
-                else:
-                    self.job.log(
-                        f"Certbot: old subscription domain {old_host} does not point to "
-                        "this server yet — not added (would fail the whole request)"
-                    )
-            # unique preserve order
-            seen: set[str] = set()
-            uniq: list[str] = []
-            for h in domains:
-                if h not in seen:
-                    seen.add(h)
-                    uniq.append(h)
-            self.job.log(
-                "Certbot requested for: "
-                + (", ".join(uniq) if uniq else "(none)")
-            )
-            certbot["attempted"] = True
-            certbot["domains"] = uniq
-            try:
-                result = try_certbot_issue(uniq, work_dir=BACKUP_DIR / "certbot-work")
-                certbot["ok"] = bool(result.get("ok"))
-                certbot["error"] = result.get("error") or ""
-                certbot["domains"] = list(result.get("domains") or uniq)
-                if result.get("ok") and result.get("cert") and result.get("key"):
-                    write_ssl_env_paths(Path(result["cert"]), Path(result["key"]))
-                    self.job.log(
-                        f"Certbot OK — installed at {result['cert']}"
-                    )
-                else:
-                    self.job.log(
-                        "Certbot soft-fail — migration continues. "
-                        f"{(result.get('error') or '')[:240]}"
-                    )
-            except Exception as e:
-                certbot["ok"] = False
-                certbot["error"] = str(e)
-                self.job.log(f"Certbot soft-fail — migration continues ({e})")
-
         return {"base": base, "certbot": certbot}
+
+    def _ask_certbot(self, params: dict, base: str, defaults: dict, old_sub_host: str) -> dict:
+        """Certificate for the new address; its paths go to .env. Never stops the job."""
+        from app.services.subscription_prefix import try_certbot_issue, write_ssl_env_paths
+
+        certbot: dict = {"attempted": False, "ok": False, "domains": [], "error": ""}
+        from urllib.parse import urlparse as _urlparse
+
+        sub_host = _urlparse(base).hostname or defaults.get("domain") or ""
+        panel_host = (params.get("panel_domain") or "").strip()
+        if panel_host.startswith("http://") or panel_host.startswith("https://"):
+            panel_host = _urlparse(panel_host).hostname or ""
+        panel_host = (panel_host or "").split(":")[0].strip().lower().rstrip(".")
+        domains = [h for h in (sub_host, panel_host) if h]
+        old_host = (old_sub_host or "").strip().lower().rstrip(".")
+        if old_host and old_host not in domains:
+            if host_points_to_this_server(old_host, also_like=sub_host):
+                domains.append(old_host)
+                self.job.log(f"Certbot: adding old 3x-ui subscription domain {old_host}")
+            else:
+                self.job.log(
+                    f"Certbot: old subscription domain {old_host} does not point to "
+                    "this server yet — not added (would fail the whole request)"
+                )
+        # unique preserve order
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for h in domains:
+            if h not in seen:
+                seen.add(h)
+                uniq.append(h)
+        self.job.log(
+            "Certbot requested for: "
+            + (", ".join(uniq) if uniq else "(none)")
+        )
+        certbot["attempted"] = True
+        certbot["domains"] = uniq
+        try:
+            result = try_certbot_issue(uniq, work_dir=BACKUP_DIR / "certbot-work")
+            certbot["ok"] = bool(result.get("ok"))
+            certbot["error"] = result.get("error") or ""
+            certbot["domains"] = list(result.get("domains") or uniq)
+            if result.get("ok") and result.get("cert") and result.get("key"):
+                write_ssl_env_paths(Path(result["cert"]), Path(result["key"]))
+                self.job.log(
+                    f"Certbot OK — installed at {result['cert']}"
+                )
+            else:
+                self.job.log(
+                    "Certbot soft-fail — migration continues. "
+                    f"{(result.get('error') or '')[:240]}"
+                )
+        except Exception as e:
+            certbot["ok"] = False
+            certbot["error"] = str(e)
+            self.job.log(f"Certbot soft-fail — migration continues ({e})")
+        return certbot
 
     async def _install_redirect_server(
         self,

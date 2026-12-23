@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -120,6 +121,9 @@ class PanelImportMigrator(ImportBase):
         if replaced:
             self._warn("existing_users_replaced", count=replaced)
         self._note_warnings(summary["notes"], summary["samples"], certs)
+        self.local_only = self._panel_local_only(public["base"])
+        if self.local_only:
+            self._warn("panel_local_only")
         if certbot.get("attempted") and not certbot.get("ok"):
             self._warn("certbot_failed", detail=str(certbot.get("error") or "")[-200:])
         job.set_progress(100, "Migration complete")
@@ -300,7 +304,11 @@ class PanelImportMigrator(ImportBase):
         new = next((p for p in range(port + 1, port + 200) if p not in taken and live.port_is_free(p)), None)
         if not new:
             return
-        PASARGUARD_ENV.write_text(_set_env_var_simple(env, "UVICORN_PORT", str(new)), encoding="utf-8")
+        env = _set_env_var_simple(env, "UVICORN_PORT", str(new))
+        prefix = read_env_var(env, "SUBSCRIPTION_URL_PREFIX") or ""
+        if re.search(rf":{port}(?=/|$)", prefix):
+            env = _set_env_var_simple(env, "SUBSCRIPTION_URL_PREFIX", re.sub(rf":{port}(?=/|$)", f":{new}", prefix))
+        PASARGUARD_ENV.write_text(env, encoding="utf-8")
         if int(params.get("redirect_port") or port) == port:
             params["redirect_port"] = new
         self.job.log(f"Old links use port {port}: PasarGuard moves to port {new}")
@@ -344,6 +352,13 @@ class PanelImportMigrator(ImportBase):
 
     # ── result ───────────────────────────────────────────────────────
 
+    @staticmethod
+    def _panel_local_only(base: str) -> bool:
+        """PasarGuard without a certificate listens on localhost; only a proxy in front helps."""
+        env = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
+        has_cert = read_env_var(env, "UVICORN_SSL_CERTFILE") and read_env_var(env, "UVICORN_SSL_KEYFILE")
+        return not has_cert and base.startswith("http://")
+
     def _warn(self, code: str, **values) -> None:
         text = WARNINGS[code]
         self.warnings.append({"code": code, **{lang: text[lang].format(**values) for lang in text}})
@@ -386,6 +401,7 @@ class PanelImportMigrator(ImportBase):
                 lang: manual_cert_guide(domains, lang=lang) for lang in ("en", "fa", "ru")
             } if failed else None,
             "warnings": warnings, "old_panel_stopped": getattr(self, "old_panel_stopped", False),
+            "panel_local_only": getattr(self, "local_only", False),
         }
 
 
@@ -469,6 +485,14 @@ WARNINGS: dict[str, dict[str, str]] = {
         "Everything was moved, but the service for old subscription links did not start. {detail}",
         "همه‌چیز منتقل شد، ولی سرویس لینک‌های قدیمی بالا نیامد. {detail}",
         "Всё перенесено, но сервис старых ссылок не запустился. {detail}"),
+    "panel_local_only": _msg(
+        "PasarGuard has no certificate, so it only answers on this server itself: subscription links, old and new, "
+        "do not open for users yet. Set a certificate for the panel, or put Nginx or Caddy with https in front of it.",
+        "پاسارگارد گواهی (سرتیفیکیت) ندارد و فقط از داخل همین سرور باز می‌شود؛ پس لینک‌های اشتراک، قدیمی و جدید، هنوز برای "
+        "کاربران باز نمی‌شوند. برای پنل گواهی تنظیم کنید یا Nginx یا Caddy با https جلوی آن بگذارید.",
+        "У PasarGuard нет сертификата, поэтому он отвечает только на самом сервере: ссылки подписки, старые и новые, "
+        "пока не открываются у пользователей. Задайте сертификат панели или поставьте перед ней Nginx или Caddy с https.",
+    ),
     "redirect_port_busy": _msg(
         "Old links use port {port}, which another program (usually a web server) holds. Everything else was moved. "
         "To keep the old links, free the port and run the migration again. New links start with {base}.",

@@ -905,7 +905,7 @@ def selftest_messages(result: dict, *, source_clients: int | None = None) -> dic
         warns["ru"].append(f"У {miss} из {source_clients} клиентов 3x-ui нет старой ссылки (нет subId).")
     failures = result.get("failures") or []
     if failures:
-        detail = "; ".join(f"{f.get('path')}: {f.get('reason')}" for f in failures[:4])
+        detail = "; ".join(list(dict.fromkeys(str(f.get("reason")) for f in failures))[:3])
         warns["en"].append(f"Old-link self-test: {len(failures)} sampled link(s) failed — {detail}")
         warns["fa"].append(f"تست خودکار: {len(failures)} لینک نمونه کار نکرد — {detail}")
         warns["ru"].append(f"Самопроверка: {len(failures)} ссылок не работают — {detail}")

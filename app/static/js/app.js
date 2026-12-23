@@ -1087,13 +1087,17 @@ function buildMigrationBody() {
     marzban_mode: 'fresh',
   };
   if (installRedirect && usesRedirect()) {
-    const domain = document.getElementById('redirectDomain')?.value?.trim() || '';
-    const portRaw = document.getElementById('redirectPort')?.value?.trim();
+    // Only what the person typed: the server knows the panel's own address, port and scheme better.
+    const typed = (id) => {
+      const el = document.getElementById(id);
+      return el?.dataset.userEdited === '1' ? el.value.trim() : '';
+    };
+    const portRaw = typed('redirectPort');
+    const domain = typed('redirectDomain') || (portRaw && document.getElementById('redirectDomain').value.trim()) || '';
     const panelDomain = document.getElementById('panelDomain')?.value?.trim() || '';
     const port = portRaw ? parseInt(portRaw, 10) : null;
     body.redirect_domain = domain || null;
     body.redirect_port = Number.isFinite(port) ? port : null;
-    body.redirect_scheme = 'https';
     body.panel_domain = panelDomain || null;
     body.enable_certbot = document.getElementById('enableCertbot')?.checked ?? false;
   }
@@ -1669,7 +1673,7 @@ async function showSuccess(result) {
   if (mode === 'native') {
     msgKey = 'successLinks';
   } else if (mode === 'redirect' && result?.redirect_installed !== false) {
-    msgKey = 'successRedirect';
+    msgKey = result.redirect_selftest?.ok && !result.panel_local_only ? 'successRedirect' : 'successRedirectCheck';
   }
   document.getElementById('resultMessage').textContent = t(`step6.${msgKey}`);
 

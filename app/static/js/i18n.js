@@ -369,6 +369,7 @@ const I18N = {
     step6: {
       success: 'Migration completed!',
       successLinks: 'All data and subscription links were preserved.',
+      successRedirectCheck: 'Data migrated. The old subscription links need your attention, see below.',
       successRedirect: 'Data migrated. Old subscription links work via the redirect server.',
       successChanged: 'Data migrated. Inform users about new subscription links.',
       disableOldPanelTip: 'To sign in to the new panel safely, temporarily disable your previous panel. After you verify the new panel and all data has transferred, remove the old panel.',
@@ -852,6 +853,7 @@ const I18N = {
     step6: {
       success: 'مهاجرت موفق!',
       successLinks: 'داده‌ها و لینک اشتراک حفظ شدند.',
+      successRedirectCheck: 'داده‌ها منتقل شد. لینک‌های قدیمی اشتراک به بررسی شما نیاز دارند؛ پایین را ببینید.',
       successRedirect: 'داده‌ها منتقل شد. لینک‌های قدیمی اشتراک با سرور ریدایرکت کار می‌کنند.',
       successChanged: 'داده‌ها منتقل شد. لینک‌های جدید را به کاربران اطلاع دهید.',
       disableOldPanelTip: 'برای ورود به پنل جدید بهتر است پنل قبلی خود را موقتاً غیرفعال کنید و بعد از تست پنل جدید و انتقال کامل اطلاعات، آن را حذف کنید.',
@@ -1335,6 +1337,7 @@ const I18N = {
     step6: {
       success: 'Миграция завершена!',
       successLinks: 'Данные и ссылки сохранены.',
+      successRedirectCheck: 'Данные перенесены. Старые ссылки подписки требуют внимания, см. ниже.',
       successRedirect: 'Данные перенесены. Старые ссылки подписки работают через redirect.',
       successChanged: 'Данные перенесены. Сообщите пользователям о новых ссылках.',
       disableOldPanelTip: 'Для входа в новую панель лучше временно отключить предыдущую. После проверки новой панели и полного переноса данных удалите старую.',
