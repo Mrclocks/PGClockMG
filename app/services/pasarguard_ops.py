@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
-import tempfile
 from pathlib import Path
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA

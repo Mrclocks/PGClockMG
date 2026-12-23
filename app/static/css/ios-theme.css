@@ -2303,3 +2303,6 @@ textarea.text-input {
 .backup-chip.is-ok { color: var(--success, #16a34a); }
 .backup-chip.is-bad { color: var(--danger, #dc2626); }
 .btn-list-action:disabled { opacity: .5; cursor: progress; }
+
+#welcomeIncompleteOp .status-inline { text-align: start; }
+#welcomeIncompleteOp .status-inline > span { overflow-wrap: anywhere; }
