@@ -693,6 +693,7 @@ def test_postgres_value_clears_and_batch_skip_soft_tables():
 
 
 def test_postgres_copy_cell_and_flush_prefers_copy():
+    import psycopg2.extras  # noqa: F401 - patched below by name
     """Large bulk buffers use COPY FROM STDIN (with execute_batch fallback)."""
     from app.services.native_migration.adapters import PostgresWriter
     from psycopg2 import sql as psql
