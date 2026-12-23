@@ -3555,7 +3555,7 @@ async def _sync_pg_role_passwords(
     failed_roles: list[str] = []
     for role in roles:
         sql = f'ALTER ROLE "{role}" WITH PASSWORD {lit};'
-        synced = False
+        synced = absent = False
         for auth_user, auth_pwd in auth_attempts:
             for admin_db in admin_dbs:
                 ok, out = await _psql_in_db_container(
@@ -3571,12 +3571,16 @@ async def _sync_pg_role_passwords(
                     synced = True
                     synced_any = True
                     break
+                # Logged in, but there is no such role (PasarGuard only makes DB_USER).
+                absent = bool(re.search(rf'ERROR:\s+role "{re.escape(role)}" does not exist', out or ""))
+                if absent:
+                    break
                 err = extract_psql_errors(out or "")[:240] or (out or "")[-240:]
                 if err:
                     sync_errors.append((auth_user, err))
-            if synced:
+            if synced or absent:
                 break
-        if not synced:
+        if not synced and not absent:
             failed_roles.append(role)
             job.log(
                 f"Could not sync password for role {role}: "

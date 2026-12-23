@@ -2540,6 +2540,11 @@ async def refresh_pgbouncer_if_stale(
         migrator.job.log("PgBouncer credentials already match finalized .env")
         return False
 
+    if force and not stale and await _probe_pgbouncer_via_db_container(
+        migrator, prefix, resolve_db_service(db_type), user, password, database,
+    ):
+        migrator.job.log("PgBouncer already accepts the current password")
+        return False
     if force and not stale:
         migrator.job.log(
             "Forcing PgBouncer recreate after password recovery "
