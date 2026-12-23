@@ -641,6 +641,7 @@ function renderResourceCardInto(card, kind) {
       </div>
       <span class="upload-resource-badge tone-${tone}">${resourceProfileLabel(profile)}</span>
     </div>
+    <details class="upload-resource-more"${state._resourceOpen ? ' open' : ''}><summary>${t('step2.resourceDetails')}</summary>
     <div class="upload-resource-grid">
       <div class="upload-resource-item">
         <span class="upload-resource-label">${t('step2.resourceRam')}</span>
@@ -685,7 +686,9 @@ function renderResourceCardInto(card, kind) {
         <span class="toggle-label">${t('step2.resourceOverrideTitle')}</span>
         <span class="toggle-hint">${fmtMsg(t('step2.resourceOverrideHint'), { size: overrideLimit })}</span>
       </div>
-    </div>`;
+    </div>
+    </details>`;
+  card.querySelector('details').addEventListener('toggle', (e) => { state._resourceOpen = e.target.open; });
   const checkbox = card.querySelector(`#${checkboxId}`);
   if (checkbox) {
     checkbox.addEventListener('change', () => {
@@ -1445,8 +1448,9 @@ function renderSummary() {
   }
 
   const warnEl = document.getElementById('finalWarnings');
-  const warnings = tr(panel.warnings, lang);
-  if (Array.isArray(warnings) && warnings.length) {
+  // The first two ask to install PasarGuard and to upload; here both are done.
+  const warnings = (tr(panel.warnings, lang) || []).slice(2);
+  if (warnings.length) {
     warnEl.innerHTML = warnings.map(w => `<p class="warn-line">${statusIcon('warn')}<span>${w}</span></p>`).join('');
     warnEl.classList.remove('hidden');
   } else warnEl.classList.add('hidden');

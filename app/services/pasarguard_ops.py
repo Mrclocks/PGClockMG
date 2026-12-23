@@ -2155,22 +2155,18 @@ async def wait_pasarguard_ready(migrator, max_wait: int = 90, strict: bool = Fal
     return False
 
 
-async def _wait_db_service(migrator, target_db: str, service: str, attempts: int = 20) -> None:
+async def _wait_db_service(migrator, target_db: str, service: str, attempts: int = 60) -> None:
     cwd = str(PASARGUARD_DIR)
     conn = _target_conn(migrator)
-    user = conn.get("user") or ("postgres" if service in ("postgresql", "timescaledb") else "root")
+    user = conn.get("user") or "root"
     pwd = conn.get("password") or "password"
-    db = conn.get("database") or "pasarguard"
     host = conn.get("host") or "127.0.0.1"
 
     for _ in range(attempts):
         cmds: list[list[str]] = []
         if service in ("postgresql", "timescaledb"):
-            cmds = [[
-                "docker", "compose", "exec", "-T",
-                "-e", f"PGPASSWORD={pwd}",
-                service, "psql", "-U", user, "-d", db, "-c", "SELECT 1",
-            ]]
+            # Needs no login; over TCP it stays "no" while the image still initialises.
+            cmds = [["docker", "compose", "exec", "-T", service, "pg_isready", "-q", "-h", "127.0.0.1"]]
         elif service in ("mysql", "mariadb"):
             for admin_bin in mysql_admin_bins(target_db, service):
                 cmds.append([
@@ -2192,9 +2188,9 @@ async def _wait_db_service(migrator, target_db: str, service: str, attempts: int
                 ready = True
                 break
         if ready:
-            migrator.job.log(f"Database service {service} ready (db={db}, user={user})")
+            migrator.job.log(f"Database service {service} ready")
             return
-        await asyncio.sleep(3)
+        await asyncio.sleep(1)
 
     migrator.job.log(f"Warning: {service} readiness check timed out — continuing")
 

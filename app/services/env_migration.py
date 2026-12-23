@@ -676,7 +676,10 @@ def get_pasarguard_admin_connection(
             or "3306"
         )
     elif target_db in ("postgresql", "timescaledb"):
-        conn["user"] = read_env_var(text or "", "POSTGRES_USER") or "postgres"
+        # PasarGuard's compose gives DB_USER to the image as POSTGRES_USER: the superuser.
+        conn["user"] = (
+            read_env_var(text or "", "POSTGRES_USER") or read_env_var(text or "", "DB_USER") or "postgres"
+        )
         conn["password"] = (
             password_override
             or read_env_var(text or "", "POSTGRES_PASSWORD")

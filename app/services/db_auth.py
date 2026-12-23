@@ -324,6 +324,7 @@ async def read_db_container_init_env(migrator, service: str) -> dict[str, str]:
             ["docker", "compose", "exec", "-T", service, "printenv", key],
             cwd=str(PASARGUARD_DIR),
             timeout=15,
+            quiet=True,  # the values are passwords
         )
         if not ok:
             continue

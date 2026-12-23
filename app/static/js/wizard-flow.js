@@ -790,6 +790,7 @@ async function uploadRestoreFiles(fileList) {
 
 /** Check a backup that is already on the server and show what will happen with it. */
 async function openRestoreBackup(uploadId, fileName, note = t('uploadSuccess')) {
+  document.getElementById('restoreFormStage').classList.add('has-backup');
   const btn = document.getElementById('btnRestoreConfirm');
   const res = await fetch(`/api/pasarguard/restore/analyze/${uploadId}`);
   const analysis = await res.json();
@@ -815,6 +816,7 @@ async function openRestoreBackup(uploadId, fileName, note = t('uploadSuccess')) 
 }
 
 function clearRestoreBackup() {
+  document.getElementById('restoreFormStage').classList.remove('has-backup');
   state.restoreUploadId = null;
   state.restoreAnalysis = null;
   document.getElementById('btnRestoreConfirm').disabled = true;
@@ -994,7 +996,7 @@ async function loadCleanupPlan(uploadId) {
     if (!plan || plan.available !== true) return;
     if (!(plan.removable_rows > 0)) return;
     state.cleanupPlan = plan;
-    state.cleanupSelected = new Set(plan.default_rule_ids || []);
+    state.cleanupSelected = new Set(); // history is left out only when the operator says so
   } catch (e) {
     state.cleanupPlan = null;
   }

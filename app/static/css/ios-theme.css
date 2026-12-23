@@ -2275,3 +2275,21 @@ textarea.text-input {
   color: var(--warn-fg);
   border-color: var(--warn-line);
 }
+
+/* Once a backup is in, only the choices about it matter. */
+.has-backup > #restoreModeTabs,
+.has-backup > #restoreDbTip,
+.has-backup > #restoreUploadResourceCard,
+.has-backup > #restoreStreamBox { display: none; }
+
+.redirect-advanced > summary,
+.upload-resource-more > summary {
+  padding: 10px 0;
+  color: var(--brand-fg);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.upload-resource-more[open] > summary { margin-bottom: 8px; }
+.summary-card .summary-row { background: transparent; }
