@@ -111,10 +111,11 @@ def _process_identity(pid: int) -> str:
     try:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
         # The name in parentheses may hold spaces; the start time is field 22.
-        started = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()[19]
+        fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()
+        # Killed, but its parent has not noticed yet: it does no work any more.
+        return "dead" if fields[0] in "ZX" else f"{boot}:{fields[19]}"
     except (OSError, IndexError):
         return ""
-    return f"{boot}:{started}"
 
 
 def _owner_alive(info: dict[str, Any], pid: int) -> bool:

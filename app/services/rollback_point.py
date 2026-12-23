@@ -359,7 +359,8 @@ def rollback(job_id: str, log: LogFn, *, keep: bool = False, health_timeout: int
         if not healthy:
             time.sleep(1)
     if healthy:
-        log(f"Previous panel is back and healthy ({time.monotonic() - started:.0f}s)")
+        state = "back and healthy" if services else "back; it was not running before, so it was not checked"
+        log(f"Previous panel is {state} ({time.monotonic() - started:.0f}s)")
         if not keep:
             discard(job_id)
         return {"ok": True}

@@ -231,3 +231,19 @@ def test_lock_of_a_reused_process_number_is_dead(tmp_path, monkeypatch):
     assert lock.is_panel_busy_locked()
     path.write_text(path.read_text().replace('"process": "', '"process": "other-boot'))
     assert not lock.is_panel_busy_locked()
+
+
+def test_lock_of_a_killed_process_is_dead_at_once():
+    import os
+    import signal
+    import subprocess
+
+    from app.services import panel_job_lock as lock
+
+    child = subprocess.Popen(["sleep", "60"])
+    info = {"process": lock._process_identity(child.pid)}
+    assert lock._owner_alive(info, child.pid)
+    child.send_signal(signal.SIGKILL)
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # dead, not yet collected
+    assert not lock._owner_alive(info, child.pid)
+    child.wait()
