@@ -2306,3 +2306,10 @@ textarea.text-input {
 
 #welcomeIncompleteOp .status-inline { text-align: start; }
 #welcomeIncompleteOp .status-inline > span { overflow-wrap: anywhere; }
+
+/* What is still missing on a step is a hint, not an error */
+#step1Block, #step2Block, #step3Block {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--warn-fg);
+}

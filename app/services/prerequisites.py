@@ -316,16 +316,6 @@ def check_prerequisites(panel_id: str, marzban_mode: str | None = None, upload_i
         })
 
     if panel_id == "marzban":
-        checks.append({
-            "id": "pasarguard_installed",
-            "label": {"en": "PasarGuard installed", "fa": "PasarGuard نصب شده", "ru": "PasarGuard установлен"},
-            "ok": pg_installed,
-            "detail": {
-                "en": f"Found at {PASARGUARD_DIR}" if pg_installed else "Install PasarGuard manually before migration",
-                "fa": "نصب شده" if pg_installed else "ابتدا PasarGuard را دستی نصب کنید",
-                "ru": "Установлен" if pg_installed else "Установите PasarGuard вручную",
-            },
-        })
         has_marzban_data = marzban_installed or (MARZBAN_DATA / "db.sqlite3").exists()
         backup_ok = upload_analysis.get("backup_ok") if upload_analysis else False
         if bundle_status and bundle_status.get("complete"):

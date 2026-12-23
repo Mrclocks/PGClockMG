@@ -1017,6 +1017,7 @@ def _dump_postgres(db_type: str, dest: Path, job: dict) -> None:
     if not creds:
         raise RuntimeError("No PostgreSQL credentials found in PasarGuard .env")
     last_err = ""
+    refused = ("password authentication failed", "does not exist")  # a wrong guess, not the cause
     tried: set[tuple[str, str]] = set()
     for user_raw, password, database_raw in creds:
         try:
@@ -1085,9 +1086,10 @@ def _dump_postgres(db_type: str, dest: Path, job: dict) -> None:
                     pass
             _log(job, f"pg_dump ok (as {user})")
             return
-        last_err = (err or b"").decode("utf-8", errors="replace")[-1500:]
-        if "password authentication failed" in last_err.lower() or "role" in last_err.lower():
-            continue
+        found = (err or b"").decode("utf-8", errors="replace")[-1500:]
+        wrong_login = "FATAL" in found and any(x in found for x in refused)
+        if found and (not last_err or not wrong_login):
+            last_err = found
     raise RuntimeError(last_err or "pg_dump failed")
 
 
