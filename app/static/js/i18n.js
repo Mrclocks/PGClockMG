@@ -56,6 +56,19 @@ const I18N = {
       live: 'Move {panel} from this server',
       liveDesc: 'It was found here, so no upload is needed',
     },
+    unlock: {
+      title: "This backup has a password",
+      body: "Enter the password that was set for sent files in the backup panel.",
+      wrong: "The password is not correct. Try again.",
+      open: "Open",
+      cancelled: "The file was not opened.",
+    },
+    local: {
+      title: "Backups on this server",
+      users: "{n} users",
+      tested: "restore tested",
+      chosen: "Backup from this server",
+    },
     smart: {
       manual: 'Set up step by step',
       unknown: 'The panel could not be recognised from this file. Continue step by step and choose it yourself.',
@@ -516,6 +529,19 @@ const I18N = {
       live: 'انتقال {panel} از همین سرور',
       liveDesc: 'روی همین سرور پیدا شد و نیازی به آپلود نیست',
     },
+    unlock: {
+      title: "این بکاپ رمز دارد",
+      body: "رمزی را وارد کنید که در پنل بکاپ برای فایل‌های ارسالی گذاشته بودید.",
+      wrong: "رمز درست نیست. دوباره وارد کنید.",
+      open: "باز کردن",
+      cancelled: "فایل باز نشد.",
+    },
+    local: {
+      title: "بکاپ‌های همین سرور",
+      users: "{n} کاربر",
+      tested: "ریستور تست شد",
+      chosen: "بکاپ همین سرور",
+    },
     smart: {
       manual: 'تنظیم مرحله‌به‌مرحله',
       unknown: 'نوع پنل از این فایل مشخص نشد. مرحله‌به‌مرحله ادامه دهید و خودتان انتخاب کنید.',
@@ -975,6 +1001,19 @@ const I18N = {
       guideDesc: 'Адрес и параметры PasarGuard или команды установки',
       live: 'Перенести {panel} с этого сервера',
       liveDesc: 'Панель найдена здесь, загрузка не нужна',
+    },
+    unlock: {
+      title: "Бэкап защищён паролем",
+      body: "Введите пароль, заданный для отправляемых файлов в панели бэкапов.",
+      wrong: "Неверный пароль. Попробуйте ещё раз.",
+      open: "Открыть",
+      cancelled: "Файл не открыт.",
+    },
+    local: {
+      title: "Бэкапы на этом сервере",
+      users: "пользователей: {n}",
+      tested: "восстановление проверено",
+      chosen: "Бэкап этого сервера",
     },
     smart: {
       manual: 'Настроить по шагам',

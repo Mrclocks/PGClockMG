@@ -17,6 +17,7 @@ const ICONS = {
   send: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M22 3L11 14"/><path d="M22 3l-7 19-3-8-8-3 18-8z"/></svg>',
   stream: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="2" y="4" width="6" height="16" rx="1.5"/><rect x="16" y="4" width="6" height="16" rx="1.5"/><path d="M10 12h4"/><path d="M12 9.5L14.5 12 12 14.5"/></svg>',
   download: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>',
+  refresh: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M4 12a8 8 0 1 0 2.5-5.8"/><path d="M4 4v5h5"/></svg>',
   trash: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M7 7l1 12h8l1-12"/></svg>',
   warn: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 3l9 16H3L12 3z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>',
   empty: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M4 7h16v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/><path d="M3 7l1.5-3h15L21 7"/></svg>',
@@ -152,7 +153,22 @@ const I18N = {
     retentionDaysHint: "۰ = فقط بر اساس تعداد. مثلاً ۷ یعنی فایل‌های قدیمی‌تر از ۷ روز حذف شوند.",
     lblSchedTelegram: "بعد از بکاپ خودکار، به تلگرام هم بفرست",
     lblSchedNotifyFail: "اعلان شکست زمان‌بندی (تلگرام)",
-    lblIntegrityVerify: "تأیید سلامت بکاپ بعد از ساخت (SHA256 + CRC)",
+    lblRestoreTest: "ریستور آزمایشی هر بکاپ تازه در یک دیتابیس موقت",
+    btnBackupUpload: "افزودن بکاپ",
+    restoreHere: "ریستور",
+    testRestore: "تست ریستور",
+    testRunning: "بکاپ در یک دیتابیس موقت برگردانده می‌شود. به پنل دست نمی‌خورد…",
+    testOk: "ریستور آزمایشی موفق بود ({s} ثانیه)",
+    testBad: "این بکاپ برنمی‌گردد",
+    testNone: "تست اجرا نشد",
+    testedTag: "ریستور تست شد",
+    testedBadTag: "ریستور نمی‌شود",
+    uploadingBackup: "در حال آپلود بکاپ…",
+    uploadedBackup: "بکاپ به فهرست اضافه شد",
+    lblTgEncrypt: "رمز فایل ارسالی",
+    tgEncryptHint: "اگر رمز بگذارید، فایل با AES-256 قفل می‌شود و ویزارد هنگام ریستور آن را می‌پرسد. اگر رمز را گم کنید، فایل دیگر باز نمی‌شود.",
+    tgEncryptOn: "فعال است. برای تغییر، رمز تازه بنویسید.",
+    btnTgEncryptOff: "برداشتن رمز",
     schedNextHintEmpty: "با روشن کردن زمان‌بندی، زمان اجرای بعدی اینجا دیده می‌شود.",
     schedNextHint: "اجرای بعدی: {time}",
     setTgTitle: "تلگرام",
@@ -379,7 +395,22 @@ const I18N = {
     retentionDaysHint: "0 = count only. Example: 7 deletes archives older than 7 days.",
     lblSchedTelegram: "Also send scheduled backups to Telegram",
     lblSchedNotifyFail: "Notify on schedule failure (Telegram)",
-    lblIntegrityVerify: "Verify backup health after create (SHA256 + CRC)",
+    lblRestoreTest: "Test-restore every new backup into a temporary database",
+    btnBackupUpload: "Add a backup",
+    restoreHere: "Restore",
+    testRestore: "Test restore",
+    testRunning: "Restoring into a temporary database. The panel is not touched…",
+    testOk: "The test restore worked ({s} s)",
+    testBad: "This backup cannot be restored",
+    testNone: "The test could not run",
+    testedTag: "Restore tested",
+    testedBadTag: "Not restorable",
+    uploadingBackup: "Uploading the backup…",
+    uploadedBackup: "Backup added to the list",
+    lblTgEncrypt: "Password for sent files",
+    tgEncryptHint: "With a password the file is locked with AES-256, and the wizard asks for it when restoring. A lost password cannot be recovered.",
+    tgEncryptOn: "On. Type a new password to change it.",
+    btnTgEncryptOff: "Remove password",
     schedNextHintEmpty: "Turn on the schedule to see the next run time here.",
     schedNextHint: "Next run: {time}",
     setTgTitle: "Telegram",
@@ -606,7 +637,22 @@ const I18N = {
     retentionDaysHint: "0 = только по количеству. Например 7 — удалять старше 7 дней.",
     lblSchedTelegram: "Также отправлять автобэкап в Telegram",
     lblSchedNotifyFail: "Уведомлять при сбое расписания (Telegram)",
-    lblIntegrityVerify: "Проверять целостность после создания (SHA256 + CRC)",
+    lblRestoreTest: "Проверять каждый новый бэкап восстановлением во временную базу",
+    btnBackupUpload: "Добавить бэкап",
+    restoreHere: "Восстановить",
+    testRestore: "Проверить",
+    testRunning: "Восстановление во временную базу. Панель не затрагивается…",
+    testOk: "Проверка прошла успешно ({s} с)",
+    testBad: "Этот бэкап не восстанавливается",
+    testNone: "Проверку не удалось запустить",
+    testedTag: "Проверен",
+    testedBadTag: "Не восстановить",
+    uploadingBackup: "Загрузка бэкапа…",
+    uploadedBackup: "Бэкап добавлен в список",
+    lblTgEncrypt: "Пароль отправляемых файлов",
+    tgEncryptHint: "С паролем файл закрывается AES-256, мастер спросит его при восстановлении. Забытый пароль восстановить нельзя.",
+    tgEncryptOn: "Включено. Введите новый пароль, чтобы изменить.",
+    btnTgEncryptOff: "Убрать пароль",
     schedNextHintEmpty: "Включите расписание, чтобы увидеть следующий запуск.",
     schedNextHint: "Следующий запуск: {time}",
     setTgTitle: "Telegram",
@@ -918,7 +964,10 @@ function applyI18n() {
     ["lblSchedInterval", "lblSchedInterval"], ["lblSchedTimezone", "lblSchedTimezone"], ["lblSchedRunAt", "lblSchedRunAt"], ["schedRunAtHint", "schedRunAtHint"],
     ["lblRetention", "lblRetention"], ["lblRetentionDays", "lblRetentionDays"], ["retentionDaysHint", "retentionDaysHint"],
     ["lblSchedTelegram", "lblSchedTelegram"], ["lblSchedNotifyFail", "lblSchedNotifyFail"],
-    ["lblIntegrityVerify", "lblIntegrityVerify"],
+    ["lblRestoreTest", "lblRestoreTest"],
+    ["btnBackupUpload", "btnBackupUpload"],
+    ["lblTgEncrypt", "lblTgEncrypt"],
+    ["btnTgEncryptOff", "btnTgEncryptOff"],
     ["setTgTitle", "setTgTitle"], ["setTgHint", "setTgHint"], ["lblTgToken", "lblTgToken"],
     ["lblTgChat", "lblTgChat"], ["lblTgTopic", "lblTgTopic"], ["tgTopicHint", "tgTopicHint"],
     ["lblTgChat2", "lblTgChat2"], ["lblTgTopic2", "lblTgTopic2"], ["tgDestHint", "tgDestHint"],
@@ -959,7 +1008,7 @@ function applyI18n() {
     ["schedEnabled", "lblSchedEnabled"],
     ["schedTelegram", "lblSchedTelegram"],
     ["schedNotifyFail", "lblSchedNotifyFail"],
-    ["integrityVerify", "lblIntegrityVerify"],
+    ["restoreTest", "lblRestoreTest"],
     ["tgEnabled", "lblTgEnabled"],
     ["webhookEnabled", "lblWebhookEnabled"],
     ["proxyEnabled", "lblProxyEnabled"],
@@ -1082,7 +1131,7 @@ async function api(path, opts = {}) {
   try {
     res = await fetch(path, {
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(fetchOpts.headers || {}) },
+      headers: { ...(fetchOpts.body instanceof FormData ? {} : { "Content-Type": "application/json" }), ...(fetchOpts.headers || {}) },
       ...fetchOpts,
       signal: ctrl ? ctrl.signal : fetchOpts.signal,
     });
@@ -1638,8 +1687,51 @@ async function pollJob(jobId, title, logEl, box) {
   });
 }
 
+let wizardPort = 7000;
+
+function testedTag(result) {
+  if (!result || result.ok === null) return "";
+  return `<span class="backup-chip ${result.ok ? "is-ok" : "is-bad"}" title="${esc(result.error || result.at || "")}">${t(result.ok ? "testedTag" : "testedBadTag")}</span>`;
+}
+
+/** The wizard does the restore; it finds this backup on the same server. */
+function restoreBackup(id) {
+  window.open(`${location.protocol}//${location.hostname}:${wizardPort}/#restore=${encodeURIComponent(id)}`, "_blank", "noopener");
+}
+
+async function testBackup(id, btn) {
+  btn.disabled = true;
+  showToast(t("testRunning"), "warning", { ttl: 8000 });
+  try {
+    const r = await api(`/api/backups/${encodeURIComponent(id)}/test`, { method: "POST", body: "{}", timeoutMs: 3600000 });
+    if (r.ok) showToast(t("testOk").replace("{s}", r.seconds), "success");
+    else showToast(`${t(r.ok === false ? "testBad" : "testNone")}: ${r.error}`, "error", { ttl: 15000 });
+    refreshList();
+  } catch (e) {
+    showToast(`${t("testNone")}: ${e.message || e}`, "error");
+    btn.disabled = false;
+  }
+}
+
+async function uploadBackup(input) {
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  showToast(t("uploadingBackup"), "warning", { ttl: 60000 });
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    await api("/api/backups/upload", { method: "POST", body: form, timeoutMs: 3600000 });
+    showToast(t("uploadedBackup"), "success");
+    refreshList();
+  } catch (e) {
+    showToast(`${t("saveFail")}: ${e.message || e}`, "error");
+  }
+}
+
 async function refreshList() {
   const data = await api("/api/backups");
+  wizardPort = data.wizard_port;
   const root = document.getElementById("backupList");
   const pathEl = document.getElementById("listBackupPath");
   if (pathEl) {
@@ -1682,9 +1774,12 @@ async function refreshList() {
         <span class="backup-chip">${t("nodes")}: ${c.nodes ?? "—"}</span>
         <span class="backup-chip">${t("admins")}: ${c.admins ?? "—"}</span>
         <span class="backup-chip">${t("inbounds")}: ${c.inbounds ?? "—"}</span>
+        ${testedTag(m.restore_test)}
       </div>
       <div class="backup-item-actions">
         <a class="btn-list-action is-download" href="/api/backups/${encodeURIComponent(it.id)}/download">${ICONS.download}<span>${t("download")}</span></a>
+        <button type="button" class="btn-list-action is-stream" onclick="restoreBackup('${it.id}')">${ICONS.refresh}<span>${t("restoreHere")}</span></button>
+        <button type="button" class="btn-list-action is-tg" onclick="testBackup('${it.id}', this)">${ICONS.shield}<span>${t("testRestore")}</span></button>
         <button type="button" class="btn-list-action is-tg" onclick="sendTelegram('${it.id}')">${ICONS.send}<span>${t("sendTg")}</span></button>
         <button type="button" class="btn-list-action is-stream" onclick="openStream('${it.id}')">${ICONS.stream}<span>${t("sendStream")}</span></button>
         <button type="button" class="btn-list-action is-delete" onclick="deleteBackup('${it.id}')">${ICONS.trash}<span>${t("remove")}</span></button>
@@ -1986,6 +2081,15 @@ async function pollStreamJob(jobId) {
   });
 }
 
+/** After saving one card, the others may hold edits that are not saved yet. */
+async function refreshSettingsForm() {
+  const fields = [...document.querySelectorAll("#panel-settings input, #panel-settings textarea")]
+    .filter((el) => el.dataset.edited);
+  const kept = fields.map((el) => [el, el.type === "checkbox" ? "checked" : "value", el.type === "checkbox" ? el.checked : el.value]);
+  await loadSettingsForm();
+  kept.forEach(([el, key, value]) => { el[key] = value; });
+}
+
 async function loadSettingsForm() {
   const s = await api("/api/settings");
   const sched = s.schedule || {};
@@ -1998,7 +2102,7 @@ async function loadSettingsForm() {
   document.getElementById("retentionDays").value = s.retention_days ?? 0;
   document.getElementById("schedTelegram").checked = !!sched.send_telegram;
   document.getElementById("schedNotifyFail").checked = sched.notify_on_failure !== false;
-  document.getElementById("integrityVerify").checked = !!(s.integrity && s.integrity.verify_after_create !== false);
+  document.getElementById("restoreTest").checked = !!s.integrity?.restore_test;
   const nextEl = document.getElementById("schedNextHint");
   if (nextEl) {
     if (sched.enabled && sched.next_run && sched.next_run.at_local) {
@@ -2017,6 +2121,9 @@ async function loadSettingsForm() {
   document.getElementById("tgChat2").value = (extras[0] && extras[0].chat_id) || "";
   document.getElementById("tgTopic2").value = (extras[0] && extras[0].message_thread_id) || "";
   document.getElementById("tgCaption").value = tg.caption_template || "";
+  document.getElementById("tgEncrypt").value = "";
+  document.getElementById("tgEncryptHint").textContent = t(tg.encrypt_password_set ? "tgEncryptOn" : "tgEncryptHint");
+  document.getElementById("btnTgEncryptOff").classList.toggle("hidden", !tg.encrypt_password_set);
   const notify = s.notify || {};
   document.getElementById("webhookEnabled").checked = !!notify.webhook_enabled;
   document.getElementById("webhookUrl").value = notify.webhook_url || "";
@@ -2086,6 +2193,7 @@ function collectTelegramPatch() {
     message_thread_id: topicRaw ? Number(topicRaw) : null,
     destinations,
     caption_template: document.getElementById("tgCaption").value,
+    encrypt_password: document.getElementById("tgEncrypt").value,
     proxy_enabled: document.getElementById("proxyEnabled").checked,
     proxy_type: document.getElementById("proxyType").value,
     api_base_url: document.getElementById("tgApiBase").value.trim(),
@@ -2111,7 +2219,7 @@ function buildSettingsPatch(section) {
       notify_on_failure: document.getElementById("schedNotifyFail").checked,
     };
     patch.integrity = {
-      verify_after_create: document.getElementById("integrityVerify").checked,
+      restore_test: document.getElementById("restoreTest").checked,
     };
   }
   if (all || section === "telegram") {
@@ -2125,6 +2233,7 @@ function buildSettingsPatch(section) {
       message_thread_id: tg.message_thread_id,
       destinations: tg.destinations,
       caption_template: tg.caption_template,
+      encrypt_password: tg.encrypt_password,
     };
     // If enabling Telegram, also enable schedule→Telegram so auto backups deliver.
     if (tg.enabled) {
@@ -2178,6 +2287,20 @@ async function savePasswordOnly() {
   document.getElementById("newPasswordConfirm").value = "";
 }
 
+const SETTINGS_CARDS = { schedule: "setSchedCard", telegram: "setTgCard", proxy: "setProxyCard", webhook: "setWebhookCard" };
+
+document.addEventListener("input", (ev) => {
+  if (ev.target.closest?.("#panel-settings")) ev.target.dataset.edited = "1";
+});
+
+async function removeEncryption() {
+  await api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ telegram: { ...collectTelegramPatch(), encrypt_password: "", encrypt_password_clear: true } }),
+  });
+  showToast(t("saved"), "success");
+  refreshSettingsForm();
+}
+
 async function saveSettingsSection(section = "all", opts = {}) {
   const quiet = !!opts.quiet;
   try {
@@ -2208,10 +2331,9 @@ async function saveSettingsSection(section = "all", opts = {}) {
     }
     if (!quiet) showToast(t("saved"), "success");
     refreshTelegramStatusTag().catch(() => {});
-    if (section === "schedule" || section === "telegram" || section === "all") {
-      // Refresh next-run hint without wiping unsaved fields in other cards when possible.
-      if (section !== "all") loadSettingsForm().catch(() => {});
-    }
+    const saved = section === "all" ? "#panel-settings" : `#${SETTINGS_CARDS[section] || "panel-settings"}`;
+    document.querySelectorAll(`${saved} [data-edited]`).forEach((el) => delete el.dataset.edited);
+    if (section !== "password") refreshSettingsForm().catch(() => {});
   } catch (e) {
     if (!quiet) showToast(t("saveFail") + ": " + (e.message || e), "error");
     throw e;
@@ -2316,19 +2438,17 @@ function setSchedIntervalValue(value) {
 }
 
 const SCHED_TIMEZONES = [
-  { value: "Asia/Tehran", key: "tzTehran" },
-  { value: "Europe/Moscow", key: "tzMoscow" },
-  { value: "UTC", key: "tzUtc" },
+  "Asia/Tehran", "Europe/Moscow", "UTC", "Asia/Kabul", "Asia/Dubai", "Asia/Istanbul", "Asia/Baghdad", "Asia/Dushanbe",
+  "Asia/Tashkent", "Asia/Yekaterinburg", "Asia/Shanghai", "Europe/Berlin", "Europe/London", "America/New_York",
 ];
+const TIMEZONE_KEYS = { "Asia/Tehran": "tzTehran", "Europe/Moscow": "tzMoscow", UTC: "tzUtc" };
 
 function schedTimezoneLabel(value) {
-  const hit = SCHED_TIMEZONES.find((z) => z.value === value);
-  return hit ? t(hit.key) : t("tzUtc");
+  return TIMEZONE_KEYS[value] ? t(TIMEZONE_KEYS[value]) : value;
 }
 
 function setSchedTimezoneValue(value) {
-  const allowed = SCHED_TIMEZONES.map((z) => z.value);
-  const v = allowed.includes(value) ? value : "UTC";
+  const v = SCHED_TIMEZONES.includes(value) ? value : "UTC";
   const hidden = document.getElementById("schedTimezone");
   const label = document.getElementById("schedTimezoneLabel");
   const menu = document.getElementById("schedTimezoneMenu");
@@ -2398,6 +2518,10 @@ function initSchedIntervalSelect() {
 }
 
 function initSchedTimezoneSelect() {
+  const menu = document.getElementById("schedTimezoneMenu");
+  if (!menu.children.length) {
+    menu.innerHTML = SCHED_TIMEZONES.map((z) => `<li role="option" tabindex="-1" data-value="${z}"></li>`).join("");
+  }
   bindBackupSelect(
     "schedTimezoneSelect",
     "schedTimezoneTrigger",

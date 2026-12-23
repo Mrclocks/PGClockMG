@@ -7,7 +7,7 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -402,9 +402,6 @@ async def dashboard():
         "notify": {
             "webhook_enabled": bool((cfg.get("notify") or {}).get("webhook_enabled")),
         },
-        "integrity": {
-            "verify_after_create": bool((cfg.get("integrity") or {}).get("verify_after_create", True)),
-        },
         "health": {
             "backup_disk_free_bytes": backup_disk.get("free_bytes"),
             "backup_disk_total_bytes": backup_disk.get("total_bytes"),
@@ -424,8 +421,8 @@ async def api_session():
 
 
 @app.get("/api/backups")
-async def api_list_backups():
-    return {"items": list_backup_files(), "backups_path": str(BACKUP_DIR)}
+def api_list_backups():
+    return {"items": list_backup_files(), "backups_path": str(BACKUP_DIR), "wizard_port": WEB_PORT}
 
 
 @app.post("/api/backups/create")
@@ -452,6 +449,28 @@ async def api_download_backup(backup_id: str):
         filename=path.name,
         media_type="application/zip",
     )
+
+
+@app.post("/api/backups/{backup_id}/test")
+def api_test_backup(backup_id: str):
+    """Restore the backup into a throwaway database; the panel is not touched."""
+    from app.services.backup_engine import test_backup_file
+
+    result = test_backup_file(backup_id)
+    if result is None:
+        raise HTTPException(404, "backup_not_found")
+    return result
+
+
+@app.post("/api/backups/upload")
+def api_upload_backup(file: UploadFile = File(...)):
+    """Add a backup from elsewhere to the list."""
+    from app.services.backup_engine import add_backup_file
+
+    try:
+        return add_backup_file(file.file)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.delete("/api/backups/{backup_id}")
@@ -609,6 +628,9 @@ async def api_put_settings(body: SettingsPatch):
                 tg["proxy_password"] = ""
             else:
                 tg["proxy_password"] = current.get("proxy_password") or ""
+        if not tg.get("encrypt_password"):
+            tg["encrypt_password"] = "" if tg.pop("encrypt_password_clear", None) else current.get("encrypt_password") or ""
+        tg.pop("encrypt_password_set", None)
         if "caption_template" in tg and not (tg.get("caption_template") or "").strip():
             tg["caption_template"] = DEFAULT_TELEGRAM_CAPTION
         patch["telegram"] = tg

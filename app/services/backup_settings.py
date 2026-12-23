@@ -26,6 +26,17 @@ SCHEDULE_TIMEZONES = (
     "Asia/Tehran",
     "Europe/Moscow",
     "UTC",
+    "Asia/Kabul",
+    "Asia/Dubai",
+    "Asia/Istanbul",
+    "Asia/Baghdad",
+    "Asia/Dushanbe",
+    "Asia/Tashkent",
+    "Asia/Yekaterinburg",
+    "Asia/Shanghai",
+    "Europe/Berlin",
+    "Europe/London",
+    "America/New_York",
 )
 
 _TIMEZONE_ALIASES = {
@@ -84,6 +95,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "proxy_port": 1080,
         "proxy_user": "",
         "proxy_password": "",
+        "encrypt_password": "",  # set: files leave the server as an AES zip
         "caption_template": DEFAULT_TELEGRAM_CAPTION,
         "max_part_bytes": TELEGRAM_BOT_MAX_BYTES,
     },
@@ -92,7 +104,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "webhook_url": "",
     },
     "integrity": {
-        "verify_after_create": True,
+        "restore_test": False,  # load every new backup into a throwaway database
     },
     "stream": {
         "default_dest_url": "",
@@ -338,7 +350,7 @@ def normalize_notify(patch: dict | None) -> dict:
 
 def normalize_integrity(patch: dict | None) -> dict:
     src = dict(patch or {})
-    return {"verify_after_create": bool(src.get("verify_after_create", True))}
+    return {"restore_test": bool(src.get("restore_test"))}
 
 
 def _atomic_write(path, data: dict) -> None:
@@ -434,6 +446,7 @@ def public_settings(data: dict | None = None) -> dict:
     else:
         tg["bot_token_set"] = False
         tg["bot_token_hint"] = ""
+    tg["encrypt_password_set"] = bool(tg.pop("encrypt_password", ""))
     proxy_pass = tg.get("proxy_password") or ""
     if proxy_pass:
         tg["proxy_password_set"] = True

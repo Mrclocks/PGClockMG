@@ -15,9 +15,9 @@
       if (m && t === 'light') m.setAttribute('content', '#f5f5f7');
     })();
   </script>
-  <link rel="stylesheet" href="/static/css/style.css?v=4.5.8">
-  <link rel="stylesheet" href="/static/css/backup.css?v=4.5.8">
-  <link rel="stylesheet" href="/static/css/ios-theme.css?v=5.1.1">
+  <link rel="stylesheet" href="/static/css/style.css?v=6.0.0">
+  <link rel="stylesheet" href="/static/css/backup.css?v=6.0.0">
+  <link rel="stylesheet" href="/static/css/ios-theme.css?v=6.0.0">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Vazirmatn:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
@@ -234,7 +234,11 @@
             <p class="desc" id="listDesc"></p>
             <p class="desc-sm backup-path-line" id="listBackupPath" dir="ltr" hidden></p>
           </div>
-          <button type="button" class="btn btn-primary" id="btnBackupNowList" onclick="createBackupNow()"></button>
+          <div class="backup-list-actions">
+            <button type="button" class="btn btn-secondary" id="btnBackupUpload" onclick="document.getElementById('backupFile').click()"></button>
+            <input type="file" id="backupFile" accept=".zip,application/zip" hidden onchange="uploadBackup(this)">
+            <button type="button" class="btn btn-primary" id="btnBackupNowList" onclick="createBackupNow()"></button>
+          </div>
         </div>
         <div id="backupProgress" class="backup-run-box hidden" role="status" aria-live="polite">
           <div class="backup-section-head">
@@ -309,9 +313,6 @@
                     <svg class="backup-select-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
                   </button>
                   <ul class="backup-select-menu hidden" id="schedTimezoneMenu" role="listbox">
-                    <li role="option" tabindex="-1" data-value="Asia/Tehran" aria-selected="false">Asia/Tehran</li>
-                    <li role="option" tabindex="-1" data-value="Europe/Moscow" aria-selected="false">Europe/Moscow</li>
-                    <li role="option" tabindex="-1" data-value="UTC" aria-selected="true">UTC</li>
                   </ul>
                   <input type="hidden" id="schedTimezone" value="UTC">
                 </div>
@@ -350,9 +351,9 @@
               </label>
             </div>
             <div class="backup-switch-row backup-switch-row-inset">
-              <span class="backup-switch-label" id="lblIntegrityVerify"></span>
-              <label class="ios-toggle" for="integrityVerify">
-                <input type="checkbox" id="integrityVerify" role="switch" checked>
+              <span class="backup-switch-label" id="lblRestoreTest"></span>
+              <label class="ios-toggle" for="restoreTest">
+                <input type="checkbox" id="restoreTest" role="switch">
                 <span class="ios-toggle-track"><span class="ios-toggle-thumb"></span></span>
               </label>
             </div>
@@ -411,6 +412,12 @@
               <label id="lblTgCaption"></label>
               <textarea id="tgCaption" class="text-input" rows="5"></textarea>
               <p class="desc-sm" id="tgCaptionHint"></p>
+            </div>
+            <div class="form-group">
+              <label id="lblTgEncrypt" for="tgEncrypt"></label>
+              <input type="password" id="tgEncrypt" class="text-input" autocomplete="new-password" dir="ltr">
+              <p class="desc-sm" id="tgEncryptHint"></p>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="btnTgEncryptOff" onclick="removeEncryption()"></button>
             </div>
             <div class="actions backup-actions-wrap">
               <button type="button" class="btn btn-orange" id="btnTgTest" onclick="testTelegram()"></button>
@@ -639,7 +646,7 @@
     </div>
   </div>
 
-  <script src="/static/js/backup.js?v=4.5.8"></script>
-  <script src="/static/js/ui-theme.js?v=5.1.1"></script>
+  <script src="/static/js/backup.js?v=6.0.0"></script>
+  <script src="/static/js/ui-theme.js?v=6.0.0"></script>
 </body>
 </html>

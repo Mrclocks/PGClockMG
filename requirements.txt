@@ -8,6 +8,8 @@ pyyaml>=6.0
 xxhash>=3.4
 psycopg2-binary>=2.9.9
 httpx[socks]>=0.27.0
+# AES zip for backups that leave the server (opens in 7-Zip and WinRAR too)
+pyzipper>=0.3.6
 # opentelemetry-api 1.46.0 breaks FastAPI's built-in telemetry (every request -> HTTP 500:
 # "TypeError: get_logger() takes 1 positional argument ..."). Keep below 1.46 until fixed upstream.
 opentelemetry-api>=1.30.0,<1.46

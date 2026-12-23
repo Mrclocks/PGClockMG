@@ -112,7 +112,7 @@ function resolveLoginUrl(access) {
 
 let _appModalResolver = null;
 
-function showAppModal({ title, body, okText, cancelText, danger = false, showCancel = false, copyText = '' }) {
+function showAppModal({ title, body, okText, cancelText, danger = false, showCancel = false, copyText = '', input = false }) {
   return new Promise((resolve) => {
     const overlay = document.getElementById('appModal');
     const titleEl = document.getElementById('appModalTitle');
@@ -147,9 +147,18 @@ function showAppModal({ title, body, okText, cancelText, danger = false, showCan
       copyWrap.classList.add('hidden');
       if (copyEl) copyEl.textContent = '';
     }
+    const field = document.getElementById('appModalInput');
+    field.classList.toggle('hidden', !input);
+    field.value = '';
     overlay.classList.remove('hidden');
-    okBtn.focus();
+    (input ? field : okBtn).focus();
   });
+}
+
+/** Ask for one line; null when cancelled. */
+async function askPassword({ title, body }) {
+  const ok = await showAppModal({ title, body, okText: t('unlock.open'), showCancel: true, input: true });
+  return ok ? document.getElementById('appModalInput').value : null;
 }
 
 function closeAppModal(result) {
@@ -169,6 +178,9 @@ function bindAppModal() {
   if (!overlay || overlay.dataset.bound) return;
   overlay.dataset.bound = '1';
   okBtn?.addEventListener('click', () => closeAppModal(true));
+  document.getElementById('appModalInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') closeAppModal(true);
+  });
   cancelBtn?.addEventListener('click', () => closeAppModal(false));
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay) closeAppModal(false);
@@ -260,6 +272,7 @@ function showPhase(phase) {
   if (phase === 'pg') renderPgSetup();
   if (phase === 'database') renderDatabasePhase();
   if (phase === 'restore') {
+    renderLocalBackups();
     if (!state.job) setRestoreStage('form');
     setupRestoreUpload();
   }
@@ -763,7 +776,7 @@ async function uploadRestoreFiles(fileList) {
   }
 
   try {
-    const data = await uploadFormWithProgress('/api/upload-parts', fd, (pct) => {
+    let data = await uploadFormWithProgress('/api/upload-parts', fd, (pct) => {
       setUploadProgressUi(progressIds, {
         phase: 'uploading',
         pct: pct == null ? 0 : pct,
@@ -771,6 +784,7 @@ async function uploadRestoreFiles(fileList) {
       });
     });
     if (!data?.upload_id) throw new Error('upload failed');
+    if (data.needs_password) data = await unlockUpload(data);
     state.restoreUploadId = data.upload_id;
 
     setUploadProgressUi(progressIds, {
@@ -823,6 +837,7 @@ function clearRestoreBackup() {
   ['restoreUploadStatus', 'restoreDbInfoCard', 'restoreCleanup', 'restoreOptions', 'restoreBlock',
     'restoreStreamTokenBox', 'restoreStreamPairBox'].forEach((id) => document.getElementById(id)?.classList.add('hidden'));
   document.getElementById('restoreUploadZone')?.classList.remove('hidden');
+  renderLocalBackups();
 }
 
 function setRestoreStage(stage) {

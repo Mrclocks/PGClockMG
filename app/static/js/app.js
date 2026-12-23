@@ -759,7 +759,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   setLang(state.lang);
   updateStepButtons();
   if (state.phase !== 'migrate') showPhase(state.phase);
-  resumeLastJob();
+  if (!openLinkedBackup()) resumeLastJob();
 });
 
 async function fetchJson(url, opts = {}, { retries = 2, timeoutMs = 20000 } = {}) {

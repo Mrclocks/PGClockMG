@@ -136,8 +136,9 @@ async function homeUpload(fileList) {
   files.forEach((f) => form.append(parts ? 'files' : 'file', f));
   if (largeUploadOverrideEnabled()) form.append('allow_large_upload', '1');
   try {
-    const data = await uploadFormWithProgress(parts ? '/api/upload-parts' : '/api/upload', form, show);
+    let data = await uploadFormWithProgress(parts ? '/api/upload-parts' : '/api/upload', form, show);
     if (!data?.upload_id) throw new Error(t('uploadErr'));
+    if (data.needs_password) data = await unlockUpload(data);
     setUploadProgressUi(HOME_PROGRESS, { phase: 'idle' });
     state.smart = {
       uploadId: data.upload_id, filename: data.merged_filename || data.filename || name, analysis: data.analysis || {},
@@ -146,6 +147,60 @@ async function homeUpload(fileList) {
   } catch (e) {
     setUploadProgressUi(HOME_PROGRESS, { phase: 'error', message: e.message });
   }
+}
+
+/** A backup that was sent with a password opens here, without a second upload. */
+async function unlockUpload(data) {
+  let body = t('unlock.body');
+  for (;;) {
+    const password = await askPassword({ title: t('unlock.title'), body });
+    if (password === null) throw new Error(t('unlock.cancelled'));
+    try {
+      return await postJson(`/api/upload/${data.upload_id}/unlock`, { password });
+    } catch (e) {
+      if (e.message !== 'wrong_password') throw e;
+      body = t('unlock.wrong');
+    }
+  }
+}
+
+/** Backups the backup panel keeps on this server need no upload. */
+async function renderLocalBackups() {
+  const box = document.getElementById('restoreLocal');
+  let items = [];
+  try {
+    items = (await fetchJson('/api/local-backups')).items;
+  } catch (_) { /* the upload still works */ }
+  box.classList.toggle('hidden', !items.length);
+  box.innerHTML = `<p class="section-title">${escapeHtml(t('local.title'))}</p>` + items.map((b) => `
+    <button type="button" class="choice-card choice-card-lg" data-backup="${escapeHtml(b.id)}">
+      <span class="choice-icon icon-tone-blue" aria-hidden="true">${icon('disk')}</span>
+      <span class="choice-copy">
+        <strong dir="auto">${escapeHtml(new Date(b.mtime).toLocaleString({ fa: 'fa-IR', ru: 'ru-RU' }[state.lang] || 'en-GB', { dateStyle: 'medium', timeStyle: 'short' }))}</strong>
+        <span>${escapeHtml([dbLabel(b.db_type), b.users == null ? '' : fmtMsg(t('local.users'), { n: b.users.toLocaleString(state.lang === 'fa' ? 'fa-IR' : 'en-US') }), formatBytesShort(b.size_bytes), b.tested ? t('local.tested') : ''].filter(Boolean).join(' · '))}</span>
+      </span>
+    </button>`).join('');
+  box.querySelectorAll('[data-backup]').forEach((btn) => btn.addEventListener('click', () => useLocalBackup(btn.dataset.backup)));
+}
+
+async function useLocalBackup(id) {
+  showPhase('restore');
+  try {
+    const data = await postJson(`/api/local-backups/${encodeURIComponent(id)}/use`, {});
+    await openRestoreBackup(data.upload_id, data.filename, t('local.chosen'));
+  } catch (e) {
+    applyUploadSuccessStatus(document.getElementById('restoreUploadStatus'), { ok: false, message: escapeHtml(e.message), fileName: id });
+  }
+}
+
+/** The backup panel opens the wizard with ``#restore=<id>``. */
+function openLinkedBackup() {
+  const id = decodeURIComponent((window.location.hash.match(/^#restore=(.+)$/) || [])[1] || '');
+  if (!id) return false;
+  history.replaceState(null, '', window.location.pathname);
+  startWizardGoal('restore');
+  useLocalBackup(id);
+  return true;
 }
 
 /* ---------- one-step flow ---------- */

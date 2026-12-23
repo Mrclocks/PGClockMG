@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import mimetypes
 import re
 import secrets
+import shutil
+import tempfile
 import threading
 import time
 from io import BytesIO
@@ -16,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.config import TELEGRAM_BOT_MAX_BYTES
+from app.config import TELEGRAM_BOT_MAX_BYTES, WORK_DIR
 from app.services.backup_net import UnsafeDestinationError, assert_proxy_host
 from app.services.backup_settings import (
     DEFAULT_TELEGRAM_CAPTION,
@@ -559,6 +562,22 @@ def _send_document_parts(
     return {"ok": True, "sent": sent, "parts": parts}
 
 
+@contextlib.contextmanager
+def _outgoing_file(path: Path, tg: dict):
+    """The file that leaves the server: the backup, or a protected copy of it."""
+    password = str(tg.get("encrypt_password") or "")
+    if not password:
+        yield path
+        return
+    from app.services.backup_crypt import encrypt_copy
+
+    work = Path(tempfile.mkdtemp(prefix="pg-send-", dir=str(WORK_DIR)))
+    try:
+        yield encrypt_copy(path, password, work / path.name)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def send_backup_to_telegram(
     path: Path,
     *,
@@ -593,7 +612,11 @@ def send_backup_to_telegram(
         return {"ok": False, "error": "telegram_not_configured"}
     if not path.is_file():
         return {"ok": False, "error": "file_missing"}
+    with _outgoing_file(path, tg) as outgoing:
+        return _send_file(outgoing, tg=tg, token=token, destinations=destinations, manifest=manifest)
 
+
+def _send_file(path: Path, *, tg: dict, token: str, destinations: list[dict], manifest: dict | None) -> dict:
     max_part = int(tg.get("max_part_bytes") or TELEGRAM_BOT_MAX_BYTES)
     max_part = max(1024 * 1024, min(max_part, TELEGRAM_BOT_MAX_BYTES))
     size = path.stat().st_size
@@ -628,7 +651,7 @@ def send_backup_to_telegram(
                     parts=parts,
                     max_part=max_part,
                     full_caption=full_caption,
-                    sha256=(manifest or {}).get("sha256"),
+                    sha256=None if tg.get("encrypt_password") else (manifest or {}).get("sha256"),
                     tg=tg,
                 )
                 dest_results.append({

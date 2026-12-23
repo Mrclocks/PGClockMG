@@ -43,7 +43,8 @@ def test_normalize_timezone():
     assert normalize_timezone("tehran") == "Asia/Tehran"
     assert normalize_timezone("Moscow") == "Europe/Moscow"
     # Outside the panel whitelist → UTC
-    assert normalize_timezone("Asia/Dubai") == "UTC"
+    assert normalize_timezone("Pacific/Fiji") == "UTC"
+    assert normalize_timezone("Asia/Dubai") == "Asia/Dubai"
     assert normalize_timezone("Not/AZone") == "UTC"
     assert normalize_timezone("") == "UTC"
 

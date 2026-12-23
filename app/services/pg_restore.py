@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import gzip
 import json
@@ -2187,15 +2188,14 @@ def resolve_backup_sqlite(root: Path, *, env_db: str | None = None) -> Path | No
 
 
 def _parse_manifest_ts_versions(root: Path) -> list[str]:
-    manifest = root / "pg_dump" / "manifest.tsv"
-    if not manifest.exists():
-        return []
     versions = []
-    for line in manifest.read_text(encoding="utf-8", errors="ignore").splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 5 and parts[4].strip():
-            versions.append(parts[4].strip())
-    return versions
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        ours = json.loads((root / "pgclockmg-manifest.json").read_text(encoding="utf-8"))
+        versions.append(ours.get("versions", {}).get("timescaledb"))
+    with contextlib.suppress(OSError):
+        for line in (root / "pg_dump" / "manifest.tsv").read_text(encoding="utf-8", errors="ignore").splitlines():
+            versions.append((line.split("\t") + [""] * 5)[4].strip())
+    return [v for v in versions if v]
 
 
 def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | None = None) -> dict:

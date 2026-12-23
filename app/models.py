@@ -78,3 +78,7 @@ class PasarguardRestoreRequest(BaseModel):
     stronger_heal: bool = False
     # Operator accepted running without a way back (e.g. no disk space for a copy).
     allow_without_rollback: bool = False
+
+
+class UnlockRequest(BaseModel):
+    password: str

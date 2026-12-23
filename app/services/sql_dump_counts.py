@@ -241,3 +241,22 @@ def assert_dump_compatible_with_live_users(
         )
 
     return None
+
+
+def dump_versions(path: Path) -> dict[str, str]:
+    """Database server and schema revision written inside a SQL dump."""
+    import mmap
+
+    found: dict[str, str] = {}
+    if not path.stat().st_size:
+        return found
+    with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        server = re.search(rb"(?:Dumped from database version|Server version)\s+([\w.\-]+)", data[:4096])
+        if server:
+            found["database"] = server.group(1).decode()
+        revision = re.search(
+            rb"INSERT INTO [`\"]?alembic_version[`\"]? [^;]*?'([0-9a-z_]+)'"
+            rb"|COPY (?:public\.)?alembic_version [^\n]*\n([0-9a-z_]+)", data)
+        if revision:
+            found["schema"] = (revision.group(1) or revision.group(2)).decode()
+    return found

@@ -13,7 +13,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app.models import BackupCleanupRequest, DatabaseSwitchRequest, MigrationRequest, PasarguardRestoreRequest
+from app.models import (
+    BackupCleanupRequest, DatabaseSwitchRequest, MigrationRequest, PasarguardRestoreRequest, UnlockRequest,
+)
 from app.panels import (
     PANELS, DATABASE_TYPES, SUBSCRIPTION_LABELS, PASARGUARD_INSTALL_DBS,
     PASARGUARD_INSTALL_COMMANDS, DOCS_INSTALL_URL, DOCS_NODE_URL, PANEL_GITHUB_URL,
@@ -344,7 +346,7 @@ async def api_convert_check(source_db: str, target_db: str):
 
 
 @app.get("/api/pasarguard/restore/analyze/{upload_id}")
-async def api_pasarguard_restore_analyze(upload_id: str):
+def api_pasarguard_restore_analyze(upload_id: str):
     try:
         return analyze_pasarguard_backup(upload_id=upload_id)
     except FileNotFoundError as e:
@@ -354,7 +356,7 @@ async def api_pasarguard_restore_analyze(upload_id: str):
 
 
 @app.get("/api/pasarguard/cleanup/analyze/{upload_id}")
-async def api_backup_cleanup_analyze(upload_id: str):
+def api_backup_cleanup_analyze(upload_id: str):
     """What a cleanup would remove from this backup. Never blocks the restore."""
     from app.services.backup_cleanup import analyze_cleanup, cleanup_enabled
     from app.services.upload import get_upload_path
@@ -653,6 +655,46 @@ async def api_upload(
             tmp_dir.rmdir()
         except Exception:
             pass
+
+
+@app.post("/api/upload/{upload_id}/unlock")
+async def api_upload_unlock(upload_id: str, req: UnlockRequest):
+    from app.services.backup_crypt import WrongPassword
+    from app.services.upload import unlock_upload
+
+    try:
+        result = await run_in_threadpool(unlock_upload, upload_id, req.password)
+    except WrongPassword:
+        raise HTTPException(400, "wrong_password") from None
+    except FileNotFoundError:
+        raise HTTPException(404, "Upload not found") from None
+    if result.get("error"):
+        raise HTTPException(400, result["error"])
+    return result
+
+
+@app.get("/api/local-backups")
+def api_local_backups():
+    """Backups the backup panel made on this server."""
+    from app.services.backup_engine import list_backup_files
+
+    return {"items": [
+        {"id": b["id"], "filename": b["filename"], "size_bytes": b["size_bytes"], "mtime": b["mtime"],
+         "db_type": b["manifest"].get("db_type"), "users": (b["manifest"].get("counts") or {}).get("users"),
+         "tested": (b["manifest"].get("restore_test") or {}).get("ok")}
+        for b in list_backup_files()[:10]
+    ]}
+
+
+@app.post("/api/local-backups/{backup_id}/use")
+def api_use_local_backup(backup_id: str):
+    from app.services.backup_engine import resolve_backup_path
+    from app.services.upload import use_local_backup
+
+    path = resolve_backup_path(backup_id)
+    if not path:
+        raise HTTPException(404, "backup_not_found")
+    return use_local_backup(path)
 
 
 @app.post("/api/upload-parts")
