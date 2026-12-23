@@ -61,7 +61,7 @@ DEFAULT_TELEGRAM_CAPTION = (
 )
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "version": 2,
+    "version": 3,
     "retention_count": 10,
     "retention_days": 0,  # 0 = disabled (count-only)
     "schedule": {
@@ -392,7 +392,15 @@ def load_settings() -> dict:
             data = deepcopy(DEFAULT_SETTINGS)
             _atomic_write(BACKUP_SETTINGS_FILE, data)
             return data
-        return _merge(DEFAULT_SETTINGS, _read_or_recover())
+        raw = _read_or_recover()
+        merged = _merge(DEFAULT_SETTINGS, raw)
+        if raw and (raw.get("version") or 0) < 3:
+            # Until version 3 a schedule also sent when only Telegram itself was on.
+            merged["version"] = 3
+            if merged["telegram"].get("enabled"):
+                merged["schedule"]["send_telegram"] = True
+            _atomic_write(BACKUP_SETTINGS_FILE, merged)
+        return merged
 
 
 def _read_json(path: Path) -> dict | None:

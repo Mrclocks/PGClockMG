@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import sqlite3
+import zlib
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -149,11 +150,14 @@ def dump_engine(path: Path) -> str | None:
 
 def _head(path: Path, size: int = 200_000) -> str:
     opener = gzip.open if path.suffix.lower() == ".gz" else open
+    data = b""
     try:
         with opener(path, "rb") as fh:
-            return fh.read(size).decode("utf-8", errors="ignore")
-    except OSError:
-        return ""
+            while len(data) < size and (chunk := fh.read(min(8192, size - len(data)))):
+                data += chunk
+    except (OSError, EOFError, zlib.error):
+        pass  # a file that breaks off still shows what it is
+    return data.decode("utf-8", errors="ignore")
 
 
 def is_sqlite(path: Path) -> bool:
@@ -193,8 +197,11 @@ async def open_source(migrator: Any, path: Path, work: Path) -> SourceDb:
         raise RuntimeError(f"{path.name} is not a SQLite database or an SQL dump")
     if path.suffix.lower() == ".gz":
         plain = work / path.stem
-        with gzip.open(path, "rb") as src, open(plain, "wb") as dst:
-            shutil.copyfileobj(src, dst, 1 << 20)
+        try:
+            with gzip.open(path, "rb") as src, open(plain, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        except (EOFError, zlib.error) as exc:
+            raise RuntimeError(f"{path.name} is damaged or incomplete: {exc}") from exc
         path = plain
     if engine == "postgresql":
         return await _stage_postgres(migrator, path)

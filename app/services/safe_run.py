@@ -86,7 +86,7 @@ async def run_with_rollback(
                 if job.core_certs:
                     result["core_certs"] = job.core_certs
                 if point:
-                    await asyncio.to_thread(rollback_point.discard, job.job_id)
+                    await asyncio.to_thread(rollback_point.prune, everything=True)
                 return result
             except (Exception, asyncio.CancelledError) as exc:
                 if not point:
@@ -105,9 +105,14 @@ async def run_with_rollback(
                 job.set_progress(1, "Retrying with stronger repair...")
         raise RuntimeError("unreachable")
     finally:
-        # A failed rollback keeps the marker so the next start tries again.
-        if not (job.rollback and not job.rollback.get("ok") and point):
+        # Old files not back yet: the marker stays so the next start tries again. Once they
+        # are back it must go, or a later start would undo everything done since.
+        if not (point and job.rollback and not _files_are_back(job.rollback)):
             clear_incomplete_job_marker(job_id=job.job_id)
+
+
+def _files_are_back(outcome: dict[str, Any]) -> bool:
+    return bool(outcome.get("ok") or outcome.get("files_restored"))
 
 
 _recovery_job = None
@@ -128,11 +133,34 @@ async def recover_on_start() -> None:
     _recovery_job = job
     try:
         outcome = await asyncio.to_thread(recover_interrupted_job, job.log)
+        try:
+            await asyncio.to_thread(remove_leftovers)
+        except Exception as exc:  # noqa: BLE001 - only tidying up
+            job.log(f"Leftovers of an earlier job could not be removed: {exc}")
         job.result = {"rollback": outcome} if outcome else None
         job.status = "success" if not outcome or outcome.get("ok") else "error"
     except Exception as exc:
         job.log(f"Recovery failed: {exc}")
         job.status = "error"
+
+
+def remove_leftovers() -> None:
+    """Temporary databases of a job that was killed; no job runs while the wizard starts."""
+    import shutil
+    import subprocess
+
+    from app.services.db_switch import SWAP_ROOT
+    from app.services.panel_job_lock import is_panel_busy_locked
+
+    if is_panel_busy_locked():
+        return
+    names = subprocess.run(
+        ["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=60,
+    ).stdout.split()
+    ours = [n for n in names if n.startswith(("pgclock-switch-", "pgmig-src-", "pgmig-pg-", "pgmig-mysql-"))]
+    if ours:
+        subprocess.run(["docker", "rm", "-f", "-v", *ours], capture_output=True, timeout=120)
+    shutil.rmtree(SWAP_ROOT, ignore_errors=True)
 
 
 def recover_interrupted_job(log: Callable[[str], None] = print) -> dict[str, Any] | None:
@@ -147,6 +175,6 @@ def recover_interrupted_job(log: Callable[[str], None] = print) -> dict[str, Any
         return None
     log(f"Job {job_id} was interrupted — restoring the previous panel")
     outcome = rollback_point.rollback(job_id, log)
-    if outcome.get("ok"):
+    if _files_are_back(outcome):
         clear_incomplete_job_marker(job_id=job_id)
     return outcome

@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 BASE_DIR = Path(os.environ.get("PG_MIGRATOR_HOME", Path(__file__).resolve().parent.parent))
@@ -53,6 +54,16 @@ def _port_from_env(name: str, default: int) -> int:
 def _web_port() -> int:
     """Port the installer chose for the wizard (systemd passes it in)."""
     return _port_from_env("PG_MIGRATOR_PORT", DEFAULT_WEB_PORT)
+
+
+def installed_wizard_port() -> int:
+    """The wizard's port as its own service has it; the backup panel is a separate install."""
+    try:
+        unit = Path("/etc/systemd/system/pg-migrator.service").read_text(encoding="utf-8")
+    except OSError:
+        return WEB_PORT
+    port = re.search(r"^Environment=PG_MIGRATOR_PORT=(\d+)", unit, re.M)
+    return int(port.group(1)) if port else WEB_PORT
 
 
 def _backup_port() -> int:

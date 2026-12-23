@@ -46,7 +46,11 @@ def placeholder(cert: dict) -> None:
     (folder / "privkey.pem").write_bytes(key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     (folder / "privkey.pem").chmod(0o600)
-    cert["certificateFile"], cert["keyFile"] = str(folder / "fullchain.pem"), str(folder / "privkey.pem")
+    cert["certificateFile"] = str(folder / "fullchain.pem")
+    cert.pop("certificate", None)
+    if cert.get("usage") != "verify":  # a CA that checks clients has no key
+        cert["keyFile"] = str(folder / "privkey.pem")
+        cert.pop("key", None)
 
 
 def repair(config: dict, core: str, report: dict) -> bool:
@@ -57,15 +61,16 @@ def repair(config: dict, core: str, report: dict) -> bool:
         for cert in tls.get("certificates") or []:
             if cert.get("serveOnNode") or not (cert.get("certificateFile") or cert.get("keyFile")):
                 continue
-            missing = [k for k in ("certificateFile", "keyFile") if not os.path.isfile(cert.get(k) or "")]
-            if not missing:
+            # Either half may be inline PEM, and a client CA has no key at all.
+            named = [k for k in ("certificateFile", "keyFile") if cert.get(k)]
+            if all(os.path.isfile(cert[k]) for k in named):
                 continue
             old = cert.get("certificateFile") or cert.get("keyFile")
-            found = {k: replacement(cert[k]) if cert.get(k) else None for k in ("certificateFile", "keyFile")}
+            found = {k: replacement(cert[k]) for k in named}
             if all(found.values()):
                 cert.update({k: str(p) for k, p in found.items()})
                 report["moved"].append({"core": core, "inbound": inbound.get("tag"), "from": old,
-                                        "to": cert["certificateFile"]})
+                                        "to": cert[named[0]]})
             else:
                 placeholder(cert)
                 report["placeholder"].append({"core": core, "inbound": inbound.get("tag"), "path": old})

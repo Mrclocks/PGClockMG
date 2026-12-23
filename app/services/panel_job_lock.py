@@ -106,6 +106,22 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _process_identity(pid: int) -> str:
+    """Boot and start time of a process: after a reboot another program can get its number."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        # The name in parentheses may hold spaces; the start time is field 22.
+        started = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()[19]
+    except (OSError, IndexError):
+        return ""
+    return f"{boot}:{started}"
+
+
+def _owner_alive(info: dict[str, Any], pid: int) -> bool:
+    known = info.get("process")
+    return _pid_alive(pid) and (not known or _process_identity(pid) in ("", known))
+
+
 def _read_json_file(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
@@ -154,7 +170,7 @@ def read_panel_busy() -> dict[str, Any] | None:
             _clear_file(path)
             continue
         age = time.time() - started if started else BUSY_MAX_AGE_SEC + 1
-        if age > BUSY_MAX_AGE_SEC or not _pid_alive(pid):
+        if age > BUSY_MAX_AGE_SEC or not _owner_alive(info, pid):
             _clear_file(path)
             continue
         return info
@@ -169,6 +185,7 @@ def acquire_panel_busy(*, kind: JobKind, job_id: str) -> None:
     """Write the on-disk busy lock (caller already passed ensure_panel_idle)."""
     payload = {
         "pid": os.getpid(),
+        "process": _process_identity(os.getpid()),
         "kind": kind,
         "job_id": job_id,
         "started_at": time.time(),
@@ -184,7 +201,7 @@ def release_panel_busy(*, job_id: str | None = None) -> None:
     if job_id and info.get("job_id") and info.get("job_id") != job_id:
         return
     owner_pid = int(info.get("pid") or 0)
-    if owner_pid not in (0, os.getpid()) and _pid_alive(owner_pid):
+    if owner_pid not in (0, os.getpid()) and _owner_alive(info, owner_pid):
         # Another live process owns the lock — leave it alone.
         return
     _clear_file(PANEL_BUSY_FILE)

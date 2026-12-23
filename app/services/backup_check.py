@@ -56,6 +56,18 @@ def _live_image(engine: str) -> str:
             "timescaledb": "timescale/timescaledb:latest-pg17"}[engine]
 
 
+def _engine_of(database: Path) -> str:
+    """Engine of a backup without a manifest (PasarGuard's own backups have none)."""
+    from app.services.panel_import.source_db import _head, dump_engine, is_sqlite
+
+    if is_sqlite(database):
+        return "sqlite"
+    engine = dump_engine(database)
+    if not engine:
+        raise RuntimeError("the kind of database could not be recognised")
+    return "timescaledb" if engine == "postgresql" and "timescaledb" in _head(database, 400_000).lower() else engine
+
+
 def _expected(manifest: dict) -> dict[str, int]:
     return {t: n for t, n in (manifest.get("counts") or {}).items() if isinstance(n, int)}
 
@@ -178,7 +190,7 @@ def restore_test(zip_path: Path, *, log: Callable[[str], None] = lambda _m: None
                 if shutil.disk_usage(work).free < zf.getinfo(member).file_size * 3:
                     raise RuntimeError("not enough free disk for the test")
                 zf.extract(member, work)
-            engine = manifest.get("db_type") or ("sqlite" if member == "db.sqlite3" else "postgresql")
+            engine = manifest.get("db_type") or _engine_of(work / member)
             expected = _expected(manifest)
             if engine == "sqlite":
                 counts = _test_sqlite(work / member, expected)

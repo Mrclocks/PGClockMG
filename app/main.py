@@ -663,22 +663,22 @@ async def api_upload_unlock(upload_id: str, req: UnlockRequest):
 @app.get("/api/local-backups")
 def api_local_backups():
     """Backups the backup panel made on this server."""
-    from app.services.backup_engine import list_backup_files
+    from app.services.backup_engine import list_backup_files, server_backup_dirs
 
     return {"items": [
         {"id": b["id"], "filename": b["filename"], "size_bytes": b["size_bytes"], "mtime": b["mtime"],
          "db_type": b["manifest"].get("db_type"), "users": (b["manifest"].get("counts") or {}).get("users"),
          "tested": (b["manifest"].get("restore_test") or {}).get("ok")}
-        for b in list_backup_files()[:10]
+        for b in list_backup_files(server_backup_dirs())[:10]
     ]}
 
 
 @app.post("/api/local-backups/{backup_id}/use")
 def api_use_local_backup(backup_id: str):
-    from app.services.backup_engine import resolve_backup_path
+    from app.services.backup_engine import resolve_backup_path, server_backup_dirs
     from app.services.upload import use_local_backup
 
-    path = resolve_backup_path(backup_id)
+    path = resolve_backup_path(backup_id, server_backup_dirs())
     if not path:
         raise HTTPException(404, "backup_not_found")
     return use_local_backup(path)

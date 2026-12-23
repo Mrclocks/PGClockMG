@@ -23,7 +23,7 @@ def world(monkeypatch):
     monkeypatch.setattr(safe_run, "write_incomplete_job_marker", lambda **k: log.append(("mark", k["rollback"])))
     monkeypatch.setattr(safe_run, "clear_incomplete_job_marker", lambda **k: log.append("unmark"))
     monkeypatch.setattr(rollback_point, "create", lambda job_id, _log: log.append("point") or {"job_id": job_id})
-    monkeypatch.setattr(rollback_point, "discard", lambda job_id: log.append("discard"))
+    monkeypatch.setattr(rollback_point, "prune", lambda everything=False: log.append("discard"))
     monkeypatch.setattr(
         rollback_point, "rollback",
         lambda job_id, _log, keep=False, **k: log.append(("rollback", keep)) or {"ok": True},
@@ -164,3 +164,70 @@ def test_no_space_changes_nothing(tmp_path, monkeypatch):
     with pytest.raises(rollback_point.RollbackUnavailable):
         rollback_point.create("job1", print)
     assert "stop" not in calls
+
+
+def test_a_slow_panel_does_not_bring_the_old_copy_back_later(world, monkeypatch):
+    monkeypatch.setattr(rollback_point, "rollback", lambda *_a, **_k: {
+        "ok": False, "reason": "panel_not_healthy", "files_restored": True})
+
+    async def attempt(_stronger):
+        raise RuntimeError("panel did not start")
+
+    with pytest.raises(RuntimeError):
+        run(attempt)
+    assert world[-1] == "unmark"
+
+
+def test_copy_of_an_unfinished_rollback_outlives_the_next_job(tmp_path, monkeypatch):
+    _opt, _data, db, _calls = _fake_install(tmp_path, monkeypatch)
+    rollback_point.create("job1", print)
+    copy_tree = rollback_point._copy_tree
+
+    def disk_error(*_a):
+        raise OSError("I/O error")
+
+    monkeypatch.setattr(rollback_point, "_copy_tree", disk_error)
+    assert not rollback_point.rollback("job1", print)["ok"]
+    monkeypatch.setattr(rollback_point, "_copy_tree", copy_tree)
+    db.mkdir(exist_ok=True)
+    rollback_point.create("job2", print)
+    assert rollback_point.load("job1") and rollback_point.load("job2")
+    assert rollback_point.rollback("job1", print)["ok"]
+    assert (db / "ibdata1").read_text() == "rows"
+    rollback_point.prune(everything=True)
+    assert not list((tmp_path / "rollback").iterdir())
+
+
+def test_unhealthy_panel_leaves_a_copy_the_next_job_may_drop(tmp_path, monkeypatch):
+    _fake_install(tmp_path, monkeypatch)
+    rollback_point.create("job1", print)
+    monkeypatch.setattr(rollback_point, "panel_http_healthy", lambda: False)
+    outcome = rollback_point.rollback("job1", print, health_timeout=0)
+    assert outcome["files_restored"] and rollback_point.load("job1")
+    assert rollback_point.still_needed() == []
+
+
+@pytest.mark.parametrize("url, refused", [("postgresql+asyncpg://u:p@127.0.0.1/db", True), ("sqlite:///x", False)])
+def test_no_rollback_point_without_the_database_folder(tmp_path, monkeypatch, url, refused):
+    (tmp_path / ".env").write_text(f'SQLALCHEMY_DATABASE_URL="{url}"\n')
+    calls = []
+    monkeypatch.setattr(rollback_point, "PASARGUARD_DIR", tmp_path)
+    monkeypatch.setattr(rollback_point, "_compose", lambda *a, **_k: calls.append(a) or (True, ""))
+    if refused:
+        with pytest.raises(rollback_point.RollbackUnavailable):
+            rollback_point.database_dirs()
+        assert ("up", "--no-start", "--no-recreate") in calls
+    else:
+        assert rollback_point.database_dirs() == []
+
+
+def test_lock_of_a_reused_process_number_is_dead(tmp_path, monkeypatch):
+    from app.services import panel_job_lock as lock
+
+    path = tmp_path / ".panel_busy"
+    monkeypatch.setattr(lock, "PANEL_BUSY_FILE", path)
+    monkeypatch.setattr(lock, "_candidate_lock_paths", lambda *_a: [path])
+    lock.acquire_panel_busy(kind="restore", job_id="j")
+    assert lock.is_panel_busy_locked()
+    path.write_text(path.read_text().replace('"process": "', '"process": "other-boot'))
+    assert not lock.is_panel_busy_locked()

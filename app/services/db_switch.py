@@ -32,7 +32,7 @@ from app.services.sqlite_files import copy_sqlite, remove_sqlite
 
 SWAP_ROOT = PASARGUARD_DIR / ".db-switch"
 SQLITE_FILE = PASARGUARD_DATA / "db.sqlite3"
-_PORT = {"mysql": (43306, 3306), "mariadb": (43306, 3306), "postgresql": (45432, 5432), "timescaledb": (45432, 5432)}
+_PORT = {"mysql": 3306, "mariadb": 3306, "postgresql": 5432, "timescaledb": 5432}
 _jobs: dict[str, MigrationJob] = {}
 _tasks: set[asyncio.Task] = set()
 
@@ -259,7 +259,10 @@ class DatabaseSwitch(BaseMigrator):
         data.mkdir(parents=True)
         if self.target == "sqlite":
             return f"sqlite+aiosqlite:///{data / 'db.sqlite3'}"
-        host_port, port = _PORT[self.target]
+        from app.services.native_migration.sql_staging import _pick_free_host_port
+
+        port = _PORT[self.target]
+        host_port = _pick_free_host_port(40000 + port)
         svc = self.new_doc["services"][self.target]
         mount = next(v for v in svc["volumes"] if "/var/lib/" in v.split(":")[1]).split(":")[1]
         env = {

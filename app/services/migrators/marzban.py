@@ -302,13 +302,16 @@ class MarzbanMigrator(BaseMigrator):
 
     def _finish_core(self, ready: Path, assets: Path | None) -> None:
         """VLESS flow and certificates of the core, as PasarGuard needs them."""
+        self._certificates: dict[str, list[str]] = {}
         with sqlite3.connect(ready) as db:
             for core_id, raw in db.execute("SELECT id, config FROM core_configs").fetchall():
                 config = json.loads(raw)
                 self._choose_vision(db, config)
-                self._certificates = certificates.transfer(
+                report = certificates.transfer(
                     config, upload_roots=[assets] if assets else [], log=self.job.log,
                 )
+                for kind, domains in report.items():
+                    self._certificates[kind] = sorted({*self._certificates.get(kind, []), *domains})
                 text = json.dumps(config, ensure_ascii=False)
                 db.execute("UPDATE core_configs SET config=? WHERE id=?", (text, core_id))
                 # Later checks compare the core with this file.
@@ -1514,6 +1517,12 @@ class MarzbanMigrator(BaseMigrator):
                 "ru": ["В PasarGuard flow VLESS один на весь inbound, а не у каждого пользователя. Пользователей с другим "
                        f"flow: {changed}; им нужно один раз обновить подписку."],
             }
+        from app.services.migrators.panel_import import WARNINGS
+
+        for kind in ("replaced", "self_signed", "expired"):
+            if domains := (getattr(self, "_certificates", None) or {}).get(kind):
+                for lang, text in WARNINGS[f"certificate_{kind}"].items():
+                    out.setdefault("warnings", {}).setdefault(lang, []).append(text.format(items=", ".join(domains)))
         if landing:
             out["marzban_landing"] = landing
         heal = getattr(self, "_preboot_heal", None) or {}

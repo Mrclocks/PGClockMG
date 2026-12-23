@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import gzip
 import re
+import zlib
 from pathlib import Path
 
 from app.services.panel_import import identify
-from app.services.panel_import.source_db import candidates, dump_engine, is_sqlite, open_json, open_sqlite
+from app.services.panel_import.source_db import _head, candidates, dump_engine, is_sqlite, open_json, open_sqlite
 
 _CREATE = re.compile(
     r'^\s*CREATE (?:UNLOGGED )?TABLE (?:IF NOT EXISTS )?(?:["`]?\w+["`]?\.)?["`]?(\w+)["`]?\s*\(', re.I,
@@ -42,7 +43,9 @@ def dump_cut_off(path: Path) -> bool:
             fh.seek(max(0, Path(path).stat().st_size - 65536) if opener is open else 0)
             while chunk := fh.read(1 << 20):
                 tail = (tail + chunk)[-65536:]
-    except (OSError, EOFError):
+    except (EOFError, zlib.error):
+        return True
+    except OSError:
         return False
     return not _DUMP_END.search(tail)
 
@@ -53,6 +56,12 @@ class DumpSchema:
     def __init__(self, path: Path):
         self.tables: dict[str, set[str]] = {}
         self.row_counts: dict[str, int] = {}
+        try:
+            self._read(path)
+        except (EOFError, zlib.error):
+            pass  # cut off: what was read still names the panel, ``dump_cut_off`` refuses it
+
+    def _read(self, path: Path) -> None:
         current = copying = inserting = None
         opener = gzip.open if path.suffix.lower() == ".gz" else open
         with opener(path, "rb") as fh:
@@ -136,19 +145,13 @@ def identify_database(path: Path) -> dict | None:
     panel = _panel_of(schema)
     if not panel:
         return None
-    if engine == "postgresql" and "timescaledb" in _first_text(path):
+    if engine == "postgresql" and "timescaledb" in _head(path, 400_000).lower():
         engine = "timescaledb"
     return {"panel": panel, "engine": engine, "users": _dump_users(schema, panel), "file": path.name}
 
 
 def _dump_users(schema: DumpSchema, panel: str) -> int:
     return max(schema.row_counts.get(t, 0) for t in ("users", *_USER_TABLES.get(panel, ())))
-
-
-def _first_text(path: Path) -> str:
-    opener = gzip.open if path.suffix.lower() == ".gz" else open
-    with opener(path, "rb") as fh:
-        return fh.read(400_000).decode("utf-8", errors="ignore").lower()
 
 
 def identify_folder(root: Path) -> dict | None:

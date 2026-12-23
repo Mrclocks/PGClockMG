@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.config import BACKUP_DIR, BACKUP_PORT, WEB_PORT
+from app.config import BACKUP_DIR, BACKUP_PORT, installed_wizard_port
 from app.services import backup_auth
 from app.services.backup_engine import (
     apply_retention,
@@ -249,7 +249,7 @@ async def setup_status():
     return {
         "password_set": backup_auth.password_is_set(),
         "backup_port": BACKUP_PORT,
-        "wizard_port": WEB_PORT,
+        "wizard_port": installed_wizard_port(),
         "version": APP_VERSION,
         "min_password_length": backup_auth.MIN_PASSWORD_LEN,
         "setup_token_required": backup_auth.setup_token_is_required(),
@@ -313,7 +313,7 @@ async def logout():
 
 @app.get("/api/dashboard")
 async def dashboard():
-    from app.config import BACKUP_PORT, WEB_PORT
+    from app.config import BACKUP_PORT
     from app.services.pg_access import get_panel_access_info
     from app.services.backup_engine import (
         _merge_counts,
@@ -352,7 +352,7 @@ async def dashboard():
     return {
         "version": APP_VERSION,
         "pasarguard_installed": is_pasarguard_installed(),
-        "ports": {"wizard": WEB_PORT, "backup": BACKUP_PORT},
+        "ports": {"wizard": installed_wizard_port(), "backup": BACKUP_PORT},
         "system": {
             "pasarguard": system.get("pasarguard"),
             "pasarguard_db": system.get("pasarguard_db"),
@@ -422,7 +422,7 @@ async def api_session():
 
 @app.get("/api/backups")
 def api_list_backups():
-    return {"items": list_backup_files(), "backups_path": str(BACKUP_DIR), "wizard_port": WEB_PORT}
+    return {"items": list_backup_files(), "backups_path": str(BACKUP_DIR), "wizard_port": installed_wizard_port()}
 
 
 @app.post("/api/backups/create")

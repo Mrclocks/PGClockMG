@@ -204,11 +204,23 @@ class PanelImportMigrator(ImportBase):
         await asyncio.to_thread(copy_sqlite, land, blank)
         try:
             await _ensure_db_running(self, self.params["target_db"])
-            await exact_copy(self, direct_database_url(env), url, drop_bad_rows=True)
-        except Exception as exc:  # noqa: BLE001 - a broken install must not block the import
-            if keep_all:
-                raise RuntimeError(f"The installed panel's data could not be read: {exc}") from exc
-            self.job.log(f"The installed panel's data could not be read ({exc}); starting from an empty one")
+            live_url = direct_database_url(env)
+            try:
+                await exact_copy(self, live_url, url, drop_bad_rows=True)
+            except Exception as exc:  # noqa: BLE001 - one repair, then the second error counts
+                if "alembic_version" in str(exc):
+                    raise
+                self.job.log(f"Reading the installed panel failed ({exc}); bringing its database up to date")
+                await upgrade_to_head(self, live_url, land.parent, tries=5)
+                await exact_copy(self, live_url, url, drop_bad_rows=True)
+        except Exception as exc:  # noqa: BLE001
+            # Only a panel that never started has no schema, and so nothing to keep.
+            if keep_all or "alembic_version" not in str(exc):
+                raise RuntimeError(
+                    "The installed PasarGuard's admins, nodes and settings could not be read, so nothing "
+                    f"was replaced: {exc}"
+                ) from exc
+            self.job.log("The installed panel has no data yet; starting from an empty one")
             await asyncio.to_thread(copy_sqlite, blank, land)
         blank.unlink(missing_ok=True)
         if keep_all:

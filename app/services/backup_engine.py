@@ -20,6 +20,7 @@ from typing import Callable
 
 from app.config import (
     BACKUP_DIR,
+    PG_BACKUP_INSTALL_DIR,
     BACKUP_JOBS_DIR,
     PASARGUARD_DATA,
     PASARGUARD_DIR,
@@ -429,11 +430,15 @@ def resolve_backup_manifest(path: Path) -> dict:
     return _enrich_manifest_from_zip(path, meta)
 
 
-def list_backup_files() -> list[dict]:
+def server_backup_dirs() -> list[Path]:
+    """The wizard's own folder and the backup panel's, which is a separate install."""
+    return list(dict.fromkeys([BACKUP_DIR, PG_BACKUP_INSTALL_DIR / "backups"]))
+
+
+def list_backup_files(folders: list[Path] | None = None) -> list[dict]:
     items: list[dict] = []
-    if not BACKUP_DIR.is_dir():
-        return items
-    for path in sorted(BACKUP_DIR.glob("pgclockmg-*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
+    found = {p.name: p for d in reversed(folders or [BACKUP_DIR]) for p in d.glob("pgclockmg-*.zip")}
+    for path in sorted(found.values(), key=lambda p: p.stat().st_mtime, reverse=True):
         meta = resolve_backup_manifest(path)
         st = path.stat()
         items.append({
@@ -446,19 +451,12 @@ def list_backup_files() -> list[dict]:
     return items
 
 
-def resolve_backup_path(backup_id: str) -> Path | None:
+def resolve_backup_path(backup_id: str, folders: list[Path] | None = None) -> Path | None:
     if not backup_id or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", backup_id):
         return None
     # accept with or without .zip
     name = backup_id if backup_id.endswith(".zip") else f"{backup_id}.zip"
-    path = BACKUP_DIR / name
-    if path.is_file():
-        return path
-    # also allow stem match for pgclockmg-...
-    for cand in BACKUP_DIR.glob("pgclockmg-*.zip"):
-        if cand.stem == backup_id or cand.name == backup_id:
-            return cand
-    return None
+    return next((d / name for d in folders or [BACKUP_DIR] if (d / name).is_file()), None)
 
 
 def test_backup_file(backup_id: str) -> dict | None:

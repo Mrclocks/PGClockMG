@@ -78,7 +78,34 @@ def _copy_tree(src: Path, dst: Path) -> None:
 
 
 def database_dirs() -> list[Path]:
-    """Host folders holding the live engine's data, read from the containers' mounts."""
+    """Host folders holding the live engine's data. Raises when they cannot be found out."""
+    mounts = _database_mounts()
+    if not mounts and _uses_database_server():
+        # Containers removed (``docker compose down``): create them, without starting.
+        _compose("up", "--no-start", "--no-recreate", timeout=900)
+        mounts = _database_mounts()
+        if not mounts:
+            raise RollbackUnavailable(
+                "The data folder of the live database could not be found on this server "
+                "(a database on another server cannot be protected)"
+            )
+    found = [p for p in mounts if p.is_dir()]
+    # A parent already covers its children.
+    return [p for p in found if not any(q != p and q in p.parents for q in found)]
+
+
+def _uses_database_server() -> bool:
+    from app.services.env_migration import read_env_var
+
+    try:
+        env = (PASARGUARD_DIR / ".env").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    url = (read_env_var(env, "SQLALCHEMY_DATABASE_URL") or "").lower()
+    return bool(url) and not url.startswith("sqlite")
+
+
+def _database_mounts() -> list[Path]:
     ok, out = _compose("ps", "-aq", timeout=60)
     ids = [x for x in out.split() if x] if ok else []
     if not ids:
@@ -98,10 +125,9 @@ def database_dirs() -> list[Path]:
             if not src or not dest.startswith(_DB_MOUNTS):
                 continue
             p = Path(src)
-            if p.is_dir() and p not in found:
+            if p not in found:
                 found.append(p)
-    # A parent already covers its children.
-    return [p for p in found if not any(q != p and q in p.parents for q in found)]
+    return found
 
 
 def _config_files() -> list[Path]:
@@ -151,12 +177,20 @@ def load(job_id: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) and data.get("complete") else None
 
 
-def prune(keep: str | None = None) -> None:
-    """Drop leftovers of older jobs; only the current job's point is useful."""
+def still_needed() -> list[Path]:
+    """Points whose files never went back completely: the only good copy of that panel."""
+    if not ROLLBACK_DIR.is_dir():
+        return []
+    return [p for p in ROLLBACK_DIR.iterdir() if load(p.name) and not (p / "files_back").exists()]
+
+
+def prune(*, everything: bool = False) -> None:
+    """Drop leftovers of older jobs. ``everything``: a job succeeded, no old copy matters."""
     if not ROLLBACK_DIR.is_dir():
         return
+    keep = [] if everything else still_needed()
     for p in ROLLBACK_DIR.iterdir():
-        if p.name != keep:
+        if p not in keep:
             shutil.rmtree(p, ignore_errors=True)
 
 
@@ -177,6 +211,7 @@ def create(job_id: str, log: LogFn) -> dict[str, Any]:
         raise RollbackUnavailable(
             f"Not enough disk for a rollback point: need {(need + _DISK_RESERVE) >> 20} MB, "
             f"free {free >> 20} MB"
+            + "".join(f". An earlier rollback did not finish; its copy is in {p}" for p in still_needed())
         )
     dest = _point_dir(job_id)
     dest.mkdir(parents=True, exist_ok=True)
@@ -311,6 +346,8 @@ def rollback(job_id: str, log: LogFn, *, keep: bool = False, health_timeout: int
     except OSError as exc:
         log(f"Rollback could not replace files: {exc}. The copy is kept at {src}")
         return {"ok": False, "reason": str(exc), "path": str(src)}
+    if not keep:
+        (src / "files_back").touch()
     services = point.get("services") or []
     up_ok, out = _compose("up", "-d", *services, timeout=600)
     if not up_ok:
@@ -327,4 +364,5 @@ def rollback(job_id: str, log: LogFn, *, keep: bool = False, health_timeout: int
             discard(job_id)
         return {"ok": True}
     log(f"Files are restored but the panel is not healthy yet. The copy is kept at {src}")
-    return {"ok": False, "reason": "panel_not_healthy", "path": str(src)}
+    (src / "files_back").touch()
+    return {"ok": False, "reason": "panel_not_healthy", "path": str(src), "files_restored": True}

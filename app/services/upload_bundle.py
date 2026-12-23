@@ -17,6 +17,7 @@ from app.services.archive_guard import (
     safe_upload_name,
 )
 from app.services.backup_analyzer import analyze_upload_directory, resolve_extract_root
+from app.services.backup_crypt import is_encrypted
 from app.services.panel_import import IMPORTERS
 from app.services.upload_requirements import get_upload_requirements
 
@@ -126,6 +127,11 @@ def save_bundle_slot(
     if err:
         return {"ok": False, "error": err}
 
+    if not isinstance(src_path, (bytes, bytearray)) and is_encrypted(Path(src_path)):
+        return {"ok": False, "error": (
+            "این فایل رمز دارد؛ آن را در صفحهٔ شروع بیندازید تا رمزش پرسیده شود — "
+            "This file has a password: drop it on the start screen, which asks for it."
+        )}
     init_bundle(bundle_id)
     cleanup_tmp = False
     cleanup_path: Path | None = None
