@@ -216,8 +216,8 @@ async def wait_for_panel_boot(job: MigrationJob, timeout: int = 120) -> bool:
     from app.services.pasarguard_ops import _panel_startup_markers_for_stack
     from app.services.rollback_point import panel_http_healthy
 
-    panel = panel_compose_service()
     info = detect_multiworker_stack()
+    panel = info.get("panel_service") or panel_compose_service()
     markers = _panel_startup_markers_for_stack(info)
     deadline = max(30, int(timeout))
     for waited in range(0, deadline, 4):

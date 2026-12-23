@@ -50,7 +50,6 @@ class MigrationRequest(BaseModel):
     # Optional second hostname for Certbot SAN (panel domain ≠ sub domain).
     panel_domain: Optional[str] = None
     enable_certbot: bool = False
-    relocate_inbound_certs: bool = False
     skip_bad_user_rows: bool = True
     disable_nodes_after_migrate: bool = True
     marzban_mode: Optional[Literal["fresh"]] = "fresh"

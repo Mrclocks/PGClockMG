@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from app.services.archive_guard import resolve_within
+from app.services.detect_upload import identify_folder
 from app.services.env_migration import (
     transform_marzban_env,
     detect_db_type_from_env,
@@ -14,6 +15,7 @@ from app.services.env_migration import (
     public_env_summary,
     public_password_candidates,
 )
+from app.services.panel_import import IMPORTERS
 
 CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("database_sqlite", ("db.sqlite3", "marzban.db", "x-ui.db")),
@@ -205,11 +207,13 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
             paths["hiddify_json"] = str(p)
 
     panel_hint = _detect_panel(inventory, paths)
+    # What the tables say beats what the file is called.
+    database = identify_folder(upload_dir)
+    imported = bool(database and database["panel"] in IMPORTERS)
+    if imported:
+        panel_hint = database["panel"]
+        paths["sqlite" if database["engine"] == "sqlite" else "sql"] = database["path"]
     sqlite_path = paths.get("sqlite")
-    # Renamed 3x-ui dumps (*.db) may not match x-ui.db — detect via tables
-    if panel_hint != "3x-ui" and sqlite_path:
-        if _sqlite_looks_like_xui(Path(sqlite_path)):
-            panel_hint = "3x-ui"
     if panel_hint != "hiddify" and paths.get("hiddify_json"):
         panel_hint = "hiddify"
     env_text = ""
@@ -270,8 +274,8 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
         elif (sql_users or 0) > 0 and (not sq_users or detected_source_db is None):
             detected_source_db = _sniff_sql_engine() or "mysql"
 
-    if panel_hint == "3x-ui":
-        detected_source_db = "sqlite"
+    if imported:
+        detected_source_db = database["engine"]
 
     env_summary = extract_env_summary(env_text) if env_text else None
     # SQLite never has a DB password — skip candidate extraction entirely.
@@ -306,8 +310,8 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
                 ))
         else:
             backup_ok = bool(paths["sqlite"] or paths["sql"])
-    elif panel_hint == "3x-ui":
-        backup_ok = paths["sqlite"] is not None
+    elif imported:
+        backup_ok = True
     elif panel_hint == "hiddify":
         backup_ok = bool(paths.get("hiddify_json") or paths.get("sql"))
         if not backup_ok:
@@ -343,6 +347,7 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
         "inventory_truncated": len(inventory) > 200,
         "paths": {k: (str(Path(v).relative_to(upload_dir)).replace("\\", "/") if v else None) for k, v in paths.items()},
         "panel_hint": panel_hint,
+        "database": {k: v for k, v in database.items() if k != "path"} if database else None,
         "detected_source_db": detected_source_db,
         "mysql_password_found": bool(password_candidates),
         "env_summary": public_env_summary(env_summary),

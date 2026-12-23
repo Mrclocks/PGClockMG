@@ -6,10 +6,11 @@ from typing import Callable
 
 from app.services.migrators.base import MigrationJob
 from app.services.migrators.marzban import MarzbanMigrator
-from app.services.migrators.xui import XuiMigrator
+from app.services.migrators.panel_import import PanelImportMigrator
 from app.services.migrators.hiddify import HiddifyMigrator
 from app.services.migrators.pasarguard_db import PasarguardDbMigrator
 
+from app.services.panel_import import IMPORTERS
 from app.services.panel_job_lock import (
     PanelJobAlreadyRunning,
     acquire_panel_busy,
@@ -23,8 +24,7 @@ from app.services.safe_run import run_with_rollback
 def _cleanup_job_workdirs(panel: str, job_id: str) -> None:
     """Remove source copies (DB + .env) left under BACKUP_DIR after a successful run.
 
-    Best-effort and conservative: only Marzban / Hiddify scratch dirs named after
-    this job. x-ui keeps its dir (the subscription redirect may read its mapping).
+    Best-effort and conservative: only scratch dirs named after this job.
     """
     import shutil
 
@@ -37,6 +37,8 @@ def _cleanup_job_workdirs(panel: str, job_id: str) -> None:
         targets = [BACKUP_DIR / f"marzban-{job_id}", BACKUP_DIR / f"marzban-pg-ready-{job_id}.sqlite3"]
     elif panel == "hiddify":
         targets = [BACKUP_DIR / job_id]
+    elif panel in IMPORTERS:
+        targets = [BACKUP_DIR / f"import-{job_id}"]
     for path in targets:
         try:
             if path.is_dir():
@@ -49,7 +51,7 @@ def _cleanup_job_workdirs(panel: str, job_id: str) -> None:
 
 MIGRATORS = {
     "marzban": MarzbanMigrator,
-    "3x-ui": XuiMigrator,
+    **{panel: PanelImportMigrator for panel in IMPORTERS},
     "hiddify": HiddifyMigrator,
     "pasarguard": PasarguardDbMigrator,
 }

@@ -224,6 +224,7 @@ def resolve_redirect_tls(
     want_ssl: bool = False,
     san_hosts: list[str] | None = None,
     prefer_hiddify_ssl: bool = False,
+    prefer_given: bool = False,
 ) -> tuple[str, str, str]:
     """Resolve TLS material for pg-redirect.
 
@@ -239,6 +240,11 @@ def resolve_redirect_tls(
 
     Returns ``(cert_pem, key_pem, source_label)``.
     """
+    if prefer_given:
+        # The caller matched this pair to the host name in the old links.
+        pair = _load_pem_pair(cert_path, key_path)
+        if pair:
+            return pair[0], pair[1], "old-link-certificate"
     if prefer_hiddify_ssl:
         found = find_hiddify_ssl_pair(san_hosts)
         if found:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 def path_only(url: str) -> str:
@@ -43,7 +43,33 @@ def build_redirect_url(new_url: str, redirect_base: str) -> str:
     return base + path
 
 
-def load_path_index(mapping_path: str | Path, redirect_base: str = "") -> dict[str, str]:
+class PathIndex(dict):
+    """old path → new path, plus how the old panel asked for a certain client format.
+
+    ``client_suffixes``: last path segment → PasarGuard client type (``/sub/x/clash``).
+    ``query_formats``: the same for a query parameter (``/sub/x?format=clash``).
+    """
+
+    client_suffixes: dict[str, str] = {}
+    query_formats: dict[str, dict[str, str]] = {}
+
+    def find(self, path: str, query: dict[str, str] | None = None) -> str | None:
+        for candidate in (path, unquote(path)):
+            hit = self.get(candidate) or self.get(candidate.rstrip("/") or "/")
+            if hit:
+                for key, formats in self.query_formats.items():
+                    client = formats.get((query or {}).get(key, ""))
+                    if client:
+                        return f"{hit}/{client}"
+                return hit
+            parent, _, last = candidate.rstrip("/").rpartition("/")
+            client = self.client_suffixes.get(last)
+            if client and parent in self:
+                return f"{self[parent]}/{client}"
+        return None
+
+
+def load_path_index(mapping_path: str | Path, redirect_base: str = "") -> PathIndex:
     """Build path → *relative* new path index (host applied at request time).
 
     ``redirect_base`` is accepted for API compatibility but not baked into
@@ -53,6 +79,7 @@ def load_path_index(mapping_path: str | Path, redirect_base: str = "") -> dict[s
     - ``old_subscription_url`` (required for legacy entries)
     - ``old_paths`` (optional list — used by Hiddify migrator so every client
       suffix is indexed even when flat ``#i`` keys are absent)
+    - ``typed_paths`` (optional ``{old path: client type}``)
     """
     data = json.loads(Path(mapping_path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -63,7 +90,9 @@ def load_path_index(mapping_path: str | Path, redirect_base: str = "") -> dict[s
     if not isinstance(mappings, dict):
         raise ValueError("mappings must be an object")
 
-    index: dict[str, str] = {}
+    index = PathIndex()
+    index.client_suffixes = dict(data.get("client_suffixes") or {})
+    index.query_formats = dict(data.get("query_formats") or {})
 
     def _put(old_raw: str, new_path: str) -> None:
         if not old_raw or not str(old_raw).strip():
@@ -90,6 +119,10 @@ def load_path_index(mapping_path: str | Path, redirect_base: str = "") -> dict[s
             for item in extra:
                 if item:
                     _put(str(item), new_path)
+        typed = entry.get("typed_paths")
+        if isinstance(typed, dict):
+            for item, client in typed.items():
+                _put(str(item), f"{new_path}/{client}")
     return index
 
 

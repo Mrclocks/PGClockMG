@@ -17,6 +17,7 @@ from app.services.archive_guard import (
     safe_upload_name,
 )
 from app.services.backup_analyzer import analyze_upload_directory, resolve_extract_root
+from app.services.panel_import import IMPORTERS
 from app.services.upload_requirements import get_upload_requirements
 
 BUNDLES_ROOT = UPLOAD_DIR / "bundles"
@@ -467,7 +468,9 @@ def prepare_bundle_workspace(bundle_id: str) -> Path:
     zip_slot = manifest["slots"].get("bundle_zip")
     if zip_slot and zip_slot.get("ok"):
         sdir = _slot_dir(bundle_id, "bundle_zip")
-        root = resolve_extract_root(sdir)
+        # Importers look for .env, configs and certificates anywhere in the archive.
+        hint = (zip_slot.get("analysis") or {}).get("panel_hint")
+        root = sdir / "extracted" if hint in IMPORTERS else resolve_extract_root(sdir)
         for p in root.rglob("*"):
             if p.is_file():
                 rel = p.relative_to(root)

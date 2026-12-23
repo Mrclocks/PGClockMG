@@ -74,6 +74,44 @@ def current_engine(doc: dict, env: str) -> str:
     return "external"
 
 
+def direct_database_url(env: str) -> str:
+    """The live database, bypassing pgbouncer (it cannot hold a long stream)."""
+    url = read_env_var(env, "SQLALCHEMY_DATABASE_URL") or ""
+    if not url or url.startswith("sqlite"):
+        return "sqlite+aiosqlite:////var/lib/pasarguard/db.sqlite3"
+    if url.startswith(("mysql", "mariadb")):
+        return url
+    c = parse_sqlalchemy_url(url, env)
+    host, port = str(c.get("host") or "127.0.0.1"), str(c.get("port") or "5432")
+    return (
+        f"postgresql+asyncpg://{quote_plus(c.get('user') or '')}:{quote_plus(c.get('password') or '')}"
+        f"@{host}:{'5432' if port == '6432' else port}/{c.get('database') or 'pasarguard'}"
+    )
+
+
+async def upgrade_to_head(migrator: BaseMigrator, url: str, folder: Path, *, tries: int = 1) -> None:
+    """Bring an empty database to the installed panel's schema."""
+    from app.services.pasarguard_ops import resolve_pasarguard_image
+
+    out = ""
+    image = resolve_pasarguard_image()
+    env = {**os.environ, "SQLALCHEMY_DATABASE_URL": url}
+    for n in range(tries):
+        if n:
+            await asyncio.sleep(2)  # the first boot of an engine restarts once
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "run", "--rm", "--network", "host", "-e", "SQLALCHEMY_DATABASE_URL",
+            "-v", f"{PASARGUARD_DATA}:/var/lib/pasarguard", "-v", f"{folder}:{folder}",
+            "-w", "/code", "--entrypoint", "python", image, "-m", "alembic", "upgrade", "head",
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        raw, _ = await proc.communicate()
+        out = raw.decode("utf-8", errors="replace")
+        if proc.returncode == 0:
+            return
+    raise RuntimeError(f"The new database did not reach the panel's schema: {out[-600:]}")
+
+
 def _data_dir(service: dict | None) -> Path | None:
     """Host folder mounted as the engine's data directory."""
     for vol in (service or {}).get("volumes") or []:
@@ -212,19 +250,6 @@ class DatabaseSwitch(BaseMigrator):
             return f"mysql+asyncmy://{auth}@127.0.0.1:3306/{self.name}"
         return f"postgresql+asyncpg://{auth}@127.0.0.1:6432/{self.name}"
 
-    def _source_url(self) -> str:
-        """The live database, bypassing pgbouncer (it cannot hold a long stream)."""
-        url = read_env_var(self.env, "SQLALCHEMY_DATABASE_URL") or ""
-        if self.source == "sqlite":
-            return "sqlite+aiosqlite:////var/lib/pasarguard/db.sqlite3"
-        if self.source in ("mysql", "mariadb"):
-            return url
-        c = parse_sqlalchemy_url(url, self.env)
-        return (
-            f"postgresql+asyncpg://{quote_plus(c.get('user') or '')}:{quote_plus(c.get('password') or '')}"
-            f"@127.0.0.1:5432/{c.get('database') or self.name}"
-        )
-
     async def _start_staging(self, folder: Path) -> str:
         """Empty new engine beside the live one, already at the panel's schema."""
         data = folder / "data"
@@ -254,26 +279,6 @@ class DatabaseSwitch(BaseMigrator):
         driver = "mysql+asyncmy" if port == 3306 else "postgresql+asyncpg"
         return f"{driver}://{auth}@127.0.0.1:{host_port}/{self.name}"
 
-    async def _alembic_head(self, url: str, folder: Path) -> None:
-        from app.services.pasarguard_ops import resolve_pasarguard_image
-
-        out = ""
-        image = resolve_pasarguard_image()
-        env = {**os.environ, "SQLALCHEMY_DATABASE_URL": url}
-        for _ in range(45):
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "run", "--rm", "--network", "host", "-e", "SQLALCHEMY_DATABASE_URL",
-                "-v", f"{PASARGUARD_DATA}:/var/lib/pasarguard", "-v", f"{folder}:{folder}",
-                "-w", "/code", "--entrypoint", "python", image, "-m", "alembic", "upgrade", "head",
-                env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            )
-            raw, _ = await proc.communicate()
-            out = raw.decode("utf-8", errors="replace")
-            if proc.returncode == 0:
-                return
-            await asyncio.sleep(2)  # the first boot of an engine restarts once
-        raise RuntimeError(f"The new {self.target} did not reach the panel's schema: {out[-600:]}")
-
     async def run(self, params: dict) -> dict:
         job = self.job
         folder = SWAP_ROOT / job.job_id
@@ -283,13 +288,13 @@ class DatabaseSwitch(BaseMigrator):
         try:
             job.set_progress(15, f"Preparing an empty {self.target}...")
             new_url = await self._start_staging(folder)
-            await self._alembic_head(new_url, folder)
+            await upgrade_to_head(self, new_url, folder, tries=45)
 
             job.set_progress(40, "Stopping the panel...")
             down = time.monotonic()
             await self._compose("stop", "-t", "30", "pasarguard", timeout=120)
             job.set_progress(45, "Copying all data...")
-            report = await exact_copy(self, self._source_url(), new_url, drop_bad_rows=bool(params.get("stronger")))
+            report = await exact_copy(self, direct_database_url(self.env), new_url, drop_bad_rows=bool(params.get("stronger")))
 
             job.set_progress(80, "Switching to the new database...")
             await self._compose("down", "-t", "60", timeout=240)

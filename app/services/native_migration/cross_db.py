@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from app.config import PASARGUARD_DIR, PASARGUARD_DATA, PASARGUARD_ENV, BACKUP_DIR
+from app.config import PASARGUARD_DIR, PASARGUARD_DATA, BACKUP_DIR
 from app.services.db_credentials import get_source_connection, get_target_connection
 from app.services.pasarguard_ops import (
     docker_compose_up,
@@ -228,16 +228,10 @@ async def _phase1_land_intermediate(
     migrator,
     source_path: str,
     source_db: str,
-    *,
-    skip_alembic: bool = False,
 ) -> tuple[str, str, dict | None]:
     """Land source data on an intermediate DB and upgrade it to alembic head.
 
     Returns (intermediate_path, intermediate_db, staging_conn).
-
-    When skip_alembic=True (Marzban panel-boot path), only land + heal unknown
-    revision stamps — host-network upgrade is deferred so proxies→inbounds
-    transforms are not skipped.
     """
     path = Path(source_path)
     staging_conn: dict | None = None
@@ -254,9 +248,6 @@ async def _phase1_land_intermediate(
             copy_sqlite(path, dest)
         migrator.job.log(f"Phase1: intermediate SQLite at {dest}")
         sqlite_conn = {"sqlite_path": str(dest), "_allow_live_alembic_heal": True}
-        if skip_alembic:
-            await _heal_staging_alembic_if_unknown(migrator, "sqlite", sqlite_conn)
-            return str(dest), "sqlite", None
         url = build_sqlite_alembic_url(dest)
         await run_alembic_upgrade_head(
             migrator, url_override=url, heal_db="sqlite", heal_conn=sqlite_conn,
@@ -271,11 +262,6 @@ async def _phase1_land_intermediate(
         )
         # Dump lands in pgmig_* / ephemeral — never the live Marzban database.
         await _heal_staging_alembic_if_unknown(migrator, source_db, staging_conn)
-        if skip_alembic:
-            migrator.job.log(
-                "Phase1: skip host alembic (panel-boot will upgrade Marzban schema)"
-            )
-            return source_path, source_db, staging_conn
         url = build_alembic_url_from_conn(source_db, staging_conn)
         await run_alembic_upgrade_head(
             migrator,
@@ -290,13 +276,8 @@ async def _phase1_land_intermediate(
     conn = get_source_connection(migrator.params)
     migrator.job.log(
         "Phase1: live source — host alembic skipped "
-        "(will not mutate live alembic_version; use staging dump or panel-boot)"
+        "(will not mutate live alembic_version; use a staging dump)"
     )
-    if not skip_alembic:
-        migrator.job.log(
-            "Phase1 note: skip_alembic=False ignored for live non-sqlite source "
-            "(alembic on live source is banned)"
-        )
     return source_path, source_db, None
 
 async def _prepare_target_for_migration(migrator, target_db: str) -> None:
@@ -368,7 +349,6 @@ async def _prepare_target_for_migration(migrator, target_db: str) -> None:
         "stronger_heal",
         "disable_nodes_after_migrate",
         "disable_nodes",
-        "relocate_inbound_certs",
         "install_redirect",
         "accept_experimental",
         "source_panel",
@@ -380,126 +360,6 @@ async def _prepare_target_for_migration(migrator, target_db: str) -> None:
         if opt_key in prev_params:
             migrator.params[opt_key] = prev_params[opt_key]
     migrator.params["_auto_db_credentials"] = True
-
-
-async def _panel_boot_upgrade_intermediate(
-    migrator,
-    inter_db: str,
-    inter_path: str,
-    staging_conn: dict | None,
-) -> None:
-    """Boot real PasarGuard against intermediate so Marzban→PG alembic runs fully.
-
-    Host-network `alembic upgrade head` can heal/stamp too early on Marzban schemas
-    and skip proxies→inbounds transforms. Panel boot matches the proven sqlite→sqlite path.
-    """
-    from app.services.env_migration import (
-        _set_sqlalchemy_url,
-        _set_env_var_simple,
-        build_sqlalchemy_url_for_target,
-    )
-    from app.services.pasarguard_ops import safe_start_pasarguard
-
-    if not PASARGUARD_ENV.exists():
-        migrator.job.log("No .env — skipping panel-boot upgrade")
-        return
-
-    backup_env = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
-    try:
-        if inter_db == "sqlite":
-            url = build_sqlalchemy_url_for_target("sqlite", None, backup_env)
-        else:
-            conn = staging_conn or get_source_connection(migrator.params)
-            pwd = conn.get("password") or ""
-            user = conn.get("user") or (
-                "postgres" if inter_db in ("postgresql", "timescaledb") else "root"
-            )
-            db = conn.get("database") or "pasarguard"
-            host = conn.get("host") or "127.0.0.1"
-            port = str(conn.get("port") or (
-                "5432" if inter_db in ("postgresql", "timescaledb") else "3306"
-            ))
-            if inter_db in ("mysql", "mariadb"):
-                url = f"mysql+asyncmy://{user}:{pwd}@{host}:{port}/{db}"
-            else:
-                url = f"postgresql+asyncpg://{user}:{pwd}@{host}:{port}/{db}"
-
-        text = _set_sqlalchemy_url(backup_env, url)
-        text = _set_env_var_simple(text, "PASARGUARD_DB_ENGINE", inter_db)
-        PASARGUARD_ENV.write_text(text, encoding="utf-8")
-        migrator.job.log(f"Panel-boot upgrade on intermediate {inter_db}...")
-        orig = migrator.params.get("target_db")
-        migrator.params["target_db"] = inter_db
-        # Safe pre-boot hygiene (no-op when clean): unique names + orphan FKs.
-        try:
-            from app.services.marzban_preboot_heal import (
-                cleanup_orphans_on_conn,
-                heal_marzban_preboot,
-            )
-            from app.services.unique_name_heal import dedupe_unique_names_on_conn
-
-            if staging_conn:
-                # Same hygiene as heal_marzban_preboot, but on pgmig_* / ephemeral.
-                # Shrink heavy usage FIRST — large Marzban dumps often have millions of
-                # node_user_usages rows (scales with user count); orphan DELETE on those
-                # before truncate can hang for hours, and bigint alembic rebuilds them.
-                from app.services.marzban_preboot_heal import (
-                    HEAVY_USAGE_ROW_THRESHOLD,
-                    shrink_heavy_usage_tables_on_conn,
-                )
-
-                row_threshold = HEAVY_USAGE_ROW_THRESHOLD
-                if (migrator.params or {}).get("stronger_heal"):
-                    row_threshold = max(1_000, int(HEAVY_USAGE_ROW_THRESHOLD) // 10)
-                shrink_failed: list = []
-                truncated = shrink_heavy_usage_tables_on_conn(
-                    inter_db, staging_conn, row_threshold=row_threshold, failed=shrink_failed,
-                )
-                for table in shrink_failed:
-                    migrator.job.log(
-                        f"Intermediate: `{table}` could not be set aside — left untouched "
-                        "(schema upgrade may take longer)"
-                    )
-                for table, rows in truncated:
-                    migrator.job.log(
-                        f"Intermediate: truncated large `{table}` (~{rows} rows) "
-                        "before panel alembic (avoids multi-hour bigint rebuild)"
-                    )
-                renamed = dedupe_unique_names_on_conn(inter_db, staging_conn)
-                deleted, nulled = cleanup_orphans_on_conn(inter_db, staging_conn)
-                if renamed or deleted or nulled or truncated:
-                    migrator.job.log(
-                        f"Intermediate pre-boot heal: renamed={renamed} "
-                        f"orphans_deleted={deleted} orphans_nulled={nulled} "
-                        f"usage_tables_truncated={len(truncated)}"
-                    )
-            else:
-                await heal_marzban_preboot(migrator)
-        except Exception as e:
-            migrator.job.log(f"Pre-boot heal note (intermediate): {e}")
-        # Custom/large Marzban schemas (bigint id alters) can take a long time.
-        await safe_start_pasarguard(migrator, health_max_wait=1800)
-        migrator.params["target_db"] = orig
-        await _stop_panel(migrator)
-        if inter_db in ("mysql", "mariadb", "sqlite"):
-            try:
-                from app.services.marzban_preboot_heal import restore_heavy_usage_tables
-
-                # panel is stopped here: restore into the intermediate before the copy reads it
-                saved_target = migrator.params.get("target_db")
-                migrator.params["target_db"] = inter_db  # connection must point at the intermediate
-                try:
-                    await restore_heavy_usage_tables(
-                        migrator, conn=dict(staging_conn) if staging_conn else None, db_type=inter_db,
-                    )
-                finally:
-                    migrator.params["target_db"] = saved_target
-            except Exception as exc:
-                migrator.job.log(f"Usage history restore note: {exc}")
-        migrator.job.log("Panel-boot schema upgrade complete")
-    finally:
-        # Restore pre-boot .env; caller finalizes for target later
-        PASARGUARD_ENV.write_text(backup_env, encoding="utf-8")
 
 
 async def _exact_copy_healing(migrator, source_url: str) -> dict:
@@ -520,7 +380,6 @@ async def run_two_phase_migration(
     source_db: str,
     target_db: str,
     *,
-    upgrade_via_panel: bool = False,
     allow_same_engine: bool = False,
 ) -> dict[str, int]:
     """Migrate any supported source → any supported target via head→head copy."""
@@ -546,24 +405,10 @@ async def run_two_phase_migration(
     staging_conn: dict | None = None
     try:
         # Phase 1 — land + upgrade intermediate to head
-        # Marzban panel-boot path skips host alembic (avoids early stamp / missing-rev crash).
         migrator.job.set_progress(min(92, base + 3), "Phase 1: intermediate DB → alembic head...")
         inter_path, inter_db, staging_conn = await _phase1_land_intermediate(
-            migrator, source_path, source_db, skip_alembic=upgrade_via_panel,
+            migrator, source_path, source_db,
         )
-
-        if upgrade_via_panel:
-            if staging_conn:
-                await _heal_staging_alembic_if_unknown(
-                    migrator, inter_db, staging_conn,
-                )
-            migrator.job.set_progress(
-                min(93, base + 5),
-                "Phase 1b: panel-boot Marzban→PasarGuard schema upgrade...",
-            )
-            await _panel_boot_upgrade_intermediate(
-                migrator, inter_db, inter_path, staging_conn,
-            )
 
         exact_source = (
             build_sqlite_alembic_url(Path(inter_path)) if inter_db == "sqlite"
@@ -688,13 +533,11 @@ async def run_cross_db_migration(
     source_db: str,
     target_db: str,
     *,
-    upgrade_via_panel: bool = False,
     allow_same_engine: bool = False,
 ) -> None:
     """Public entry — always uses two-phase engine."""
     await run_two_phase_migration(
         migrator, source_path, source_db, target_db,
-        upgrade_via_panel=upgrade_via_panel,
         allow_same_engine=allow_same_engine,
     )
 

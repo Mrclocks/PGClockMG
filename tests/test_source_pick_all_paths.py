@@ -137,40 +137,6 @@ def _xui_db(path: Path, clients: int, inbounds: int = 1) -> Path:
     return path
 
 
-def test_xui_picks_db_with_clients(tmp_path):
-    from app.services.migrators.xui import find_xui_db_in_dir
-
-    (tmp_path / "a").mkdir()
-    _xui_db(tmp_path / "a" / "x-ui.db", 0)
-    good = _xui_db(tmp_path / "x-ui-backup.db", 12)
-    _sqlite_users(tmp_path / "db.sqlite3", 3)  # PasarGuard/Marzban sqlite, not 3x-ui
-    assert find_xui_db_in_dir(tmp_path) == good
-
-
-def test_xui_output_without_users_is_refused(tmp_path):
-    from app.services.migrators.xui import assert_migrated_pg_has_data
-
-    out = tmp_path / "out.sqlite3"
-    c = sqlite3.connect(str(out))
-    c.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)")
-    c.execute("CREATE TABLE inbounds (id INTEGER PRIMARY KEY)")
-    c.execute("INSERT INTO inbounds DEFAULT VALUES")
-    c.commit()
-    c.close()
-    with pytest.raises(RuntimeError):
-        assert_migrated_pg_has_data(out, source_clients=7)
-    assert assert_migrated_pg_has_data(out, source_clients=0)["inbounds"] == 1
-
-
-def test_xui_convert_without_users_is_refused():
-    from app.services.migrators.xui import XuiMigrator
-
-    m = XuiMigrator(MigrationJob(job_id="xui-conv"), {"target_db": "mysql"})
-    m._xui_source_clients = 5
-    with pytest.raises(RuntimeError, match="0 users"):
-        m._abort_if_post_convert_gaps({"inbounds": 3, "core_configs": 1})
-
-
 # --- Hiddify ---------------------------------------------------------------------
 
 def _hiddify_json(path: Path, users: int) -> Path:

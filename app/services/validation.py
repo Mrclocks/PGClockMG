@@ -5,13 +5,14 @@ from app.config import (
 )
 from app.panels import PANELS
 from app.services.db_credentials import validate_db_credentials
+from app.services.panel_import import IMPORTERS
+from app.services.panel_import.live import is_installed
 from app.services.prerequisites import (
     check_prerequisites,
     is_docker_running,
     is_root,
     is_pasarguard_installed,
     is_marzban_installed,
-    find_xui_db,
     get_marzban_db_type,
 )
 from app.services.upload import get_upload_path, get_upload_analysis
@@ -58,9 +59,9 @@ def validate_migration(params: dict) -> dict:
     from app.panels import can_convert_databases
     if source_db and target_db and source_db != target_db and not can_convert_databases(source_db, target_db):
         errors.append(_msg(
-            f"Cannot convert {source_db} → {target_db}. Non-SQLite engines cannot become SQLite.",
-            f"تبدیل {source_db} → {target_db} ممکن نیست. موتور غیر SQLite نمی‌تواند به SQLite برود.",
-            f"Нельзя конвертировать {source_db} → {target_db}. В SQLite только из SQLite.",
+            f"Conversion {source_db} → {target_db} is not supported.",
+            f"تبدیل {source_db} به {target_db} پشتیبانی نمی‌شود.",
+            f"Конвертация {source_db} → {target_db} не поддерживается.",
         ))
 
     bundle_status = get_bundle_status(bundle_id) if bundle_id else None
@@ -74,15 +75,15 @@ def validate_migration(params: dict) -> dict:
 
     if panel_id == "marzban":
         errors.extend(_validate_marzban(source_db, target_db, upload_path, upload_analysis, bundle_status))
-    elif panel_id == "3x-ui":
-        errors.extend(_validate_xui(upload_path, bundle_status))
+    elif panel_id in IMPORTERS:
+        errors.extend(_validate_import(panel_id, upload_path, bundle_status))
     elif panel_id == "hiddify":
         errors.extend(_validate_hiddify(upload_path, bundle_status, upload_analysis))
     elif panel_id == "pasarguard":
         if not (PASARGUARD_DATA / "db.sqlite3").exists() and not upload_path:
             errors.append(_msg("PasarGuard database or backup upload required", "دیتابیس یا بکاپ PasarGuard لازم است", "Нужна БД или копия PasarGuard"))
 
-    if source_db != target_db and panel_id not in ("hiddify", "3x-ui"):
+    if source_db != target_db and panel_id != "hiddify" and panel_id not in IMPORTERS:
         errors.extend(validate_db_credentials(params, "source"))
 
     # Hiddify JSON import runs inside PasarGuard container — no wizard DB passwords
@@ -115,7 +116,7 @@ def _validate_uploads(panel_id, source_db, marzban_mode, upload_path, bundle_sta
             return errors
         if panel_id == "marzban" and is_marzban_installed():
             return errors
-        if panel_id == "3x-ui" and find_xui_db():
+        if panel_id in IMPORTERS and is_installed(panel_id):
             return errors
         if bundle_status and bundle_status.get("missing"):
             for m in bundle_status["missing"]:
@@ -173,13 +174,16 @@ def _validate_marzban(source_db, target_db, upload_path, upload_analysis=None, b
     return errors
 
 
-def _validate_xui(upload_path, bundle_status=None) -> list:
+def _validate_import(panel_id: str, upload_path, bundle_status=None) -> list:
     errors = []
     if not is_pasarguard_installed():
         errors.append(_msg("PasarGuard must be installed first", "ابتدا PasarGuard را نصب کنید", "Сначала установите PasarGuard"))
-    has_db = find_xui_db() or upload_path or (bundle_status and bundle_status.get("complete"))
-    if not has_db:
-        errors.append(_msg("x-ui.db not found — upload backup", "x-ui.db یافت نشد — بکاپ آپلود کنید", "x-ui.db не найден — загрузите копию"))
+    if not (upload_path or (bundle_status and bundle_status.get("complete")) or is_installed(panel_id)):
+        errors.append(_msg(
+            "The old panel is not on this server — upload its database",
+            "پنل قبلی روی این سرور نیست — دیتابیسش را آپلود کنید",
+            "Старой панели нет на сервере — загрузите её базу",
+        ))
     return errors
 
 

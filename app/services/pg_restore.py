@@ -2314,18 +2314,11 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
             elif not can_convert_databases(db_type, installed_db):
                 convert_blocked = True
                 ok = False
-                if installed_db == "sqlite" and db_type != "sqlite":
-                    warnings.append({
-                        "en": f"Cannot convert {db_type} → SQLite. Install PasarGuard with MySQL/MariaDB/PostgreSQL/TimescaleDB yourself, then restore.",
-                        "fa": f"نمی‌شود {db_type} را به SQLite تبدیل کرد. خودتان PasarGuard را با دیتابیس سروری نصب کنید، بعد ریستور کنید.",
-                        "ru": f"Нельзя конвертировать {db_type} → SQLite. Установите PasarGuard с серверной БД сами, затем восстановите.",
-                    })
-                else:
-                    warnings.append({
-                        "en": f"Conversion {db_type} → {installed_db} is not supported.",
-                        "fa": f"تبدیل {db_type} به {installed_db} پشتیبانی نمی‌شود.",
-                        "ru": f"Конвертация {db_type} → {installed_db} не поддерживается.",
-                    })
+                warnings.append({
+                    "en": f"Conversion {db_type} → {installed_db} is not supported.",
+                    "fa": f"تبدیل {db_type} به {installed_db} پشتیبانی نمی‌شود.",
+                    "ru": f"Конвертация {db_type} → {installed_db} не поддерживается.",
+                })
             else:
                 experimental_db_change = True
                 warnings.append({
@@ -5924,8 +5917,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
             and not can_convert_databases(backup_db, target_db)
         ):
             raise RuntimeError(
-                f"Unsupported cross-DB conversion: {backup_db} → {target_db}. "
-                "Non-SQLite backups cannot restore into SQLite — PasarGuard must already use a server DB."
+                f"Unsupported cross-DB conversion: {backup_db} → {target_db}."
             )
         needs_convert = bool(
             backup_db and target_db
@@ -6241,7 +6233,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         if needs_convert:
             landed = final_db or ""
             want = installed_db or target_db or ""
-            if not landed or landed == "sqlite" or (
+            if not landed or (landed == "sqlite" and want != "sqlite") or (
                 want
                 and landed != want
                 and not soft_db_family(landed, want)

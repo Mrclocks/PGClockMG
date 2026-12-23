@@ -93,6 +93,57 @@ def can_convert_databases(source_db: str | None, target_db: str | None) -> bool:
     return True
 
 
+def _import_panel(
+    panel_id: str, title: str, icon: str, engines: list[str], *, file: dict[str, str],
+    experimental: bool = True, admins: bool = True,
+) -> PanelInfo:
+    """Panels moved by ``migrators/panel_import.py``; they differ only in their files."""
+    warnings = {
+        "en": [
+            "Install PasarGuard on this server first; its admins, nodes and settings are kept.",
+            f"Upload: {file['en']} (one ZIP or separate files). If the panel runs on this server, no upload is needed.",
+            "Users, limits, inbounds, hosts, groups and certificates are moved; passwords and UUIDs do not change.",
+            "The old panel is switched off on this server so its ports are free; nothing of it is deleted.",
+        ],
+        "fa": [
+            "اول PasarGuard را روی همین سرور نصب کنید؛ ادمین‌ها، نودها و تنظیمات آن حفظ می‌شود.",
+            f"آپلود کنید: {file['fa']} (یک ZIP یا فایل‌های جدا). اگر پنل روی همین سرور است، آپلود لازم نیست.",
+            "کاربران، محدودیت‌ها، اینباندها، هاست‌ها، گروه‌ها و سرتیفیکیت‌ها منتقل می‌شوند؛ رمزها و UUIDها عوض نمی‌شوند.",
+            "پنل قبلی روی این سرور خاموش می‌شود تا پورت‌هایش آزاد شود؛ چیزی از آن حذف نمی‌شود.",
+        ],
+        "ru": [
+            "Сначала установите PasarGuard на этот сервер; его админы, ноды и настройки сохранятся.",
+            f"Загрузите: {file['ru']} (один ZIP или отдельные файлы). Если панель на этом сервере, загрузка не нужна.",
+            "Переносятся пользователи, лимиты, inbound, хосты, группы и сертификаты; пароли и UUID не меняются.",
+            "Старая панель на этом сервере будет остановлена, чтобы освободить порты; ничего не удаляется.",
+        ],
+    }
+    if not admins:
+        warnings["en"].append("Admins cannot be moved (their password format differs).")
+        warnings["fa"].append("ادمین‌ها منتقل نمی‌شوند (قالب رمزشان فرق دارد).")
+        warnings["ru"].append("Админы не переносятся (другой формат пароля).")
+    return PanelInfo(
+        id=panel_id, name={lang: title for lang in ("en", "fa", "ru")}, icon=icon,
+        support_level="experimental" if experimental else "full", subscription_mode="redirect",
+        description={
+            "en": f"Everything from {title}: users, inbounds, hosts, groups and certificates. Old links keep working.",
+            "fa": f"همه‌چیز از {title}: کاربر، اینباند، هاست، گروه و سرتیفیکیت. لینک‌های قدیمی کار می‌کنند.",
+            "ru": f"Всё из {title}: пользователи, inbound, хосты, группы, сертификаты. Старые ссылки работают.",
+        },
+        warnings=warnings,
+        prerequisites=PanelPrerequisites(
+            pasarguard_required=True, pasarguard_required_before=True,
+            source_panel_required=False, source_panel_required_before=False,
+            install_notes={
+                "en": f"1) Install PasarGuard. 2) Upload {file['en']}.",
+                "fa": f"۱) PasarGuard را نصب کنید. ۲) {file['fa']} را آپلود کنید.",
+                "ru": f"1) Установите PasarGuard. 2) Загрузите {file['ru']}.",
+            },
+        ),
+        supported_source_dbs=engines,
+    )
+
+
 PANELS: dict[str, PanelInfo] = {
     "marzban": PanelInfo(
         id="marzban",
@@ -139,49 +190,38 @@ PANELS: dict[str, PanelInfo] = {
         supported_source_dbs=["sqlite", "mysql", "mariadb"],
     ),
 
-    "3x-ui": PanelInfo(
-        id="3x-ui",
-        name={"en": "3X-UI", "fa": "3X-UI", "ru": "3X-UI"},
-        icon="📡",
-        support_level="full",
-        subscription_mode="redirect",
-        description={
-            "en": "Migrates inbounds, users, admin, hosts and groups. Old and new 3X-UI DBs auto-detected. Old subscription URLs work via redirect.",
-            "fa": "انتقال inbound، کاربر، ادمین، هاست و گروه. دیتابیس قدیم/جدید 3X-UI خودکار تشخیص داده می‌شود. لینک‌های قدیمی با ریدایرکت کار می‌کنند.",
-            "ru": "Миграция inbound, пользователей, админа, hosts и groups. Старая/новая БД 3X-UI определяется автоматически. Старые ссылки — через redirect.",
+    "3x-ui": _import_panel(
+        "3x-ui", "3X-UI / X-UI", "📡", ["sqlite"], experimental=False,
+        file={"en": "x-ui.db", "fa": "فایل x-ui.db", "ru": "x-ui.db"},
+    ),
+    "marzneshin": _import_panel(
+        "marzneshin", "Marzneshin", "🌿", ["sqlite", "mysql", "mariadb"],
+        file={
+            "en": "db.sqlite3 or the SQL dump, together with xray_config.json, .env and certs",
+            "fa": "db.sqlite3 یا دامپ SQL، همراه xray_config.json و .env و پوشهٔ certs",
+            "ru": "db.sqlite3 или SQL-дамп вместе с xray_config.json, .env и certs",
         },
-        warnings={
-            "en": [
-                "To keep old subscription links working and set up redirect, disable your previous panel BEFORE starting migration.",
-                "PasarGuard MUST be installed on this server BEFORE migration.",
-                "SQLite only (x-ui.db).",
-                "TLS/SSL certificates are NOT migrated — configure certificates again in PasarGuard.",
-            ],
-            "fa": [
-                "برای ثابت ماندن لینک‌های قدیمی و راه‌اندازی ریدایرکت، قبل از شروع مهاجرت پنل قبلی خود را غیرفعال کنید.",
-                "PasarGuard باید قبل از مهاجرت روی این سرور نصب باشد.",
-                "فقط SQLite (x-ui.db).",
-                "سرتیفیکیت‌های TLS/SSL منتقل نمی‌شوند — بعداً در PasarGuard دوباره تنظیم کنید.",
-            ],
-            "ru": [
-                "Чтобы сохранить старые ссылки подписки и настроить redirect, ОТКЛЮЧИТЕ предыдущую панель ДО начала миграции.",
-                "PasarGuard ДОЛЖЕН быть установлен ДО миграции.",
-                "Только SQLite (x-ui.db).",
-                "TLS/SSL сертификаты НЕ переносятся — настройте их снова в PasarGuard.",
-            ],
+    ),
+    "rebecca": _import_panel(
+        "rebecca", "Rebecca", "🌸", ["sqlite", "mysql", "mariadb"],
+        file={
+            "en": "db.sqlite3 or the SQL dump, together with .env and certs",
+            "fa": "db.sqlite3 یا دامپ SQL، همراه .env و پوشهٔ certs",
+            "ru": "db.sqlite3 или SQL-дамп вместе с .env и certs",
         },
-        prerequisites=PanelPrerequisites(
-            pasarguard_required=True,
-            pasarguard_required_before=True,
-            source_panel_required=False,
-            source_panel_required_before=False,
-            install_notes={
-                "en": "Step 1: Install PasarGuard (empty, fresh install). Step 2: Upload x-ui.db from your 3X-UI server.",
-                "fa": "مرحله ۱: PasarGuard را نصب کنید. مرحله ۲: فایل x-ui.db را از سرور 3X-UI آپلود کنید.",
-                "ru": "Шаг 1: Установите PasarGuard. Шаг 2: Загрузите x-ui.db с сервера 3X-UI.",
-            },
-        ),
-        supported_source_dbs=["sqlite"],
+    ),
+    "remnawave": _import_panel(
+        "remnawave", "Remnawave", "🌊", ["postgresql"],
+        file={
+            "en": "PostgreSQL dump (.sql or .sql.gz), together with .env",
+            "fa": "دامپ PostgreSQL (‎.sql یا ‎.sql.gz) همراه .env",
+            "ru": "Дамп PostgreSQL (.sql или .sql.gz) вместе с .env",
+        },
+        admins=False,
+    ),
+    "s-ui": _import_panel(
+        "s-ui", "S-UI", "🧩", ["sqlite"],
+        file={"en": "s-ui.db", "fa": "فایل s-ui.db", "ru": "s-ui.db"},
     ),
 
     "hiddify": PanelInfo(
@@ -296,10 +336,10 @@ DATABASE_TYPES = {
 
 TARGET_DB_RECOMMENDATIONS = {
     "sqlite": ["timescaledb", "postgresql", "mysql", "mariadb", "sqlite"],
-    "mysql": ["mysql", "mariadb", "timescaledb", "postgresql"],
-    "mariadb": ["mariadb", "mysql", "timescaledb", "postgresql"],
-    "postgresql": ["postgresql", "timescaledb", "mysql", "mariadb"],
-    "timescaledb": ["timescaledb", "postgresql", "mysql", "mariadb"],
+    "mysql": ["mysql", "mariadb", "timescaledb", "postgresql", "sqlite"],
+    "mariadb": ["mariadb", "mysql", "timescaledb", "postgresql", "sqlite"],
+    "postgresql": ["postgresql", "timescaledb", "mysql", "mariadb", "sqlite"],
+    "timescaledb": ["timescaledb", "postgresql", "mysql", "mariadb", "sqlite"],
 }
 
 SUBSCRIPTION_LABELS = {

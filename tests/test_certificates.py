@@ -1,0 +1,96 @@
+import subprocess
+
+import pytest
+
+from app.services import certificates as C
+
+
+def make_pair(folder, cn, cert="fullchain.pem", key="privkey.pem", days="30"):
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+         "-keyout", str(folder / key), "-out", str(folder / cert), "-days", days,
+         "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{cn}"],
+        check=True, capture_output=True,
+    )
+    return folder / cert, folder / key
+
+
+def config(cert, key, name=""):
+    return {"inbounds": [{"streamSettings": {"tlsSettings": {
+        "serverName": name, "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}]}}}]}
+
+
+def entry(cfg):
+    return next(C.certificate_entries(cfg))[0]
+
+
+@pytest.fixture
+def data(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "PASARGUARD_DATA", tmp_path / "pg")
+    return tmp_path / "pg"
+
+
+def run(cfg, tmp_path, uploads=()):
+    return C.transfer(cfg, upload_roots=uploads, known_roots=[tmp_path / "known"])
+
+
+def test_pair_outside_the_container_is_copied(tmp_path, data):
+    cert, key = make_pair(tmp_path / "etc" / "a.com", "a.com")
+    cfg = config(cert, key)
+    assert run(cfg, tmp_path)["copied"] == ["a.com"]
+    assert entry(cfg)["certificateFile"] == "/var/lib/pasarguard/certs/a.com/fullchain.pem"
+    assert C.pair_ok(data / "certs/a.com/fullchain.pem", data / "certs/a.com/privkey.pem")
+    assert (data / "certs/a.com/privkey.pem").stat().st_mode & 0o777 == 0o600
+
+
+def test_valid_pair_in_place_is_left_alone(tmp_path, data):
+    make_pair(data / "certs" / "x", "a.com", "c.pem", "k.pem")
+    cfg = config("/var/lib/pasarguard/certs/x/c.pem", "/var/lib/pasarguard/certs/x/k.pem")
+    assert run(cfg, tmp_path)["ok"] == ["a.com"]
+    assert entry(cfg)["certificateFile"].endswith("/x/c.pem")
+
+
+def test_file_from_the_upload_wins_by_longest_path(tmp_path, data):
+    up = tmp_path / "up"
+    make_pair(up / "certs" / "b.com", "b.com")
+    make_pair(up / "certs" / "a.com", "a.com")
+    cfg = config("/var/lib/other/certs/b.com/fullchain.pem", "/var/lib/other/certs/b.com/privkey.pem")
+    assert run(cfg, tmp_path, [up])["copied"] == ["b.com"]
+
+
+def test_two_certificates_of_one_domain_do_not_overwrite_each_other(tmp_path, data):
+    a = make_pair(tmp_path / "1", "a.com")
+    b = make_pair(tmp_path / "2", "a.com")
+    cfg = {"inbounds": [config(*a), config(*b)]}
+    run(cfg, tmp_path)
+    paths = [e["certificateFile"] for e, _ in C.certificate_entries(cfg)]
+    assert len(set(paths)) == 2
+
+
+def test_mismatched_key_falls_back_to_the_right_pair_of_that_domain(tmp_path, data):
+    cert, _ = make_pair(tmp_path / "etc", "a.com")
+    _, wrong = make_pair(tmp_path / "other", "z.com")
+    make_pair(tmp_path / "known" / "a.com", "a.com")
+    cfg = config(cert, wrong, "a.com")
+    assert run(cfg, tmp_path)["replaced"] == ["a.com"]
+
+
+def test_missing_certificate_gets_a_stand_in_and_is_reported(tmp_path, data):
+    cfg = config("/etc/letsencrypt/live/gone.com/fullchain.pem", "/etc/letsencrypt/live/gone.com/privkey.pem")
+    assert run(cfg, tmp_path)["self_signed"] == ["gone.com"]
+    assert C.pair_ok(data / "certs/gone.com/fullchain.pem", data / "certs/gone.com/privkey.pem")
+
+
+def test_non_certificate_files_are_never_copied(tmp_path, data):
+    secret = tmp_path / "shadow"
+    secret.write_text("root:x")
+    cfg = config(secret, secret, "a.com")
+    run(cfg, tmp_path)
+    assert all(b"root:x" not in p.read_bytes() for p in data.rglob("*") if p.is_file())
+
+
+def test_wildcard_covers_subdomain(tmp_path, data):
+    make_pair(tmp_path / "known" / "w", "*.a.com")
+    cfg = config("/gone/c.pem", "/gone/k.pem", "vpn.a.com")
+    assert run(cfg, tmp_path)["replaced"] == ["vpn.a.com"]

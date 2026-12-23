@@ -15,6 +15,8 @@ from app.services.env_migration import (
     public_env_summary, public_password_candidates,
 )
 from app.services import secret_vault
+from app.services.panel_import import IMPORTERS
+from app.services.panel_import.live import is_installed
 
 
 def _run(cmd: list[str], timeout: int = 30) -> tuple[bool, str]:
@@ -354,16 +356,18 @@ def check_prerequisites(panel_id: str, marzban_mode: str | None = None, upload_i
                 ),
             },
         })
-    elif panel_id == "3x-ui":
+    elif panel_id in IMPORTERS:
+        here = is_installed(panel_id)
+        name = panel.name["en"]
         checks.append({
-            "id": "xui_db",
-            "label": {"en": "3x-ui database", "fa": "دیتابیس 3x-ui", "ru": "База 3x-ui"},
-            "ok": xui_db is not None,
+            "id": "import_source",
+            "label": {"en": f"{name} database", "fa": f"دیتابیس {name}", "ru": f"База {name}"},
+            "ok": here,
             "optional": True,
             "detail": {
-                "en": f"Found: {xui_db}" if xui_db else "Upload x-ui.db in step 2 (required before migration)",
-                "fa": f"یافت شد: {xui_db}" if xui_db else "x-ui.db را در مرحله ۲ آپلود کنید",
-                "ru": f"Найден: {xui_db}" if xui_db else "Загрузите x-ui.db на шаге 2",
+                "en": "Found on this server" if here else "Upload it in step 2 (required before migration)",
+                "fa": "روی همین سرور پیدا شد" if here else "در مرحله ۲ آپلود کنید",
+                "ru": "Найдена на сервере" if here else "Загрузите на шаге 2",
             },
         })
 

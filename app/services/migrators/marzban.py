@@ -1,9 +1,9 @@
 """Marzban → PasarGuard migration (fresh install only — PasarGuard must be pre-installed)."""
 
 import asyncio
+import json
 import shutil
 import sqlite3
-import time
 from pathlib import Path
 
 from app.config import (
@@ -11,12 +11,10 @@ from app.config import (
     PASARGUARD_ENV, BACKUP_DIR,
 )
 from app.services.migrators.base import BaseMigrator
-from app.services.native_migration import run_cross_db_migration
 from app.services.env_migration import (
     transform_compose_marzban_to_pasarguard,
     transform_xray_config,
     rewrite_mysql_dump_file_for_pasarguard,
-    rewrite_marzban_mysql_dump_for_target_db,
     read_env_var,
     merge_marzban_env_into_pasarguard,
     get_panel_url_from_env,
@@ -26,19 +24,21 @@ from app.services.env_migration import (
     finalize_pasarguard_env_after_restore,
     env_points_to_db,
 )
-from app.services.db_credentials import build_app_sqlalchemy_url, get_source_connection, get_target_connection
+from app.services.db_credentials import get_source_connection, get_target_connection
 from app.services.pasarguard_ops import (
-    mysql_admin_bins,
-    mysql_client_bins,
-    normalize_target_db,
     safe_start_pasarguard,
-    resolve_db_service,
 )
 from app.services.backup_analyzer import resolve_extract_root, find_file_in_upload
-from app.services.pg_restore import soft_db_family
 from app.services.pg_access import get_panel_access_info
 from app.services.sqlite_files import copy_sqlite
-from app.services.marzban_inbound_certs import relocate_inbound_certs_in_xray_config
+from app.services import certificates
+from app.services.marzban_preboot_heal import (
+    cleanup_orphans_on_conn,
+    restore_heavy_usage_tables,
+    shrink_heavy_usage_tables_on_conn,
+)
+from app.services.panel_import.landing import VISION, set_vision_flow
+from app.services.unique_name_heal import dedupe_unique_names_on_conn
 from app.services.marzban_core_sync import (
     assert_server_core_matches_xray,
     assert_sqlite_core_matches_xray,
@@ -76,8 +76,6 @@ class MarzbanMigrator(BaseMigrator):
             self.params["skip_bad_user_rows"] = True
         if params.get("skip_bad_user_rows"):
             self.job.log("Optimization: skip broken user rows and continue with report")
-        if params.get("relocate_inbound_certs"):
-            self.job.log("Optimization: relocate inbound TLS certs into PasarGuard certs/")
         # Default ON: leave nodes disabled so old Marzban/nodes cannot conflict.
         if "disable_nodes_after_migrate" not in params:
             params["disable_nodes_after_migrate"] = True
@@ -177,164 +175,116 @@ class MarzbanMigrator(BaseMigrator):
         if source_db != target_db:
             self.job.log(f"Cross-database migration: Marzban {source_db} → PasarGuard {target_db}")
 
-        # Proven path: land Marzban → PasarGuard-shaped via real panel boot (same as
-        # sqlite→sqlite), then convert like restore when target is not sqlite.
-        if source_db == "sqlite" and source_sqlite:
-            await self._migrate_sqlite_like_restore(
-                source_sqlite, target_db, extra_data_dir, install_env_snapshot,
-            )
-        elif source_db in ("mysql", "mariadb") and source_sql:
-            await self._migrate_mysql_like_restore(
-                source_sql, source_db, target_db, extra_data_dir, install_env_snapshot,
-            )
-        else:
+        source = source_sqlite if source_db == "sqlite" else source_sql
+        if not source:
             raise RuntimeError("Source database file missing for Marzban migration")
+        await self._transfer(source, source_db, target_db, extra_data_dir, install_env_snapshot, work_dir)
 
         self.job.set_progress(100, "Marzban migration completed")
         await self._maybe_disable_nodes(target_db)
         return self._result("fresh", target_db)
 
-    async def _migrate_sqlite_like_restore(
-        self,
-        source_sqlite: Path,
-        target_db: str,
-        extra_data_dir: Path | None,
-        install_env_snapshot: str,
+    async def _transfer(
+        self, source: Path, source_db: str, target_db: str,
+        extra_data_dir: Path | None, install_env_snapshot: str, work_dir: Path,
     ) -> None:
-        """Marzban SQLite → any target via PasarGuard SQLite upgrade + restore-grade convert."""
-        self.job.set_progress(35, "Landing Marzban SQLite into PasarGuard...")
-        await self._force_env_sqlite(install_env_snapshot)
+        """Every engine takes the same road: upgraded SQLite with the real core, then the target.
+
+        The panel must not start before its core is right: on start it deletes inbounds
+        that the core does not list, and with them the inbound of every host.
+        """
+        from app.services.native_migration.cross_db import _stop_panel
+
+        if extra_data_dir:
+            await self._copy_marzban_assets(extra_data_dir)
+        self._prepare_xray_for_panel_boot()
+
+        self.job.set_progress(35, "Upgrading the Marzban database to PasarGuard's schema...")
+        ready = work_dir / "pasarguard-ready.sqlite3"
+        await self._upgraded_sqlite(source, source_db, ready)
+        self._assert_sqlite_pasarguard_ready(ready)
+        self._finish_core(ready, extra_data_dir)
+
+        await _stop_panel(self)
         dest = PASARGUARD_DATA / "db.sqlite3"
         PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            self._backup_file(dest, BACKUP_DIR)
-        copy_sqlite(source_sqlite, dest)
-        self.job.log(f"Imported Marzban SQLite → {dest}")
-        if extra_data_dir:
-            await self._copy_marzban_assets(extra_data_dir)
-
-        self.job.set_progress(48, "Healing Marzban dump for PasarGuard constraints...")
-        from app.services.marzban_preboot_heal import heal_marzban_preboot
-
-        # Safe no-op on clean dumps; fixes case-dup names + orphan FKs on dirty/large ones.
-        orig_target = self.params.get("target_db")
-        self.params["target_db"] = "sqlite"
-        self._preboot_heal = await heal_marzban_preboot(self)
-        self.job.set_progress(50, "Upgrading Marzban schema via PasarGuard panel boot...")
-        # Long Marzban→PG alembic chains (bigint id, etc.) need a large health budget.
-        self._maybe_relocate_inbound_certs()
-        self._prepare_xray_for_panel_boot()
-        await self._safe_start_with_heal(health_max_wait=1800)
-        self.params["target_db"] = orig_target or target_db
-        await self._stop_panel()
-        self._assert_sqlite_pasarguard_ready(dest)
-
-        if target_db == "sqlite":
-            self.job.set_progress(90, "Starting PasarGuard on SQLite...")
-            self._prepare_xray_for_panel_boot()
-            await self._safe_start_with_heal()
-            await self._assert_target_pasarguard_ready("sqlite")
-            return
-
-        self.job.set_progress(65, f"Converting PasarGuard SQLite → {target_db} (restore-grade)...")
-        await self._convert_pg_sqlite_to_target(dest, target_db, install_env_snapshot)
-        if extra_data_dir:
-            await self._copy_marzban_assets(extra_data_dir)
+        await self._force_env_sqlite(install_env_snapshot)
+        await asyncio.to_thread(copy_sqlite, ready, dest)
+        if target_db != "sqlite":
+            self.job.set_progress(65, f"Converting to {target_db}...")
+            await self._convert_pg_sqlite_to_target(dest, target_db, install_env_snapshot)
         self.job.set_progress(90, "Starting PasarGuard...")
-        self._prepare_xray_for_panel_boot()
         await self._safe_start_with_heal()
         await self._assert_target_pasarguard_ready(target_db)
 
-    async def _migrate_mysql_like_restore(
-        self,
-        source_sql: Path,
-        source_db: str,
-        target_db: str,
-        extra_data_dir: Path | None,
-        install_env_snapshot: str,
-    ) -> None:
-        """Marzban MySQL/MariaDB → target with panel-boot upgrade + restore-grade convert."""
-        same_family = soft_db_family(source_db, target_db) or source_db == target_db
-
-        # Defense in depth: validation already blocks this, but fail early with a clear
-        # message if called directly (migration_strategy would return unsupported late).
-        if target_db == "sqlite" and source_db != "sqlite":
-            raise RuntimeError(
-                f"Cannot convert Marzban {source_db} → sqlite. "
-                "Install PasarGuard with MySQL/MariaDB/PostgreSQL/TimescaleDB, then retry."
-            )
-
-        if same_family:
-            await self._update_env_paths(source_db, target_db)
-            await self._ensure_target_database_stack(target_db)
-            # Fully automatic: if users do not land (post-import or post-boot),
-            # stop the panel and redo import+heal+boot once before giving up.
-            attempts = 2
-            for attempt in range(1, attempts + 1):
-                try:
-                    await self._same_family_import_and_boot(
-                        source_sql, source_db, target_db, extra_data_dir,
-                    )
-                    return
-                except MarzbanDataLandingError as e:
-                    if attempt >= attempts:
-                        raise
-                    self.job.log(
-                        f"Auto-heal: {e} — stopping panel and re-running "
-                        f"import + schema upgrade (attempt {attempt + 1}/{attempts})..."
-                    )
-                    await self._stop_panel()
-
-        self.job.set_progress(40, "Preparing two-phase Marzban MySQL → target...")
-        self._expected_counts_from_dump(source_sql)
-        await self._update_env_paths(source_db, target_db)
-        await self._ensure_target_database_stack(target_db)
-        if extra_data_dir:
-            await self._copy_marzban_assets(extra_data_dir)
-        self.job.set_progress(50, f"Two-phase: {source_db} → {target_db} (panel-upgrade intermediate)...")
-        self._maybe_relocate_inbound_certs()
-        self._prepare_xray_for_panel_boot()
-        await run_cross_db_migration(
-            self, str(source_sql), source_db, target_db,
-            upgrade_via_panel=True,
-        )
-        self._abort_if_copy_gaps()
-        stats = getattr(self, "copy_stats", None)
-        self._abort_if_inbounds_missing_from_stats(stats)
-        self._abort_if_core_configs_missing_from_stats(stats)
-        await self._finalize_env_after_convert(target_db, install_env_snapshot)
-        self.job.set_progress(90, "Starting PasarGuard...")
-        self._prepare_xray_for_panel_boot()
-        await self._safe_start_with_heal()
-        await self._assert_target_pasarguard_ready(target_db)
-
-    async def _same_family_import_and_boot(
-        self,
-        source_sql: Path,
-        source_db: str,
-        target_db: str,
-        extra_data_dir: Path | None,
-    ) -> None:
-        self.job.set_progress(40, f"Importing Marzban dump into PasarGuard {target_db}...")
-        await self._import_mysql_dump(source_sql)
-        if extra_data_dir:
-            await self._copy_marzban_assets(extra_data_dir)
-        # Dump is in PasarGuard target DB (Marzban live untouched). Heal unknown stamp.
+    async def _upgraded_sqlite(self, source: Path, source_db: str, ready: Path) -> None:
+        """Marzban database of any engine → SQLite at the installed panel's schema."""
+        from app.services.db_switch import upgrade_to_head
+        from app.services.pasarguard_ops import build_alembic_url_from_conn
         from app.services.native_migration.cross_db import _heal_staging_alembic_if_unknown
+        from app.services.native_migration.model_copy import exact_copy
+        from app.services.panel_import.source_db import close_source, open_source
 
-        tconn = dict(get_target_connection(self.params))
-        tconn["_allow_live_alembic_heal"] = True
-        await _heal_staging_alembic_if_unknown(self, source_db, tconn)
-        self.job.set_progress(68, "Healing Marzban dump for PasarGuard constraints...")
-        from app.services.marzban_preboot_heal import heal_marzban_preboot
+        ready.unlink(missing_ok=True)
+        ready_url = f"sqlite+aiosqlite:///{ready}"
+        if source_db == "sqlite":
+            await asyncio.to_thread(copy_sqlite, source, ready)
+            conn = {"sqlite_path": str(ready), "_allow_live_alembic_heal": True}
+            await _heal_staging_alembic_if_unknown(self, "sqlite", conn)
+            await self._heal_source("sqlite", conn)
+            await upgrade_to_head(self, ready_url, ready.parent)
+            await restore_heavy_usage_tables(self, conn=conn, db_type="sqlite")
+            return
+        staged = await open_source(self, source, ready.parent)
+        try:
+            engine, conn = staged.engine, {**staged.dsn, "_allow_live_alembic_heal": True}
+            await _heal_staging_alembic_if_unknown(self, engine, conn)
+            await self._heal_source(engine, conn)
+            url = build_alembic_url_from_conn(engine, conn)
+            await upgrade_to_head(self, url, ready.parent)
+            await restore_heavy_usage_tables(self, conn=conn, db_type=engine)
+            await upgrade_to_head(self, ready_url, ready.parent)
+            await exact_copy(
+                self, url, ready_url, drop_bad_rows=bool(self.params.get("skip_bad_user_rows", True)),
+            )
+        finally:
+            await close_source(self, staged)
 
-        self._preboot_heal = await heal_marzban_preboot(self)
-        self.job.set_progress(70, "Upgrading Marzban MySQL schema via panel boot...")
-        # Large dumps: alembic may spend a long time on "use bigint for id column".
-        self._maybe_relocate_inbound_certs()
-        self._prepare_xray_for_panel_boot()
-        await self._safe_start_with_heal(health_max_wait=1800)
-        await self._assert_target_pasarguard_ready(target_db)
+    async def _heal_source(self, engine: str, conn: dict) -> None:
+        """Repairs that let the schema upgrade pass. Nothing happens on clean data."""
+
+        def heal() -> dict[str, int]:
+            # Huge usage tables first: the other two would scan them row by row.
+            aside = shrink_heavy_usage_tables_on_conn(engine, conn)
+            renamed = dedupe_unique_names_on_conn(engine, conn)
+            deleted, nulled = cleanup_orphans_on_conn(engine, conn)
+            return {
+                "renamed": renamed, "orphans_deleted": deleted, "orphans_nulled": nulled,
+                "usage_tables_truncated": len(aside), "usage_rows_cleared": sum(n for _, n in aside),
+            }
+
+        self._preboot_heal = await asyncio.to_thread(heal)
+        if any(self._preboot_heal.values()):
+            self.job.log(f"Repaired before the upgrade: {self._preboot_heal}")
+
+    def _finish_core(self, ready: Path, assets: Path | None) -> None:
+        """VLESS flow and certificates of the core, as PasarGuard needs them."""
+        with sqlite3.connect(ready) as db:
+            flows = {
+                (json.loads(raw or "{}").get("vless") or {}).get("flow")
+                for (raw,) in db.execute("SELECT proxy_settings FROM users")
+            }
+            for core_id, raw in db.execute("SELECT id, config FROM core_configs").fetchall():
+                config = json.loads(raw)
+                if VISION in flows:
+                    set_vision_flow(config)
+                self._certificates = certificates.transfer(
+                    config, upload_roots=[assets] if assets else [], log=self.job.log,
+                )
+                text = json.dumps(config, ensure_ascii=False)
+                db.execute("UPDATE core_configs SET config=? WHERE id=?", (text, core_id))
+                # Later checks compare the core with this file.
+                (PASARGUARD_DATA / "xray_config.json").write_text(text, encoding="utf-8")
 
     async def _convert_pg_sqlite_to_target(
         self, sqlite_path: Path, target_db: str, install_env_snapshot: str,
@@ -1277,7 +1227,6 @@ class MarzbanMigrator(BaseMigrator):
                     "(will hard-fail before panel boot if still missing)"
                 )
         self._pin_xray_json_env()
-        self._maybe_relocate_inbound_certs()
 
     async def _safe_start_with_heal(self, *, health_max_wait: int | None = None) -> None:
         """Start PasarGuard; on transient/auth failure heal once and retry.
@@ -1347,40 +1296,6 @@ class MarzbanMigrator(BaseMigrator):
             )
         except Exception as exc:
             self.job.log(f"Auto-heal: credential sync skipped — {exc}")
-
-    def _maybe_relocate_inbound_certs(self) -> None:
-        """Best-effort inbound TLS relocate — never abort migration.
-
-        Panel certs/xray_config are already copied by ``_copy_marzban_assets``.
-        Inbound relocate is an optional layout optimization; any failure is
-        logged and migration continues with the copied panel assets.
-        """
-        if not self.params.get("relocate_inbound_certs"):
-            return
-        xray = PASARGUARD_DATA / "xray_config.json"
-        try:
-            summary = relocate_inbound_certs_in_xray_config(
-                xray,
-                certs_root=PASARGUARD_DATA / "certs",
-                log=self.job.log,
-            )
-        except Exception as e:
-            self.job.log(
-                f"Warning: inbound TLS cert relocate skipped — {e}. "
-                "Panel certificates already copied; migration continues."
-            )
-            return
-        missing = summary.get("missing") or []
-        errors = int(summary.get("errors") or 0)
-        if missing and not summary.get("copied") and not summary.get("rewritten"):
-            self.job.log(
-                f"Warning: relocate found {len(missing)} cert pair(s) but no files on disk"
-            )
-        if errors:
-            self.job.log(
-                f"Warning: relocate skipped {errors} inbound cert pair(s); "
-                "panel certs kept, migration continues."
-            )
 
     async def _maybe_disable_nodes(self, target_db: str) -> None:
         """Optional: leave all nodes disabled after a successful Marzban migrate."""
@@ -1501,529 +1416,6 @@ class MarzbanMigrator(BaseMigrator):
             f"Prepared Marzban MySQL dump ({size_mb:.1f} MB, {changed} lines rewritten)"
         )
         return dump_path
-
-    async def _resolve_pasarguard_mysql_service(self) -> tuple[str, str]:
-        """Return ``(compose_service, canonical_db_type)`` for the install target.
-
-        Prefer the engine the user selected (mariadb vs mysql) so we look up the
-        matching compose service and client binary order first.
-        """
-        target_db = normalize_target_db(self.params.get("target_db"))
-        if target_db not in ("mysql", "mariadb"):
-            # Import path is MySQL-family only; detect from live compose.
-            target_db = "mariadb" if resolve_db_service("mariadb") else "mysql"
-        if target_db == "mariadb":
-            svc = resolve_db_service("mariadb") or resolve_db_service("mysql") or "mariadb"
-        else:
-            svc = resolve_db_service("mysql") or resolve_db_service("mariadb") or "mysql"
-        return svc, target_db
-
-    async def _pick_mysql_client_bin(
-        self,
-        svc: str,
-        user: str,
-        pwd: str,
-        host: str,
-        db_type: str,
-    ) -> str:
-        """Pick a working ``mysql``/``mariadb`` client inside the DB container.
-
-        Official MariaDB images often ship only ``mariadb`` (no ``mysql`` symlink).
-        Hardcoding ``mysql`` yields exit 127 / executable file not found.
-        """
-        last = ""
-        for bin_name in mysql_client_bins(db_type, svc):
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "compose", "exec", "-T",
-                "-e", f"MYSQL_PWD={pwd}",
-                svc, bin_name, "-u", user, "-h", host, "-e", "SELECT 1",
-                cwd=str(PASARGUARD_DIR),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            out_b, _ = await proc.communicate()
-            last = (out_b or b"").decode("utf-8", errors="replace")
-            if proc.returncode == 0:
-                self.job.log(f"Using SQL client `{bin_name}` inside `{svc}`")
-                return bin_name
-            low = last.lower()
-            if (
-                "executable file not found" in low
-                or "no such file" in low
-                or "not found in $path" in low
-            ):
-                self.job.log(
-                    f"`{bin_name}` not available in `{svc}` image — trying next client"
-                )
-                continue
-            # Auth/ready glitches: still try the alternate client before giving up
-            self.job.log(
-                f"`{bin_name}` probe failed on `{svc}` "
-                f"(exit {proc.returncode}) — trying next client"
-            )
-        raise RuntimeError(
-            f"No working mysql/mariadb client inside `{svc}`.\n{(last or '')[-400:]}"
-        )
-
-    async def _wait_compose_mysql_ready(
-        self,
-        svc: str,
-        user: str,
-        pwd: str,
-        host: str,
-        *,
-        db_type: str = "",
-        attempts: int = 90,
-    ) -> None:
-        """Wait until compose MySQL/MariaDB accepts queries (not just container start)."""
-        self.job.log(f"Waiting for {svc} to accept connections...")
-        last = ""
-        engine = db_type or normalize_target_db(self.params.get("target_db")) or "mysql"
-        clients = tuple(mysql_client_bins(engine, svc))
-        admins = tuple(mysql_admin_bins(engine, svc))
-        for attempt in range(max(1, attempts)):
-            ping_ok = False
-            for admin in admins:
-                proc = await asyncio.create_subprocess_exec(
-                    "docker", "compose", "exec", "-T",
-                    "-e", f"MYSQL_PWD={pwd}",
-                    svc, admin, "ping", "-h", host, f"-u{user}", "--silent",
-                    cwd=str(PASARGUARD_DIR),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                out_b, _ = await proc.communicate()
-                last = (out_b or b"").decode("utf-8", errors="replace")
-                if proc.returncode == 0:
-                    ping_ok = True
-                    break
-            if ping_ok:
-                for client in clients:
-                    proc = await asyncio.create_subprocess_exec(
-                        "docker", "compose", "exec", "-T",
-                        "-e", f"MYSQL_PWD={pwd}",
-                        svc, client, "-u", user, "-h", host, "-e", "SELECT 1;",
-                        cwd=str(PASARGUARD_DIR),
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                    )
-                    out_b, _ = await proc.communicate()
-                    last = (out_b or b"").decode("utf-8", errors="replace")
-                    if proc.returncode == 0:
-                        self.job.log(f"{svc} is ready (client={client})")
-                        return
-            if attempt == 0 or (attempt + 1) % 5 == 0:
-                self.job.log(f"Still waiting for {svc}... ({attempt + 1}/{attempts})")
-            await asyncio.sleep(2)
-
-        # Auto-heal once: recreate the DB container then wait again (short).
-        self.job.log(
-            f"Auto-heal: {svc} not ready — force-recreating and waiting again..."
-        )
-        await self._run_cmd(
-            ["docker", "compose", "up", "-d", "--force-recreate", svc],
-            cwd=str(PASARGUARD_DIR),
-            timeout=180,
-        )
-        await asyncio.sleep(5)
-        retry_attempts = max(15, attempts // 3)
-        for attempt in range(retry_attempts):
-            for client in clients:
-                proc = await asyncio.create_subprocess_exec(
-                    "docker", "compose", "exec", "-T",
-                    "-e", f"MYSQL_PWD={pwd}",
-                    svc, client, "-u", user, "-h", host, "-e", "SELECT 1;",
-                    cwd=str(PASARGUARD_DIR),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                out_b, _ = await proc.communicate()
-                last = (out_b or b"").decode("utf-8", errors="replace")
-                if proc.returncode == 0:
-                    self.job.log(
-                        f"{svc} is ready after auto-heal recreate (client={client})"
-                    )
-                    return
-            await asyncio.sleep(2)
-        raise RuntimeError(
-            f"{svc} did not become ready in time. Last output:\n{(last or '')[-400:]}"
-        )
-
-    async def _import_mysql_dump(self, dump_file: Path, *, _heal_attempted: bool = False):
-        conn = get_target_connection(self.params)
-        user = conn.get("user") or "root"
-        pwd = conn.get("password") or ""
-        db = conn.get("database") or "pasarguard"
-        host = conn.get("host") or "127.0.0.1"
-        dump_file = Path(dump_file)
-        if not dump_file.exists():
-            raise RuntimeError(f"Marzban MySQL dump not found: {dump_file}")
-
-        size_mb = dump_file.stat().st_size / (1024 * 1024)
-        fixed = dump_file.parent / "fixed_import.sql"
-        self.job.log(f"Rewriting MySQL dump for PasarGuard ({size_mb:.1f} MB, streaming)...")
-        rw = rewrite_marzban_mysql_dump_for_target_db(dump_file, fixed)
-        self.job.log(
-            f"Dump rewrite complete ({rw['changed']} lines changed, "
-            f"{rw['db_statements_stripped']} CREATE/USE DATABASE stripped → rows pinned to `{db}`)"
-        )
-        if rw.get("databases"):
-            self.job.log(
-                "Dump databases: " + ", ".join(rw["databases"])
-                + f" — importing `{rw.get('kept_db')}`"
-                + (f" (skipped {rw['skipped_lines']} lines of other DBs)" if rw["skipped_lines"] else "")
-            )
-        expected = self._expected_counts_from_dump(fixed)
-
-        from app.services.mysql_import_diagnostics import (
-            assess_mysql_import_ram,
-            classify_mysql_import_failure,
-            compose_service_diagnostics,
-            compose_service_oom_killed,
-            compose_service_running,
-            format_mysql_import_error,
-            write_mysql_import_stdin_file,
-        )
-
-        # Advisory only — never aborts. Small dumps on healthy hosts stay quiet/ok.
-        ram_advice = assess_mysql_import_ram(fixed.stat().st_size)
-        if ram_advice.level == "warn":
-            self.job.log(f"WARNING: {ram_advice.message}")
-        else:
-            self.job.log(ram_advice.message)
-
-        svc, engine = await self._resolve_pasarguard_mysql_service()
-        await self._run_cmd(["docker", "compose", "up", "-d", svc], cwd=str(PASARGUARD_DIR))
-        await self._wait_compose_mysql_ready(svc, user, pwd, host, db_type=engine)
-        client = await self._pick_mysql_client_bin(svc, user, pwd, host, engine)
-
-        from app.services.native_migration.sql_staging import mysql_create_db_sql
-
-        sql = mysql_create_db_sql(db, drop_first=True)
-        self.job.log(f"Recreating target database `{db}` via `{client}`...")
-        wipe = await asyncio.create_subprocess_exec(
-            "docker", "compose", "exec", "-T",
-            "-e", f"MYSQL_PWD={pwd}",
-            svc, client, "-u", user, "-h", host, "-e", sql,
-            cwd=str(PASARGUARD_DIR),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        wipe_out_b, _ = await wipe.communicate()
-        if wipe.returncode != 0:
-            wipe_out = (wipe_out_b or b"").decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"Failed to recreate target database `{db}` "
-                f"(exit {wipe.returncode}): {wipe_out[-400:]}"
-            )
-
-        self.job.set_progress(
-            45,
-            f"Importing Marzban dump into PasarGuard {engine} ({size_mb:.0f} MB)...",
-        )
-        self.job.log(
-            f"Importing MySQL dump into `{db}` via docker compose exec stdin "
-            f"({size_mb:.1f} MB, client={client} — large dumps can take a long time)..."
-        )
-
-        # SESSION preamble on the same connection as the dump (FK/unique checks off).
-        # If preparing the combined file fails, fall back to the plain rewritten dump
-        # so a disk glitch cannot block an otherwise healthy migration.
-        import_path = fixed
-        session_file = dump_file.parent / "fixed_import_session.sql"
-        try:
-            write_mysql_import_stdin_file(fixed, session_file)
-            import_path = session_file
-            self.job.log(
-                "SESSION import preamble applied "
-                "(FOREIGN_KEY_CHECKS=0, UNIQUE_CHECKS=0; connection-local only)"
-            )
-        except OSError as exc:
-            self.job.log(
-                f"SESSION import preamble skipped — using plain rewritten dump ({exc})"
-            )
-
-        # Prefer exec+stdin over shell redirect so host paths outside mounts work
-        # and passwords/special chars are not re-parsed by a shell.
-        container_died = False
-        with import_path.open("rb") as fh:
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "compose", "exec", "-T",
-                "-e", f"MYSQL_PWD={pwd}",
-                svc, client, "-u", user, "-h", host, db,
-                cwd=str(PASARGUARD_DIR),
-                stdin=fh,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-
-            output_lines: list[str] = []
-
-            async def _drain_stdout() -> None:
-                assert proc.stdout is not None
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8", errors="replace").rstrip()
-                    if text:
-                        output_lines.append(text)
-
-            drain_task = asyncio.create_task(_drain_stdout())
-            started = time.monotonic()
-            # No short timeout: 400MB+ imports are legitimate and must finish.
-            while True:
-                try:
-                    await asyncio.wait_for(asyncio.shield(drain_task), timeout=20)
-                    break
-                except (TimeoutError, asyncio.TimeoutError):
-                    elapsed = int(time.monotonic() - started)
-                    # Keep UI moving between 45% and 65% while import runs.
-                    pct = min(65, 45 + (elapsed // 30))
-                    self.job.set_progress(
-                        pct,
-                        f"Importing Marzban dump into PasarGuard {engine} "
-                        f"({size_mb:.0f} MB, {elapsed}s)...",
-                    )
-                    self.job.log(f"Still importing MySQL dump... ({elapsed}s elapsed)")
-                    # Best-effort liveness: only abort when the DB service is
-                    # definitively down. Probe failures return None and are ignored
-                    # so flaky docker CLI cannot break healthy imports.
-                    running = await compose_service_running(str(PASARGUARD_DIR), svc)
-                    if running is False:
-                        container_died = True
-                        self.job.log(
-                            f"DB service `{svc}` is no longer running during import — "
-                            f"stopping wait and collecting diagnostics"
-                        )
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        break
-            await proc.wait()
-            if not drain_task.done():
-                await drain_task
-            elapsed = int(time.monotonic() - started)
-
-        if proc.returncode != 0 or container_died:
-            # If we did not catch death mid-loop, still detect a dead service now.
-            if not container_died:
-                running = await compose_service_running(str(PASARGUARD_DIR), svc)
-                if running is False:
-                    container_died = True
-            oom = await compose_service_oom_killed(str(PASARGUARD_DIR), svc)
-            failure = classify_mysql_import_failure(
-                proc.returncode,
-                "\n".join(output_lines),
-                container_died=container_died,
-                oom_killed=oom,
-            )
-            diag = await compose_service_diagnostics(str(PASARGUARD_DIR), svc)
-            err = RuntimeError(
-                format_mysql_import_error(
-                    failure,
-                    output_tail="\n".join(output_lines[-40:]),
-                    diag_tail=diag,
-                )
-            )
-            # One auto-heal retry after DB death / transient import failure.
-            # Import always recreates the target DB first, so retry is safe.
-            if (
-                not _heal_attempted
-                and (container_died or oom or is_transient_infra_error(err))
-            ):
-                self.job.log(
-                    "Auto-heal: MySQL import failed — recreating DB service and "
-                    "retrying import once so the transfer can complete..."
-                )
-                await self._run_cmd(
-                    ["docker", "compose", "up", "-d", "--force-recreate", svc],
-                    cwd=str(PASARGUARD_DIR),
-                    timeout=180,
-                )
-                await self._wait_compose_mysql_ready(
-                    svc, user, pwd, host, db_type=engine,
-                )
-                return await self._import_mysql_dump(dump_file, _heal_attempted=True)
-            raise err
-        self.job.log(f"MySQL dump import finished ({elapsed}s, client={client})")
-        await self._verify_mysql_import_counts(svc, client, user, pwd, host, db, expected)
-        for path in (fixed, session_file):
-            try:
-                if path.exists() and path.resolve() != dump_file.resolve():
-                    path.unlink()
-            except OSError:
-                pass
-
-    def _expected_counts_from_dump(self, dump_file: Path) -> dict[str, int]:
-        """Row counts the dump promises (users/admins/hosts); empty on scan failure."""
-        try:
-            from app.services.sql_dump_counts import scan_sql_dump_file
-
-            meta = scan_sql_dump_file(Path(dump_file), ("users", "admins", "hosts"))
-            counts = meta.get("counts") or {}
-            out = {k: int(v) for k, v in counts.items() if isinstance(v, int)}
-        except Exception as e:  # advisory — never block on the estimator
-            self.job.log(f"Warning: could not estimate dump row counts — {e}")
-            return {}
-        if out:
-            self.job.log(
-                "Dump contains: " + ", ".join(f"{k}={v}" for k, v in sorted(out.items()))
-            )
-            self._expected_dump_counts = out
-        return out
-
-    async def _verify_mysql_import_counts(
-        self, svc: str, client: str, user: str, pwd: str, host: str, db: str,
-        expected: dict[str, int],
-    ) -> None:
-        """Refuse a 'successful' import that left the target DB without users."""
-        want_users = int(expected.get("users") or 0)
-        if want_users <= 0:
-            return
-        sql = (
-            "SELECT (SELECT COUNT(*) FROM users), "
-            "(SELECT COUNT(*) FROM admins);"
-        )
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "compose", "exec", "-T",
-            "-e", f"MYSQL_PWD={pwd}",
-            svc, client, "-u", user, "-h", host, "-N", "-B", db, "-e", sql,
-            cwd=str(PASARGUARD_DIR),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out_b, _ = await proc.communicate()
-        out = (out_b or b"").decode("utf-8", errors="replace").strip()
-        users = None
-        if proc.returncode == 0:
-            for line in reversed(out.splitlines()):
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].isdigit():
-                    users, admins = int(parts[0]), int(parts[1])
-                    self.job.log(
-                        f"Imported into `{db}`: users={users}, admins={admins} "
-                        f"(dump users={want_users})"
-                    )
-                    break
-        if users:
-            return
-        # Auto-heal: rows landed in a side schema (dump-side USE/CREATE DATABASE
-        # we could not neutralize, or an old partial run). Move them into `db`.
-        moved = await self._relocate_side_schema_into_target(
-            svc, client, user, pwd, host, db,
-        )
-        if moved:
-            self.job.log(f"Auto-heal: moved Marzban tables from `{moved}` into `{db}`")
-            users = await self._mysql_scalar(
-                svc, client, user, pwd, host, db, "SELECT COUNT(*) FROM users;",
-            )
-            if users:
-                self.job.log(f"Imported into `{db}` after relocation: users={users}")
-                return
-        raise MarzbanDataLandingError(
-            f"Marzban dump has {want_users} users but 0 landed in `{db}` after import"
-            + (f" ({out[-300:]})" if out and users is None else "")
-        )
-
-    async def _mysql_exec(
-        self, svc: str, client: str, user: str, pwd: str, host: str, db: str, sql: str,
-    ) -> tuple[int, str]:
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "compose", "exec", "-T",
-            "-e", f"MYSQL_PWD={pwd}",
-            svc, client, "-u", user, "-h", host, "-N", "-B", db, "-e", sql,
-            cwd=str(PASARGUARD_DIR),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out_b, _ = await proc.communicate()
-        return int(proc.returncode or 0), (out_b or b"").decode("utf-8", errors="replace")
-
-    async def _mysql_scalar(
-        self, svc: str, client: str, user: str, pwd: str, host: str, db: str, sql: str,
-    ) -> int | None:
-        code, out = await self._mysql_exec(svc, client, user, pwd, host, db, sql)
-        if code != 0:
-            return None
-        for line in reversed(out.splitlines()):
-            line = line.strip()
-            if line.isdigit():
-                return int(line)
-        return None
-
-    async def _relocate_side_schema_into_target(
-        self, svc: str, client: str, user: str, pwd: str, host: str, db: str,
-    ) -> str | None:
-        """Find the schema that actually holds Marzban users; RENAME its tables into ``db``."""
-        import re as _re
-
-        ident = _re.compile(r"^[A-Za-z0-9_$-]{1,64}$")
-        code, out = await self._mysql_exec(
-            svc, client, user, pwd, host, db,
-            "SELECT table_schema FROM information_schema.tables "
-            "WHERE table_name='users' AND table_schema NOT IN "
-            "('mysql','sys','information_schema','performance_schema');",
-        )
-        if code != 0:
-            return None
-        best, best_n = None, 0
-        for schema in {ln.strip() for ln in out.splitlines() if ln.strip()}:
-            if schema == db or not ident.match(schema):
-                continue
-            n = await self._mysql_scalar(
-                svc, client, user, pwd, host, db,
-                f"SELECT COUNT(*) FROM `{schema}`.`users`;",
-            )
-            if n and n > best_n:
-                best, best_n = schema, n
-        if not best:
-            return None
-        self.job.log(f"Auto-heal: found {best_n} Marzban users in side schema `{best}`")
-        code, out = await self._mysql_exec(
-            svc, client, user, pwd, host, db,
-            "SELECT table_schema, table_name FROM information_schema.tables "
-            f"WHERE table_schema IN ('{best}','{db}') AND table_type='BASE TABLE';",
-        )
-        if code != 0:
-            return None
-        src_tables, dst_tables = [], []
-        for ln in out.splitlines():
-            parts = ln.split("\t")
-            if len(parts) != 2 or not ident.match(parts[1]):
-                continue
-            (src_tables if parts[0] == best else dst_tables).append(parts[1])
-        if not src_tables:
-            return None
-        stmts = ["SET FOREIGN_KEY_CHECKS=0;"]
-        if dst_tables:
-            stmts.append(
-                "DROP TABLE IF EXISTS " + ", ".join(f"`{db}`.`{t}`" for t in dst_tables) + ";"
-            )
-        stmts.append(
-            "RENAME TABLE "
-            + ", ".join(f"`{best}`.`{t}` TO `{db}`.`{t}`" for t in src_tables)
-            + ";"
-        )
-        stmts.append("SET FOREIGN_KEY_CHECKS=1;")
-        code, out = await self._mysql_exec(svc, client, user, pwd, host, db, " ".join(stmts))
-        if code != 0:
-            self.job.log(f"Auto-heal relocation failed: {out[-300:]}")
-            return None
-        return best
-
-    async def _update_env_paths(self, source_db: str, target_db: str):
-        env_path = PASARGUARD_DIR / ".env"
-        if not env_path.exists():
-            raise RuntimeError(".env not found at /opt/pasarguard — cannot migrate settings")
-        self._backup_file(env_path, BACKUP_DIR)
-        original = env_path.read_text(encoding="utf-8", errors="ignore")
-        sqlalchemy_url = build_app_sqlalchemy_url(self.params)
-        text = _set_sqlalchemy_url(original, sqlalchemy_url)
-        text = _set_env_var_simple(text, "PASARGUARD_DB_ENGINE", target_db)
-        env_path.write_text(text, encoding="utf-8")
-        self.job.log(".env updated for target database")
 
     def _result(self, method: str, target_db: str) -> dict:
         access = get_panel_access_info()

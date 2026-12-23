@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.services.migrators.base import MigrationJob
-from app.services.migrators.xui import (
+from app.services.migrators.panel_import import PanelImportMigrator
+from app.services.migrators.import_base import (
     PG_FINGERPRINT_SQL,
     XUI_AUTH_HEAL_ENV,
-    XuiMigrator,
     containers_publishing_port,
     describe_password_source,
     logs_show_pg_auth_failure,
@@ -111,8 +111,8 @@ def test_auth_heal_kill_switch():
         os.environ.pop(XUI_AUTH_HEAL_ENV, None)
 
 
-class _RecordingMigrator(XuiMigrator):
-    """XuiMigrator with docker calls replaced by scripted responses."""
+class _RecordingMigrator(PanelImportMigrator):
+    """PanelImportMigrator with docker calls replaced by scripted responses."""
 
     def __init__(self, job, params, *, container_password="appsecret", config_ok=True):
         super().__init__(job, params)
@@ -150,7 +150,7 @@ async def _no_sleep(_seconds):
 
 def _refresh(migrator, password="appsecret"):
     with patch("app.services.env_migration._compose_has_pgbouncer", lambda: True), \
-         patch("app.services.migrators.xui.asyncio.sleep", _no_sleep):
+         patch("app.services.migrators.import_base.asyncio.sleep", _no_sleep):
         return asyncio.run(
             migrator._refresh_pgbouncer_credentials(
                 "timescaledb",
@@ -217,8 +217,8 @@ def test_start_panel_does_not_repair_when_panel_is_healthy():
 
     async def _run():
         migrator = _migrator()
-        with patch("app.services.migrators.xui.safe_start_pasarguard", _ok_start), \
-             patch.object(XuiMigrator, "_repair_pg_panel_auth", _repair):
+        with patch("app.services.migrators.import_base.safe_start_pasarguard", _ok_start), \
+             patch.object(PanelImportMigrator, "_repair_pg_panel_auth", _repair):
             await migrator._start_panel("timescaledb")
 
     asyncio.run(_run())
@@ -242,9 +242,9 @@ def test_start_panel_repairs_and_retries_on_auth_failure():
 
     async def _run():
         migrator = _migrator()
-        with patch("app.services.migrators.xui.safe_start_pasarguard", _flaky_start), \
+        with patch("app.services.migrators.import_base.safe_start_pasarguard", _flaky_start), \
              patch("app.services.pasarguard_ops.fetch_pasarguard_logs", _logs), \
-             patch.object(XuiMigrator, "_repair_pg_panel_auth", _repair):
+             patch.object(PanelImportMigrator, "_repair_pg_panel_auth", _repair):
             await migrator._start_panel("timescaledb")
 
     asyncio.run(_run())
@@ -267,9 +267,9 @@ def test_start_panel_reraises_when_failure_is_not_auth():
 
     async def _run():
         migrator = _migrator()
-        with patch("app.services.migrators.xui.safe_start_pasarguard", _failing_start), \
+        with patch("app.services.migrators.import_base.safe_start_pasarguard", _failing_start), \
              patch("app.services.pasarguard_ops.fetch_pasarguard_logs", _logs), \
-             patch.object(XuiMigrator, "_repair_pg_panel_auth", _repair):
+             patch.object(PanelImportMigrator, "_repair_pg_panel_auth", _repair):
             await migrator._start_panel("timescaledb")
 
     try:
@@ -293,9 +293,9 @@ def test_start_panel_keeps_original_error_when_repair_finds_nothing():
 
     async def _run():
         migrator = _migrator()
-        with patch("app.services.migrators.xui.safe_start_pasarguard", _failing_start), \
+        with patch("app.services.migrators.import_base.safe_start_pasarguard", _failing_start), \
              patch("app.services.pasarguard_ops.fetch_pasarguard_logs", _logs), \
-             patch.object(XuiMigrator, "_repair_pg_panel_auth", _repair):
+             patch.object(PanelImportMigrator, "_repair_pg_panel_auth", _repair):
             await migrator._start_panel("timescaledb")
 
     try:
@@ -328,7 +328,7 @@ def test_repair_uses_panel_url_password_for_roles():
                 encoding="utf-8",
             )
             migrator = _migrator()
-            with patch("app.services.migrators.xui.PASARGUARD_ENV", env_path), \
+            with patch("app.services.migrators.import_base.PASARGUARD_ENV", env_path), \
                  patch("app.services.db_auth.resolve_live_admin_connection", _fake_resolve), \
                  patch("app.services.db_auth.sync_postgres_roles_to_app_password", _fake_sync), \
                  patch("app.services.env_migration._compose_has_pgbouncer", lambda: False):
@@ -338,8 +338,8 @@ def test_repair_uses_panel_url_password_for_roles():
     assert seen["password"] == "url-secret"
 
 
-class _FakePgStack(XuiMigrator):
-    """XuiMigrator wired to a scripted PostgreSQL stack.
+class _FakePgStack(PanelImportMigrator):
+    """PanelImportMigrator wired to a scripted PostgreSQL stack.
 
     It reproduces what hides this failure on a real server: the container's own
     loopback is ``trust``, so every password "works" from inside, while a host
@@ -491,10 +491,10 @@ def _env(db_password: str, postgres_password: str | None = None) -> str:
 
 
 def _align(migrator, env_text, env_path):
-    with patch("app.services.migrators.xui.PASARGUARD_ENV", env_path), \
-         patch("app.services.migrators.xui.BACKUP_DIR", env_path.parent), \
+    with patch("app.services.migrators.import_base.PASARGUARD_ENV", env_path), \
+         patch("app.services.migrators.import_base.BACKUP_DIR", env_path.parent), \
          patch("app.services.pasarguard_ops.resolve_db_service", lambda _db: "timescaledb"), \
-         patch("app.services.migrators.xui.asyncio.sleep", _no_sleep):
+         patch("app.services.migrators.import_base.asyncio.sleep", _no_sleep):
         return asyncio.run(
             migrator._align_pg_credentials_before_cross_db("timescaledb", env_text)
         )
@@ -518,7 +518,7 @@ def test_repair_fixes_password_encryption_before_syncing_roles():
                 encryption="md5",
                 hba="scram-sha-256",
             )
-            with patch("app.services.migrators.xui.PASARGUARD_ENV", env_path), \
+            with patch("app.services.migrators.import_base.PASARGUARD_ENV", env_path), \
                  patch("app.services.pasarguard_ops.resolve_db_service", lambda _db: "timescaledb"), \
                  patch("app.services.db_auth.resolve_live_admin_connection", _fake_resolve), \
                  patch("app.services.db_auth.sync_postgres_roles_to_app_password", _fake_sync), \
@@ -743,7 +743,7 @@ def test_precheck_skipped_for_mysql_and_by_kill_switch():
         env_path.write_text(env_text, encoding="utf-8")
 
         migrator = _FakePgStack(MigrationJob(job_id="pre5"), {"target_db": "mariadb"})
-        with patch("app.services.migrators.xui.PASARGUARD_ENV", env_path):
+        with patch("app.services.migrators.import_base.PASARGUARD_ENV", env_path):
             assert asyncio.run(
                 migrator._align_pg_credentials_before_cross_db("mariadb", env_text)
             ) == env_text
@@ -893,8 +893,8 @@ def test_normalize_pg_env_passwords_only_touches_existing_keys():
         env_text = _env("old", postgres_password="old")
         env_path.write_text(env_text, encoding="utf-8")
         migrator = _FakePgStack(MigrationJob(job_id="norm"), {})
-        with patch("app.services.migrators.xui.PASARGUARD_ENV", env_path), \
-             patch("app.services.migrators.xui.BACKUP_DIR", env_path.parent):
+        with patch("app.services.migrators.import_base.PASARGUARD_ENV", env_path), \
+             patch("app.services.migrators.import_base.BACKUP_DIR", env_path.parent):
             updated = migrator._normalize_pg_env_passwords(env_text, "new")
             unchanged = migrator._normalize_pg_env_passwords(updated, "new")
 
@@ -902,46 +902,3 @@ def test_normalize_pg_env_passwords_only_touches_existing_keys():
     assert 'POSTGRES_PASSWORD="new"' in updated
     assert "MYSQL_ROOT_PASSWORD" not in updated
     assert unchanged == updated
-
-
-if __name__ == "__main__":
-    test_parse_container_env_keeps_last_value()
-    test_parse_container_env_keeps_equals_in_value()
-    test_pgbouncer_matching_credentials_report_no_drift()
-    test_pgbouncer_stale_password_is_detected()
-    test_pgbouncer_unknown_or_empty_keys_are_ignored()
-    test_logs_show_pg_auth_failure()
-    test_auth_heal_kill_switch()
-    test_refresh_skips_when_pgbouncer_already_matches()
-    test_refresh_recreates_when_credentials_are_stale()
-    test_refresh_falls_back_to_restart_on_invalid_compose()
-    test_refresh_disabled_by_kill_switch()
-    test_refresh_noop_for_mysql_target()
-    test_start_panel_does_not_repair_when_panel_is_healthy()
-    test_start_panel_repairs_and_retries_on_auth_failure()
-    test_start_panel_reraises_when_failure_is_not_auth()
-    test_start_panel_keeps_original_error_when_repair_finds_nothing()
-    test_repair_uses_panel_url_password_for_roles()
-    test_repair_fixes_password_encryption_before_syncing_roles()
-    test_precheck_accepts_working_credentials_untouched()
-    test_precheck_picks_the_password_that_survives_tcp_auth()
-    test_precheck_survives_docker_warnings_on_the_output_pipe()
-    test_precheck_tries_the_credentials_the_copy_would_have_used_first()
-    test_precheck_does_not_trust_the_containers_own_loopback()
-    test_precheck_fixes_the_cluster_default_even_when_login_works()
-    test_precheck_repairs_role_when_no_password_authenticates()
-    test_precheck_uses_the_port_docker_actually_publishes()
-    test_precheck_refuses_a_foreign_postgres_on_the_assumed_port()
-    test_precheck_explains_the_failure_without_causing_one()
-    test_precheck_skipped_for_mysql_and_by_kill_switch()
-    test_probe_result_classification()
-    test_precheck_never_rewrites_roles_when_the_probe_cannot_reach_postgres()
-    test_precheck_probes_the_way_alembic_connects()
-    test_endpoint_candidates_prefer_loopback_and_the_published_port()
-    test_parse_published_port_prefers_loopback()
-    test_containers_publishing_port()
-    test_query_answers_are_read_out_of_docker_noise()
-    test_password_storage_rules()
-    test_describe_password_source()
-    test_normalize_pg_env_passwords_only_touches_existing_keys()
-    print("OK: x-ui PostgreSQL auth repair")

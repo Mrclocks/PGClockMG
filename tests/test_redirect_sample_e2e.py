@@ -16,13 +16,11 @@ TOOLS = ROOT / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-from app.services.migrators.xui import (  # noqa: E402
+from app.services.migrators.import_base import (  # noqa: E402
     normalize_subscription_mapping,
-    read_xui_subscription_listen,
 )
 from app.services.redirect_ops import (  # noqa: E402
     build_runtime_config,
-    bundled_pg_redirect_src,
 )
 
 
@@ -45,22 +43,6 @@ def _extract_clients(db: Path) -> list[dict]:
         return out
     finally:
         conn.close()
-
-
-@pytest.mark.skipif(not SAMPLE_DB.is_file(), reason="sample x-ui.db not present")
-def test_sample_db_listen_and_bundled_redirect():
-    listen = read_xui_subscription_listen(SAMPLE_DB)
-    assert listen["port"] == 2096
-    assert listen["path"] == "sub"
-    assert listen["ssl"] is False  # cert paths set but files not on this host
-    assert listen["ssl_wanted"] is True  # https://IP:2096/sub/... was used
-    assert "fullchain.pem" in (listen.get("cert_path") or "")
-    assert bundled_pg_redirect_src() is not None
-
-    clients = _extract_clients(SAMPLE_DB)
-    assert len(clients) >= 3
-    sub_ids = {c["subId"] for c in clients}
-    assert "dkhsu9q5dowiu3l5" in sub_ids
 
 
 @pytest.mark.skipif(not SAMPLE_DB.is_file(), reason="sample x-ui.db not present")

@@ -1399,6 +1399,26 @@ def _alembic_wait_active(
     return False
 
 
+async def _panel_answers_cleanly(migrator, boot_since: str) -> bool:
+    """/health answers twice and the log of this boot shows no failure.
+
+    The panel image upgrades the schema before it opens the port, so an answer also
+    means that alembic is done.
+    """
+    from app.services.rollback_point import panel_http_healthy
+
+    if not await asyncio.to_thread(panel_http_healthy):
+        return False
+    await asyncio.sleep(2)
+    if not await asyncio.to_thread(panel_http_healthy):
+        return False
+    logs = await fetch_pasarguard_logs(migrator, tail=200, timeout=25, since=boot_since)
+    if _check_logs_for_failure(logs):
+        return False
+    migrator.job.log("PasarGuard healthy — /health answers and the log is clean")
+    return True
+
+
 async def verify_pasarguard_healthy(migrator, max_wait: int = 180) -> None:
     """Fail unless PasarGuard logs show a clean startup (no migration errors).
 
@@ -1443,7 +1463,10 @@ async def verify_pasarguard_healthy(migrator, max_wait: int = 180) -> None:
         f"Verifying PasarGuard started without errors "
         f"(budget {soft_budget}s, alembic cap {absolute_cap}s)..."
     )
-    await asyncio.sleep(8)
+    for _ in range(8):
+        if await _panel_answers_cleanly(migrator, boot_since):
+            return
+        await asyncio.sleep(1)
 
     stable_ready = 0
     marker_no_port_streak = 0
@@ -1536,6 +1559,8 @@ async def verify_pasarguard_healthy(migrator, max_wait: int = 180) -> None:
         out = await fetch_pasarguard_logs(
             migrator, tail=log_tail, timeout=log_timeout, since=boot_since,
         )
+        if await _panel_answers_cleanly(migrator, boot_since):
+            return
         # Only surface real failures into the job log (not 200× docker log spam).
         _log_failures_from_output(migrator, out)
 

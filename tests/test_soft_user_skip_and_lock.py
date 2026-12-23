@@ -238,7 +238,6 @@ def test_migration_request_defaults():
 
     req = MigrationRequest(source_panel="marzban", source_db="sqlite", target_db="sqlite")
     assert req.skip_bad_user_rows is True
-    assert req.relocate_inbound_certs is False
     restore = PasarguardRestoreRequest(upload_id="u1", confirmed=True)
     assert restore.skip_bad_user_rows is True
     print("OK: migration/restore request defaults")
