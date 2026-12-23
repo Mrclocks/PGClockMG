@@ -53,5 +53,11 @@ def _restore_faked_drivers():
     for name, module in saved.items():
         if module is None:
             sys.modules.pop(name, None)
+            parent, _, child = name.rpartition(".")
+            if child and hasattr(sys.modules.get(parent), child):
+                delattr(sys.modules[parent], child)
         else:
             sys.modules[name] = module
+            parent, _, child = name.rpartition(".")
+            if parent in sys.modules:
+                setattr(sys.modules[parent], child, module)

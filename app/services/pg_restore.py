@@ -8176,8 +8176,10 @@ async def _restore_data_files(job: MigrationJob, root: Path) -> None:
         if pems:
             dest = PASARGUARD_DATA / "certs" / "imported"
             dest.mkdir(parents=True, exist_ok=True)
-            for p in pems:
-                shutil.copy2(p, dest / p.name)
+            for p in pems:  # keep folders: every domain has its own fullchain.pem
+                target = dest / p.relative_to(root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, target)
             job.log(f"Restored {len(pems)} loose .pem files → certs/imported/")
             restored.append(f"pem:{len(pems)}")
         else:

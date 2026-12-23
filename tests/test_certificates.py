@@ -28,6 +28,7 @@ def entry(cfg):
 @pytest.fixture
 def data(tmp_path, monkeypatch):
     monkeypatch.setattr(C, "PASARGUARD_DATA", tmp_path / "pg")
+    monkeypatch.setattr("app.services.env_migration.PASARGUARD_DATA", tmp_path / "pg")
     return tmp_path / "pg"
 
 
@@ -94,3 +95,29 @@ def test_wildcard_covers_subdomain(tmp_path, data):
     make_pair(tmp_path / "known" / "w", "*.a.com")
     cfg = config("/gone/c.pem", "/gone/k.pem", "vpn.a.com")
     assert run(cfg, tmp_path)["replaced"] == ["vpn.a.com"]
+
+
+def test_env_never_mixes_files_of_two_certificates(data):
+    """certs/ of several domains: the key must belong to the chosen certificate."""
+    from app.services.env_migration import align_ssl_env_to_disk, read_env_var
+
+    make_pair(data / "certs" / "a.com", "a.com", days="10", key="a.key")
+    make_pair(data / "certs" / "b.com", "b.com", days="90")
+    text = (
+        'UVICORN_SSL_CERTFILE="/etc/letsencrypt/live/a.com/fullchain.pem"\n'
+        'UVICORN_SSL_KEYFILE="/etc/letsencrypt/live/a.com/privkey.pem"\n'
+    )
+    out = align_ssl_env_to_disk(text)
+    assert read_env_var(out, "UVICORN_SSL_CERTFILE") == "/var/lib/pasarguard/certs/a.com/fullchain.pem"
+    assert read_env_var(out, "UVICORN_SSL_KEYFILE") == "/var/lib/pasarguard/certs/a.com/a.key"
+
+
+def test_env_loses_ssl_when_the_key_is_wrong(data):
+    from app.services.env_migration import align_ssl_env_to_disk
+
+    make_pair(data / "certs" / "a.com", "a.com")
+    make_pair(data / "x", "b.com")
+    (data / "x" / "privkey.pem").replace(data / "certs" / "a.com" / "privkey.pem")
+    base = "/var/lib/pasarguard/certs/a.com"
+    out = align_ssl_env_to_disk(f'UVICORN_SSL_CERTFILE="{base}/fullchain.pem"\nUVICORN_SSL_KEYFILE="{base}/privkey.pem"\n')
+    assert "UVICORN_SSL" not in out

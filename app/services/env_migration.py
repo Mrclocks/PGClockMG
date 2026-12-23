@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from app.config import PASARGUARD_DATA, PASARGUARD_ENV
 
@@ -984,101 +984,50 @@ def ssl_cert_files_exist(cert: str | None, key: str | None) -> bool:
     return bool(cp and kp and cp.is_file() and kp.is_file())
 
 
-def _find_ssl_pair_under_certs() -> tuple[Path, Path] | None:
-    """Locate fullchain+privkey (or common aliases) under restored certs/."""
-    root = PASARGUARD_DATA / "certs"
-    if not root.is_dir():
-        return None
+def _find_ssl_pair_under_certs(cert: str = "", key: str = "", host: str = "") -> tuple[Path, Path] | None:
+    """A certificate and the key that belongs to it, from the panel's certs folder.
 
-    def pick(names: tuple[str, ...]) -> Path | None:
-        for name in names:
-            hits = sorted(root.rglob(name))
-            for h in hits:
-                if h.is_file() and h.stat().st_size > 0:
-                    return h
-        return None
+    The named files come first (wherever they are now), then the pair issued for the
+    host, then the one that is valid longest.
+    """
+    from app.services import certificates
 
-    cert = pick(("fullchain.pem", "fullchain.crt", "cert.pem", "certificate.pem", "cert.crt"))
-    key = pick(("privkey.pem", "privkey.key", "private.key", "key.pem", "private.pem"))
-    if cert and key:
-        return cert, key
-    # Domain-folder layout: certs/<domain>/fullchain.pem
-    for domain_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        c = None
-        for name in ("fullchain.pem", "cert.pem"):
-            p = domain_dir / name
-            if p.is_file() and p.stat().st_size > 0:
-                c = p
-                break
-        k = None
-        for name in ("privkey.pem", "key.pem", "privkey.key"):
-            p = domain_dir / name
-            if p.is_file() and p.stat().st_size > 0:
-                k = p
-                break
-        if c and k:
-            return c, k
-    return None
+    roots = [PASARGUARD_DATA / "certs"]
+    for c in certificates.locate(cert, roots):
+        for k in certificates.locate(key, roots):
+            if certificates.pair_ok(c, k):
+                return c, k
+    folder = Path((cert or "").replace("\\", "/")).parent.name
+    for name in (host, folder):
+        pair = certificates.find_pair(name.lower(), roots) if "." in name else None
+        if pair:
+            return pair
+    pairs = list(certificates.iter_pairs(roots))
+    return max(pairs, key=lambda p: certificates.cert_info(p[0])["expires"], default=None)
 
 
 def align_ssl_env_to_disk(text: str) -> str:
-    """
-    Keep backup SSL paths when files exist; otherwise remap to restored certs/.
-    Only strip SSL vars when no cert files can be found (never rewrite ports).
-    """
-    cert = read_env_var(text, "UVICORN_SSL_CERTFILE")
-    key = read_env_var(text, "UVICORN_SSL_KEYFILE")
+    """Point the SSL settings at a certificate and key that exist and belong together.
 
-    if ssl_cert_files_exist(cert, key):
-        # Normalize to container paths under /var/lib/pasarguard when possible
-        cp = _resolve_ssl_cert_path(cert)
-        kp = _resolve_ssl_cert_path(key)
-        if cp and kp:
-            c_cont = host_path_to_container_data(cp) or cert
-            k_cont = host_path_to_container_data(kp) or key
-            text = _set_env_var_simple(text, "UVICORN_SSL_CERTFILE", c_cont)
-            text = _set_env_var_simple(text, "UVICORN_SSL_KEYFILE", k_cont)
-            if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
-                text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
+    Without any such pair the SSL settings are removed: the panel does not start with
+    a broken one. Ports are never changed.
+    """
+    from app.services import certificates
+
+    cert = read_env_var(text, "UVICORN_SSL_CERTFILE") or ""
+    key = read_env_var(text, "UVICORN_SSL_KEYFILE") or ""
+    pair = (_resolve_ssl_cert_path(cert), _resolve_ssl_cert_path(key))
+    if not (all(pair) and certificates.pair_ok(*pair)):
+        prefix = read_env_var(text, "XRAY_SUBSCRIPTION_URL_PREFIX") or ""
+        pair = _find_ssl_pair_under_certs(cert, key, urlparse(prefix).hostname or "")
+    if not pair:
+        for name in ("UVICORN_SSL_CERTFILE", "UVICORN_SSL_KEYFILE", "UVICORN_SSL_CA_TYPE"):
+            text = _unset_env_var(text, name)
         return text
-
-    # Remap using basenames from env under certs/
-    if cert or key:
-        for raw, env_key in ((cert, "UVICORN_SSL_CERTFILE"), (key, "UVICORN_SSL_KEYFILE")):
-            if not raw:
-                continue
-            name = Path(raw.replace("\\", "/")).name
-            if not name:
-                continue
-            certs = PASARGUARD_DATA / "certs"
-            if certs.is_dir():
-                hit = next((p for p in certs.rglob(name) if p.is_file() and p.stat().st_size > 0), None)
-                if hit:
-                    cont = host_path_to_container_data(hit)
-                    if cont:
-                        text = _set_env_var_simple(text, env_key, cont)
-        if ssl_cert_files_exist(
-            read_env_var(text, "UVICORN_SSL_CERTFILE"),
-            read_env_var(text, "UVICORN_SSL_KEYFILE"),
-        ):
-            if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
-                text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
-            return text
-
-    pair = _find_ssl_pair_under_certs()
-    if pair:
-        c_cont = host_path_to_container_data(pair[0])
-        k_cont = host_path_to_container_data(pair[1])
-        if c_cont and k_cont:
-            text = _set_env_var_simple(text, "UVICORN_SSL_CERTFILE", c_cont)
-            text = _set_env_var_simple(text, "UVICORN_SSL_KEYFILE", k_cont)
-            if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
-                text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
-            return text
-
-    # No usable certs — strip SSL only (keep ports/telegram/etc.)
-    for key_name in ("UVICORN_SSL_CERTFILE", "UVICORN_SSL_KEYFILE", "UVICORN_SSL_CA_TYPE"):
-        text = _unset_env_var(text, key_name)
+    for name, path, old in (("UVICORN_SSL_CERTFILE", pair[0], cert), ("UVICORN_SSL_KEYFILE", pair[1], key)):
+        text = _set_env_var_simple(text, name, host_path_to_container_data(path) or old or str(path))
+    if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
+        text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
     return text
 
 

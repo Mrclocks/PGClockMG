@@ -1190,6 +1190,19 @@ def _collect_extra_files(staging: Path, job: dict) -> None:
         _copy_tree_filtered(certs, data_root / "certs", skipped=skipped)
         _log(job, f"Included certs/ from {certs}")
 
+    # The panel's own certificate may live outside (certbot folder mounted in compose).
+    env = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
+    outside = [
+        Path(p) for p in (read_env_var(env, "UVICORN_SSL_CERTFILE"), read_env_var(env, "UVICORN_SSL_KEYFILE"))
+        if p and not p.startswith("/var/lib/pasarguard/") and Path(p).is_file()
+    ]
+    if len(outside) == 2:
+        target = staging / "certs" / outside[0].parent.name
+        target.mkdir(parents=True, exist_ok=True)
+        for path in outside:
+            shutil.copy2(path, target / path.name)
+        _log(job, f"Included the panel certificate from {outside[0].parent}")
+
     templates = PASARGUARD_DATA / "templates"
     if templates.is_dir():
         _copy_tree_filtered(templates, staging / "templates", skipped=skipped)

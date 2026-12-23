@@ -17,6 +17,7 @@ from app.services.env_migration import (
     ssl_cert_files_exist,
     _resolve_ssl_cert_path,
 )
+from tests.test_certificates import make_pair  # noqa: E402
 
 
 def test_detect_db_type_sqlalchemy_beats_pgadmin(tmp_path, monkeypatch):
@@ -173,8 +174,7 @@ def test_sanitize_ssl_keeps_valid_files():
         base = Path(td)
         cert = base / "fullchain.pem"
         key = base / "privkey.pem"
-        cert.write_text("cert", encoding="utf-8")
-        key.write_text("key", encoding="utf-8")
+        make_pair(base, "a.com")
         env = f'UVICORN_SSL_CERTFILE="{cert}"\nUVICORN_SSL_KEYFILE="{key}"\n'
         assert ssl_cert_files_exist(str(cert), str(key))
         cleaned = sanitize_ssl_env(env)
