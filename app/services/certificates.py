@@ -51,11 +51,11 @@ def pair_ok(cert: Path, key: Path) -> bool:
 
 
 def cert_info(cert: Path) -> dict[str, Any]:
-    """{"names": set of domains/IPs, "expires": unix time} – empty when unreadable."""
+    """{"names": set of domains/IPs, "expires": unix time, "self_signed": bool} – empty when unreadable."""
     try:
         data = ssl._ssl._test_decode_cert(str(cert))  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001 - private helper: any failure means "unknown"
-        return {"names": set(), "expires": 0}
+        return {"names": set(), "expires": 0, "self_signed": False}
     names = {str(v).lower() for _k, v in data.get("subjectAltName", ())}
     names |= {
         str(v).lower() for rdn in data.get("subject", ()) for k, v in rdn if k == "commonName"
@@ -64,7 +64,8 @@ def cert_info(cert: Path) -> dict[str, Any]:
         expires = ssl.cert_time_to_seconds(data["notAfter"])
     except (KeyError, ValueError):
         expires = 0
-    return {"names": names, "expires": expires}
+    self_signed = bool(data.get("subject")) and data.get("subject") == data.get("issuer")
+    return {"names": names, "expires": expires, "self_signed": self_signed}
 
 
 def _covers(names: set[str], domain: str) -> bool:

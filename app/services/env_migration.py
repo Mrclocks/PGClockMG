@@ -995,7 +995,8 @@ def _find_ssl_pair_under_certs(cert: str = "", key: str = "", host: str = "") ->
         pair = certificates.find_pair(name.lower(), roots) if "." in name else None
         if pair:
             return pair
-    pairs = list(certificates.iter_pairs(roots))
+    # A self-signed one belongs to some inbound; browsers would reject the panel with it.
+    pairs = [p for p in certificates.iter_pairs(roots) if not certificates.cert_info(p[0])["self_signed"]]
     return max(pairs, key=lambda p: certificates.cert_info(p[0])["expires"], default=None)
 
 
@@ -1019,7 +1020,10 @@ def align_ssl_env_to_disk(text: str) -> str:
         return text
     for name, path, old in (("UVICORN_SSL_CERTFILE", pair[0], cert), ("UVICORN_SSL_KEYFILE", pair[1], key)):
         text = _set_env_var_simple(text, name, host_path_to_container_data(path) or old or str(path))
-    if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
+    # The panel refuses to start with a self-signed certificate that is declared public.
+    if certificates.cert_info(pair[0])["self_signed"]:
+        text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "private")
+    elif not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
         text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
     return text
 

@@ -121,3 +121,35 @@ def test_env_loses_ssl_when_the_key_is_wrong(data):
     base = "/var/lib/pasarguard/certs/a.com"
     out = align_ssl_env_to_disk(f'UVICORN_SSL_CERTFILE="{base}/fullchain.pem"\nUVICORN_SSL_KEYFILE="{base}/privkey.pem"\n')
     assert "UVICORN_SSL" not in out
+
+
+def _self_signed(folder, name):
+    import subprocess
+
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-subj", f"/CN={name}",
+                    "-keyout", str(folder / "privkey.pem"), "-out", str(folder / "fullchain.pem")],
+                   check=True, capture_output=True)
+
+
+def test_self_signed_inbound_certificate_never_becomes_the_panels(tmp_path, monkeypatch):
+    from app.services import env_migration as em
+
+    monkeypatch.setattr(em, "PASARGUARD_DATA", tmp_path)
+    _self_signed(tmp_path / "certs/inbound", "inbound")
+    assert "UVICORN_SSL_CERTFILE=" not in em.align_ssl_env_to_disk('UVICORN_PORT="8000"\n')
+    # The panel's own self-signed one stays, declared the way the panel accepts it.
+    own = "/var/lib/pasarguard/certs/inbound"
+    text = em.align_ssl_env_to_disk(
+        f'UVICORN_SSL_CERTFILE="{own}/fullchain.pem"\nUVICORN_SSL_KEYFILE="{own}/privkey.pem"\nUVICORN_SSL_CA_TYPE="public"\n')
+    assert em.read_env_var(text, "UVICORN_SSL_CA_TYPE") == "private"
+
+
+def test_crash_loop_on_certificate_is_not_a_running_upgrade():
+    from app.services.pasarguard_ops import _alembic_bootstrap_active
+
+    log = ("INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\n"
+           "Traceback (most recent call last):\n  in validate_cert_and_key\n"
+           "ValueError: The certificate is self-signed and not issued by a trusted CA.\n"
+           "INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\n")
+    assert not _alembic_bootstrap_active(log, started_at=0, now=5)

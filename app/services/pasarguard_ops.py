@@ -1187,7 +1187,11 @@ _ALEMBIC_BOOTSTRAP_WINDOW = 180.0
 
 def _alembic_hard_fail(output: str) -> bool:
     text = output or ""
-    return any(h in text for h in _ALEMBIC_HARD_FAIL_MARKERS)
+    if any(h in text for h in _ALEMBIC_HARD_FAIL_MARKERS):
+        return True
+    # Docker restarts a crashed panel, so "Context impl" keeps coming back: a settings
+    # error after it (a refused certificate, say) is a crash, not a running upgrade.
+    return "Traceback (most recent call last)" in text and is_panel_config_boot_failure(text)
 
 
 def _alembic_still_running(output: str) -> bool:
