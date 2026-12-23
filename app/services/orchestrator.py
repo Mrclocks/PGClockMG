@@ -13,12 +13,12 @@ from app.services.migrators.pasarguard_db import PasarguardDbMigrator
 from app.services.panel_job_lock import (
     PanelJobAlreadyRunning,
     acquire_panel_busy,
-    clear_incomplete_job_marker,
     ensure_panel_idle,
     release_panel_busy,
-    try_pre_restore_backup,
-    write_incomplete_job_marker,
 )
+
+from app.services.safe_run import run_with_rollback
+
 
 def _cleanup_job_workdirs(panel: str, job_id: str) -> None:
     """Remove source copies (DB + .env) left under BACKUP_DIR after a successful run.
@@ -111,22 +111,22 @@ async def start_migration(params: dict, on_log: Callable | None = None) -> Migra
     async def _run():
         try:
             job.status = "running"
-            job.set_progress(0, "Creating safety backup...")
-            job.log("Creating safety backup...")
-            # Best-effort safety backup off the event loop before any migration step.
-            safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
-            write_incomplete_job_marker(
-                kind="migrate",
-                job_id=job.job_id,
-                pre_restore_backup_id=(safety or {}).get("backup_id"),
-                pre_restore_path=(safety or {}).get("path"),
+            migrator_box: list = []
+
+            async def _attempt(stronger: bool) -> dict:
+                job.set_progress(1, "Starting migration...")
+                run_params = {**params, "stronger_heal": True, "skip_bad_user_rows": True} if stronger else dict(params)
+                if run_params.get("skip_bad_user_rows", True):
+                    job.log("Policy: skip broken user rows and continue (report at end)")
+                migrator = migrator_cls(job, run_params)
+                migrator_box[:] = [migrator]
+                return dict(await migrator.run(run_params) or {})
+
+            result = await run_with_rollback(
+                job, kind="migrate", attempt=_attempt,
+                allow_without_rollback=bool(params.get("allow_without_rollback")),
             )
-            job.set_progress(0, "Starting migration...")
-            if params.get("skip_bad_user_rows", True):
-                job.log("Policy: skip broken user rows and continue (report at end)")
-            migrator = migrator_cls(job, params)
-            result = await migrator.run(params)
-            result = dict(result or {})
+            migrator = migrator_box[0]
             warn = getattr(job, "panel_boot_warning", None) or (
                 (migrator.params or {}).get("_panel_boot_warning")
                 if getattr(migrator, "params", None)
@@ -141,8 +141,6 @@ async def start_migration(params: dict, on_log: Callable | None = None) -> Migra
                 )
             elif "panel_healthy" not in result:
                 result["panel_healthy"] = True
-            if safety:
-                result["pre_restore_backup"] = safety
             job.result = result
             job.status = "success"
             job.set_progress(100, "Migration completed successfully!")
@@ -162,9 +160,8 @@ async def start_migration(params: dict, on_log: Callable | None = None) -> Migra
             job.message = explain.get("fa") or explain.get("en") or str(e)
             job.log(f"Error: {explain.get('detail') or e}")
             job.log(traceback.format_exc())
-            job.result = {"error": str(e), "error_explain": explain}
+            job.result = {"error": str(e), "error_explain": explain, "rollback": getattr(job, "rollback", None)}
         finally:
-            clear_incomplete_job_marker(job_id=job.job_id)
             release_panel_busy(job_id=job.job_id)
 
     task = asyncio.create_task(_run())

@@ -30,7 +30,7 @@ def test_get_running_migration_job():
     print("OK: get_running_migration_job")
 
 
-def test_start_migration_rejects_second_job():
+def test_start_migration_rejects_second_job(unguarded_jobs):
     async def _run():
         class FakeMigrator:
             def __init__(self, job, params):
@@ -40,24 +40,14 @@ def test_start_migration_rejects_second_job():
                 await asyncio.sleep(0.05)
                 return {"ok": True}
 
-        async def _fast_safety(fn, *a, **k):
-            return None
-
         with patch.dict(
             "app.services.orchestrator.MIGRATORS",
             {"marzban": FakeMigrator},
             clear=False,
         ), patch(
-            "app.services.orchestrator.asyncio.to_thread",
-            side_effect=_fast_safety,
-        ), patch(
             "app.services.orchestrator.acquire_panel_busy",
         ), patch(
             "app.services.orchestrator.release_panel_busy",
-        ), patch(
-            "app.services.orchestrator.write_incomplete_job_marker",
-        ), patch(
-            "app.services.orchestrator.clear_incomplete_job_marker",
         ):
             job1 = await start_migration({"source_panel": "marzban"})
             try:
@@ -84,8 +74,5 @@ def test_start_migration_rejects_second_job():
 if __name__ == "__main__":
     setup_function()
     test_get_running_migration_job()
-    teardown_function()
-    setup_function()
-    test_start_migration_rejects_second_job()
     teardown_function()
     print("\nAll orchestrator concurrency tests passed.")

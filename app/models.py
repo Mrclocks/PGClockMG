@@ -61,6 +61,12 @@ class BackupCleanupRequest(BaseModel):
     rule_ids: List[str] = []
 
 
+class DatabaseSwitchRequest(BaseModel):
+    target_db: Literal["sqlite", "mysql", "mariadb", "postgresql", "timescaledb"]
+    confirmed: bool = False
+    admin_gui: bool = True
+
+
 class PasarguardRestoreRequest(BaseModel):
     upload_id: str
     force: bool = False
@@ -71,3 +77,5 @@ class PasarguardRestoreRequest(BaseModel):
     skip_bad_user_rows: bool = True
     # Retry path: force skip-bad + more aggressive usage-table shrink before alembic.
     stronger_heal: bool = False
+    # Operator accepted running without a way back (e.g. no disk space for a copy).
+    allow_without_rollback: bool = False

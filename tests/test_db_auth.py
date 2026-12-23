@@ -795,7 +795,7 @@ def test_mysql_probe_uses_argv_without_password_in_args():
 
             def __init__(self):
                 class Out:
-                    async def readline(self_inner):
+                    async def read(self_inner, _size=-1):
                         if not getattr(self_inner, "_sent", False):
                             self_inner._sent = True
                             return b"1\n"

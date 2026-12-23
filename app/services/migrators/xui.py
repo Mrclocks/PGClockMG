@@ -21,6 +21,7 @@ from app.config import PASARGUARD_DIR, PASARGUARD_DATA, PASARGUARD_ENV, TOOLS_DI
 from app.services.migrators.base import BaseMigrator
 from app.services.prerequisites import find_xui_db
 from app.services.pasarguard_ops import safe_start_pasarguard, normalize_target_db
+from app.services.sqlite_files import copy_sqlite
 from app.services.native_migration import run_cross_db_migration
 from app.services.env_migration import (
     env_points_to_db,
@@ -2219,7 +2220,7 @@ class XuiMigrator(BaseMigrator):
         PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
         self.job.set_progress(70, "جایگزینی دیتابیس PasarGuard (SQLite)...")
         self._backup_file(land_db, BACKUP_DIR)
-        shutil.copy2(output_db, land_db)
+        copy_sqlite(Path(output_db), land_db)
 
         self.job.set_progress(80, "تولید mapping لینک‌های اشتراک...")
         mapping_file = work_dir / "subscription_url_mapping.json"

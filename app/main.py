@@ -1,5 +1,6 @@
 """PG-Migrator FastAPI application."""
 
+import asyncio
 import re
 import shutil
 import socket
@@ -10,9 +11,9 @@ from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, WebSocket, WebSocketDisconnect, Form
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app.models import BackupCleanupRequest, MigrationRequest, PasarguardRestoreRequest
+from app.models import BackupCleanupRequest, DatabaseSwitchRequest, MigrationRequest, PasarguardRestoreRequest
 from app.panels import (
     PANELS, DATABASE_TYPES, SUBSCRIPTION_LABELS, PASARGUARD_INSTALL_DBS,
     PASARGUARD_INSTALL_COMMANDS, DOCS_INSTALL_URL, DOCS_NODE_URL, PANEL_GITHUB_URL,
@@ -51,7 +52,11 @@ APP_VERSION = "5.2.0"
 async def _lifespan(_app: FastAPI):
     # Create .access_token on boot so install/login recovery always has a file.
     ensure_token()
+    from app.services.safe_run import recover_on_start
+
+    recovery = asyncio.create_task(recover_on_start())
     yield
+    recovery.cancel()
 
 
 app = FastAPI(
@@ -251,7 +256,7 @@ async def api_info():
         },
         "convert_rules": {
             "sqlite_to_any": True,
-            "non_sqlite_to_sqlite": False,
+            "non_sqlite_to_sqlite": True,
             "cross_engine": True,
         },
     }
@@ -397,8 +402,44 @@ async def api_pasarguard_restore_status(job_id: str, since: int = -1):
         "progress": job.progress,
         "message": job.message,
         **_log_window(job, since, 2000),
-        "result": job.result,
+        "result": job.public_result(),
         "pending_choice": _public_choice(job),
+    }
+
+
+@app.get("/api/pasarguard/database")
+async def api_database_status():
+    from app.services.db_switch import switch_status
+
+    return await asyncio.to_thread(switch_status)
+
+
+@app.post("/api/pasarguard/database")
+async def api_database_switch(req: DatabaseSwitchRequest):
+    from app.services.db_switch import SwitchRefused, start_switch
+
+    if not req.confirmed:
+        raise HTTPException(400, "Confirm the change first")
+    try:
+        job = await start_switch(req.target_db, admin_gui=req.admin_gui)
+    except SwitchRefused as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except PanelJobAlreadyRunning as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"job_id": job.job_id, "status": job.status}
+
+
+@app.get("/api/pasarguard/database/{job_id}")
+async def api_database_job(job_id: str, since: int = -1):
+    from app.services.db_switch import get_switch_job
+
+    job = get_switch_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    return {
+        "job_id": job.job_id, "status": job.status, "progress": job.progress,
+        "message": job.message, **_log_window(job, since, 2000),
+        "result": job.public_result(), "pending_choice": None,
     }
 
 
@@ -732,7 +773,7 @@ async def api_migrate_status(job_id: str, since: int = -1):
         "progress": job.progress,
         "message": job.message,
         **_log_window(job, since, 2000),
-        "result": job.result,
+        "result": job.public_result(),
         "pending_choice": _public_choice(job),
     }
 
@@ -769,8 +810,6 @@ async def ws_migrate(websocket: WebSocket, job_id: str):
         await websocket.close(code=4004)
         return
 
-    import asyncio
-
     sent = 0
     try:
         while True:
@@ -782,14 +821,14 @@ async def ws_migrate(websocket: WebSocket, job_id: str):
                 "status": job.status,
                 "progress": job.progress,
                 "message": job.message,
-                "result": job.result,
+                "result": job.public_result(),
                 "pending_choice": _public_choice(job),
             })
             if job.status in ("success", "error"):
                 await websocket.send_json({
                     "type": "done",
                     "status": job.status,
-                    "result": job.result,
+                    "result": job.public_result(),
                 })
                 break
             await asyncio.sleep(1)

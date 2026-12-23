@@ -21,22 +21,23 @@ def test_can_convert_databases():
     assert can_convert_databases("timescaledb", "postgresql")
     assert can_convert_databases("mysql", "postgresql")
     assert can_convert_databases("timescaledb", "mysql")
-    assert not can_convert_databases("mysql", "sqlite")
-    assert not can_convert_databases("postgresql", "sqlite")
-    assert not can_convert_databases("timescaledb", "sqlite")
-    assert not can_convert_databases("mariadb", "sqlite")
+    assert can_convert_databases("mysql", "sqlite")
+    assert can_convert_databases("postgresql", "sqlite")
+    assert can_convert_databases("timescaledb", "sqlite")
+    assert can_convert_databases("mariadb", "sqlite")
+    assert not can_convert_databases("oracle", "mysql")
     print("OK: can_convert_databases matrix")
 
 
-def test_migration_strategy_blocks_to_sqlite():
+def test_migration_strategy_reaches_sqlite():
     from app.services.native_migration.cross_db import migration_strategy
 
     assert migration_strategy("sqlite", "mysql") == "two_phase"
     assert migration_strategy("mysql", "postgresql") == "two_phase"
-    assert migration_strategy("mysql", "sqlite") == "unsupported"
-    assert migration_strategy("timescaledb", "sqlite") == "unsupported"
+    assert migration_strategy("mysql", "sqlite") == "two_phase"
+    assert migration_strategy("timescaledb", "sqlite") == "two_phase"
     assert migration_strategy("mysql", "mysql") == "same_db"
-    print("OK: migration_strategy blocks *→sqlite")
+    print("OK: migration_strategy also reaches sqlite")
 
 
 def test_install_commands_present():
@@ -52,6 +53,6 @@ def test_install_commands_present():
 
 if __name__ == "__main__":
     test_can_convert_databases()
-    test_migration_strategy_blocks_to_sqlite()
+    test_migration_strategy_reaches_sqlite()
     test_install_commands_present()
     print("\nAll convert/install-guide tests passed.")

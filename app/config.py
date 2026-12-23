@@ -8,8 +8,8 @@ BACKUP_HOME = Path(
     or os.environ.get("PG_MIGRATOR_HOME")
     or BASE_DIR
 )
-PG_MIGRATOR_INSTALL_DIR = Path("/opt/pg-migrator")
-PG_BACKUP_INSTALL_DIR = Path("/opt/pg-backup")
+PG_MIGRATOR_INSTALL_DIR = Path(os.environ.get("PG_MIGRATOR_INSTALL_DIR") or "/opt/pg-migrator")
+PG_BACKUP_INSTALL_DIR = Path(os.environ.get("PG_BACKUP_INSTALL_DIR") or "/opt/pg-backup")
 UPLOAD_DIR = BASE_DIR / "uploads"
 BACKUP_DIR = BACKUP_HOME / "backups"
 LOG_DIR = BASE_DIR / "logs"
@@ -22,7 +22,7 @@ BACKUP_SECRET_FILE = BACKUP_PANEL_DIR / ".session_secret"
 BACKUP_SETUP_TOKEN_FILE = BACKUP_PANEL_DIR / ".setup_token"
 BACKUP_JOBS_DIR = BACKUP_PANEL_DIR / "jobs"
 
-PASARGUARD_DIR = Path("/opt/pasarguard")
+PASARGUARD_DIR = Path(os.environ.get("PASARGUARD_DIR") or "/opt/pasarguard")
 PASARGUARD_ENV = PASARGUARD_DIR / ".env"
 PASARGUARD_DATA = Path("/var/lib/pasarguard")
 

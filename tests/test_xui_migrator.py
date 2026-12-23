@@ -990,7 +990,7 @@ def test_run_cmd_shell_string_uses_subprocess_shell():
             proc = FakeProc()
 
             class Out:
-                async def readline(self):
+                async def read(self, _size=-1):
                     return b""
 
             proc.stdout = Out()

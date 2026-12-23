@@ -166,7 +166,9 @@ def test_existing_restore_contract_unchanged(client):
         "disable_nodes_after_restore",
         "skip_bad_user_rows",
         "stronger_heal",
+        "allow_without_rollback",
     }, fields
+    assert PasarguardRestoreRequest.model_fields["allow_without_rollback"].default is False
     assert PasarguardRestoreRequest.model_fields["skip_bad_user_rows"].default is True
     assert PasarguardRestoreRequest.model_fields["stronger_heal"].default is False
     print("OK: restore request contract includes skip_bad_user_rows default True")

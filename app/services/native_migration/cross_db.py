@@ -5,7 +5,7 @@ Never bootstraps alembic to a source revision (that path was the main failure mo
 
 from __future__ import annotations
 
-import shutil
+import re
 from pathlib import Path
 
 from app.config import PASARGUARD_DIR, PASARGUARD_DATA, PASARGUARD_ENV, BACKUP_DIR
@@ -23,6 +23,8 @@ from app.services.pasarguard_ops import (
     read_sqlite_alembic_version,
 )
 from app.services.native_migration.sql_staging import import_sql_dump_to_live_db
+from app.services.native_migration.model_copy import ExactCopyFailed, exact_copy, report_for_ui
+from app.services.sqlite_files import copy_sqlite, remove_sqlite
 from app.services.native_migration.universal_copy import copy_database_universal
 from app.services.native_migration.source_version import (
     normalize_alembic_revision,
@@ -40,9 +42,6 @@ def migration_strategy(source_db: str, target_db: str) -> str:
     if source_db == target_db:
         return "same_db"
     if source_db not in SUPPORTED_ENGINES or target_db not in SUPPORTED_ENGINES:
-        return "unsupported"
-    # Never convert non-SQLite → SQLite (destination must already be a server DB)
-    if target_db == "sqlite" and source_db != "sqlite":
         return "unsupported"
     return "two_phase"
 
@@ -94,82 +93,6 @@ async def _flush_pg_type_caches(migrator, target_db: str) -> None:
         await _wait_db_service(migrator, target_db, service)
 
 
-async def _snapshot_target_before_wipe(migrator, target_db: str) -> Path | None:
-    """Logical dump of live target before Phase2 DROP — enables rollback on failure."""
-    import asyncio
-    from datetime import datetime, timezone
-
-    if target_db == "sqlite":
-        return None
-    conn = get_target_connection(migrator.params)
-    service = resolve_db_service(target_db)
-    if not service:
-        return None
-    user = conn.get("user") or (
-        "postgres" if target_db in ("postgresql", "timescaledb") else "root"
-    )
-    pwd = conn.get("password") or ""
-    db = conn.get("database") or "pasarguard"
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    job_id = getattr(getattr(migrator, "job", None), "job_id", "job") or "job"
-    out_path = BACKUP_DIR / f"phase2-prewipe-{job_id}-{stamp}.sql"
-    cwd = str(PASARGUARD_DIR)
-    try:
-        if target_db in ("postgresql", "timescaledb"):
-            safe_db = "".join(c for c in db if c.isalnum() or c in "_-")
-            if safe_db != db or safe_db.startswith("-"):
-                return None
-            cmd = [
-                "docker", "compose", "exec", "-T",
-                "-e", f"PGPASSWORD={pwd}",
-                service, "pg_dump", "-U", user, "-d", safe_db,
-                "--no-owner", "--no-acl",
-            ]
-        else:
-            from app.services.pasarguard_ops import mysql_client_bins
-
-            safe_db = "".join(c for c in db if c.isalnum() or c in "_-")
-            if safe_db != db or safe_db.startswith("-"):
-                return None
-            bins = mysql_client_bins(target_db, service)
-            dump_bin = "mysqldump"
-            for b in bins:
-                if "dump" in b:
-                    dump_bin = b
-                    break
-            else:
-                dump_bin = "mysqldump" if target_db == "mysql" else "mariadb-dump"
-            cmd = [
-                "docker", "compose", "exec", "-T",
-                "-e", f"MYSQL_PWD={pwd}",
-                service, dump_bin, "-u", user, "--single-transaction",
-                "--routines", "--triggers", safe_db,
-            ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await proc.communicate()
-        if proc.returncode != 0 or not out_b or len(out_b) < 64:
-            migrator.job.log(
-                "Phase2 pre-wipe snapshot skipped/failed: "
-                + ((err_b or out_b or b"")[-300:]).decode("utf-8", errors="ignore")
-            )
-            return None
-        out_path.write_bytes(out_b)
-        migrator.job.log(
-            f"Phase2 pre-wipe snapshot saved ({len(out_b)} bytes) → {out_path}"
-        )
-        migrator._phase2_prewipe_snapshot = str(out_path)
-        return out_path
-    except Exception as exc:
-        migrator.job.log(f"Phase2 pre-wipe snapshot note: {exc}")
-        return None
-
-
 async def _reset_target_schema(migrator, target_db: str) -> None:
     """Wipe target so alembic upgrade head creates a clean head schema.
 
@@ -184,8 +107,8 @@ async def _reset_target_schema(migrator, target_db: str) -> None:
         if path.exists():
             BACKUP_DIR.mkdir(parents=True, exist_ok=True)
             side = BACKUP_DIR / "phase2-intermediate.sqlite3"
-            shutil.copy2(path, side)
-            path.unlink()
+            copy_sqlite(path, side)
+            remove_sqlite(path)
             migrator.job.log(f"Moved intermediate SQLite aside → {side}")
             migrator._phase2_sqlite_intermediate = str(side)
         return
@@ -203,8 +126,6 @@ async def _reset_target_schema(migrator, target_db: str) -> None:
     pwd = conn.get("password") or ""
     db = conn.get("database") or "pasarguard"
     cwd = str(PASARGUARD_DIR)
-    # Snapshot live target BEFORE irreversible DROP — rollback path on Phase2 fail.
-    await _snapshot_target_before_wipe(migrator, target_db)
     migrator.job.log(f"Resetting target schema on {service}/{db}...")
 
     last_out = ""
@@ -328,9 +249,9 @@ async def _phase1_land_intermediate(
         PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
         if dest.exists() and dest.resolve() != path.resolve():
             BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dest, BACKUP_DIR / "pre-phase1-db.sqlite3")
+            copy_sqlite(dest, BACKUP_DIR / "pre-phase1-db.sqlite3")
         if dest.resolve() != path.resolve():
-            shutil.copy2(path, dest)
+            copy_sqlite(path, dest)
         migrator.job.log(f"Phase1: intermediate SQLite at {dest}")
         sqlite_conn = {"sqlite_path": str(dest), "_allow_live_alembic_heal": True}
         if skip_alembic:
@@ -380,6 +301,8 @@ async def _phase1_land_intermediate(
 
 async def _prepare_target_for_migration(migrator, target_db: str) -> None:
     """Ensure target DB is up, credentials verified, and role passwords aligned."""
+    if target_db == "sqlite":
+        return  # a file: no container to start, no password to verify
     from app.services.db_auth import (
         ensure_target_auth_ready,
         migration_params_from_connection,
@@ -579,6 +502,18 @@ async def _panel_boot_upgrade_intermediate(
         PASARGUARD_ENV.write_text(backup_env, encoding="utf-8")
 
 
+async def _exact_copy_healing(migrator, source_url: str) -> dict:
+    """Exact copy; when single rows are rejected, repeat it leaving out (and naming) them."""
+    target_url = build_local_alembic_url(migrator.params)
+    try:
+        return await exact_copy(migrator, source_url, target_url)
+    except ExactCopyFailed as exc:
+        if not re.match(r"(Integrity|Data|Statement)Error", str(exc)):
+            raise
+        migrator.job.log(f"Some rows were rejected ({exc}) — repairing them and copying again")
+        return await exact_copy(migrator, source_url, target_url, drop_bad_rows=True)
+
+
 async def run_two_phase_migration(
     migrator,
     source_path: str,
@@ -630,6 +565,10 @@ async def run_two_phase_migration(
                 migrator, inter_db, inter_path, staging_conn,
             )
 
+        exact_source = (
+            build_sqlite_alembic_url(Path(inter_path)) if inter_db == "sqlite"
+            else build_alembic_url_from_conn(inter_db, staging_conn or get_source_connection(migrator.params))
+        )
         if inter_db == target_db and target_db == "sqlite":
             migrator.job.log("Phase1 complete — target is SQLite intermediate; skip Phase2")
             return {"users": -1, "admins": -1}  # counts unknown; same-file path
@@ -676,63 +615,58 @@ async def run_two_phase_migration(
         # Phase 2 — empty target at head, then copy head→head
         migrator.job.set_progress(min(94, base + 8), f"Phase 2: create {target_db} schema at head...")
         await _prepare_target_for_migration(migrator, target_db)
-        try:
-            await _reset_target_schema(migrator, target_db)
-            if target_db in ("postgresql", "timescaledb"):
-                from app.services.db_auth import sync_postgres_roles_to_app_password
+        await _reset_target_schema(migrator, target_db)
+        if target_db in ("postgresql", "timescaledb"):
+            from app.services.db_auth import sync_postgres_roles_to_app_password
 
-                await sync_postgres_roles_to_app_password(
-                    migrator, target_db, get_target_connection(migrator.params),
-                )
-            elif target_db in ("mysql", "mariadb"):
-                from app.services.db_auth import sync_mysql_roles_to_password
-
-                await sync_mysql_roles_to_password(
-                    migrator,
-                    target_db,
-                    get_target_connection(migrator.params),
-                )
-            await run_alembic_upgrade_head(
-                migrator,
-                url_override=build_local_alembic_url(migrator.params),
-                heal_db=target_db,
+            await sync_postgres_roles_to_app_password(
+                migrator, target_db, get_target_connection(migrator.params),
             )
+        elif target_db in ("mysql", "mariadb"):
+            from app.services.db_auth import sync_mysql_roles_to_password
 
-            migrator.job.set_progress(min(97, base + 12), f"Phase 2: copy {inter_db} → {target_db}...")
-            stats = await copy_database_universal(
+            await sync_mysql_roles_to_password(
                 migrator,
-                inter_path,
-                inter_db,
                 target_db,
-                "head",
-                staging_conn=staging_conn,
-                fail_hard=True,
-                stamp_alembic=False,
+                get_target_connection(migrator.params),
             )
-            # Pin alembic_version to head so panel does not re-run old migrations over data
-            try:
-                from app.services.pasarguard_ops import get_alembic_head_revision, set_target_alembic_version
+        await run_alembic_upgrade_head(
+            migrator,
+            url_override=build_local_alembic_url(migrator.params),
+            heal_db=target_db,
+        )
 
-                head = await get_alembic_head_revision(migrator)
-                if not head:
-                    raise RuntimeError("Could not resolve alembic head revision after data copy")
-                if not await set_target_alembic_version(migrator, target_db, head):
-                    raise RuntimeError(
-                        f"Failed to pin alembic_version to head ({head}) after data copy"
-                    )
-                migrator.job.log(f"Pinned alembic_version to head ({head}) after data copy")
-            except Exception as e:
+        migrator.job.set_progress(min(97, base + 12), f"Phase 2: copy {inter_db} → {target_db}...")
+        try:
+            report = await _exact_copy_healing(migrator, exact_source)
+            stats = report["stats"]
+            migrator.copy_report = report_for_ui(report)
+        except ExactCopyFailed as exact_err:
+            if target_db == "sqlite":
+                raise
+            # The exact copy is one transaction, so the target is still empty.
+            migrator.job.log(f"Exact copy not possible ({exact_err}) — using the tolerant copier")
+            stats = await copy_database_universal(
+                migrator, inter_path, inter_db, target_db, "head",
+                staging_conn=staging_conn, fail_hard=True, stamp_alembic=False,
+            )
+        # Pin alembic_version to head so panel does not re-run old migrations over data
+        try:
+            from app.services.pasarguard_ops import get_alembic_head_revision, set_target_alembic_version
+
+            head = await get_alembic_head_revision(migrator)
+            if not head:
+                raise RuntimeError("Could not resolve alembic head revision after data copy")
+            if not await set_target_alembic_version(migrator, target_db, head):
                 raise RuntimeError(
-                    f"Alembic pin after convert failed — aborting to avoid panel re-migrating "
-                    f"over copied data: {e}"
-                ) from e
+                    f"Failed to pin alembic_version to head ({head}) after data copy"
+                )
+            migrator.job.log(f"Pinned alembic_version to head ({head}) after data copy")
         except Exception as e:
-            snap = getattr(migrator, "_phase2_prewipe_snapshot", None)
-            if snap:
-                raise RuntimeError(
-                    f"{e}\n\nPre-wipe snapshot available for manual recovery: {snap}"
-                ) from e
-            raise
+            raise RuntimeError(
+                f"Alembic pin after convert failed — aborting to avoid panel re-migrating "
+                f"over copied data: {e}"
+            ) from e
         migrator.job.log(
             f"Two-phase done: users={stats.get('users', 0)} admins={stats.get('admins', 0)} "
             f"hosts={stats.get('hosts', 0)} groups={stats.get('groups', 0)} nodes={stats.get('nodes', 0)}"

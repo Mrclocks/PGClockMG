@@ -79,7 +79,7 @@ SSH_TUNNEL_CMD = "ssh -L 8000:localhost:8000 user@serverip"
 
 
 def can_convert_databases(source_db: str | None, target_db: str | None) -> bool:
-    """sqlite → any; never non-sqlite → sqlite; other engines convert to each other."""
+    """Every supported engine converts to every other one."""
     if not source_db or not target_db:
         return False
     if source_db == target_db:
@@ -87,8 +87,6 @@ def can_convert_databases(source_db: str | None, target_db: str | None) -> bool:
     soft = {source_db, target_db}
     if soft <= {"mysql", "mariadb"} or soft <= {"postgresql", "timescaledb"}:
         return True
-    if target_db == "sqlite" and source_db != "sqlite":
-        return False
     engines = {"sqlite", "mysql", "mariadb", "postgresql", "timescaledb"}
     if source_db not in engines or target_db not in engines:
         return False

@@ -18,6 +18,7 @@ from typing import Callable
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA, UPLOAD_DIR, WORK_DIR
 from app.services.archive_guard import safe_extract as _guarded_zip_extract, safe_upload_name
+from app.services.command import run_command
 from app.services.env_migration import (
     detect_db_type_from_env,
     env_points_to_db,
@@ -29,6 +30,8 @@ from app.services.env_migration import (
 )
 from app.services.migrators.base import MigrationJob
 from app.services.pg_access import get_panel_access_info
+from app.services.safe_run import run_with_rollback
+from app.services.sqlite_files import copy_sqlite
 from app.services.prerequisites import is_pasarguard_installed, get_pasarguard_db_type
 from app.services.upload import get_upload_path
 
@@ -2429,11 +2432,8 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
 async def start_pasarguard_restore(params: dict) -> MigrationJob:
     from app.services.panel_job_lock import (
         acquire_panel_busy,
-        clear_incomplete_job_marker,
         ensure_panel_idle,
         release_panel_busy,
-        try_pre_restore_backup,
-        write_incomplete_job_marker,
     )
 
     if not is_pasarguard_installed():
@@ -2477,18 +2477,7 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
     async def _guarded_restore() -> None:
         try:
             job.status = "running"
-            job.set_progress(0, "Creating safety backup...")
-            job.log("Creating safety backup...")
-            # Best-effort safety backup off the event loop — never aborts restore on failure.
-            safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
-            run_params = {**params, "_pre_restore_backup": safety} if safety else params
-            write_incomplete_job_marker(
-                kind="restore",
-                job_id=job.job_id,
-                pre_restore_backup_id=(safety or {}).get("backup_id"),
-                pre_restore_path=(safety or {}).get("path"),
-            )
-            await _run_restore(job, run_params, analysis)
+            await _run_restore(job, params, analysis)
         except Exception as exc:
             if job.status not in ("success", "error"):
                 job.status = "error"
@@ -2496,7 +2485,6 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
                 job.log(f"ERROR: {exc}")
                 job.result = {"error": str(exc)}
         finally:
-            clear_incomplete_job_marker(job_id=job.job_id)
             release_panel_busy(job_id=job.job_id)
 
     task = asyncio.create_task(_guarded_restore())
@@ -2508,11 +2496,14 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
 async def _run_restore(job: MigrationJob, params: dict, analysis: dict) -> None:
     job.status = "running"
     try:
-        result = await _restore_backup(job, params, analysis)
-        result = dict(result or {})
-        if params.get("_pre_restore_backup"):
-            result["pre_restore_backup"] = params["_pre_restore_backup"]
-        job.result = result
+        async def _attempt(stronger: bool) -> dict:
+            run_params = {**params, "stronger_heal": True, "skip_bad_user_rows": True} if stronger else dict(params)
+            return await _restore_backup(job, run_params, dict(analysis))
+
+        job.result = await run_with_rollback(
+            job, kind="restore", attempt=_attempt,
+            allow_without_rollback=bool(params.get("allow_without_rollback")),
+        )
         job.status = "success"
         job.set_progress(100, "Restore completed")
     except Exception as e:
@@ -2527,7 +2518,10 @@ async def _run_restore(job: MigrationJob, params: dict, analysis: dict) -> None:
         job.message = explain.get("fa") or explain.get("en") or str(e)
         job.log(f"ERROR: {explain.get('detail') or e}")
         job.log(traceback.format_exc())
-        job.result = {"error": str(e), "error_explain": explain}
+        job.result = {
+            "error": str(e), "error_explain": explain,
+            "rollback": getattr(job, "rollback", None),
+        }
 
 
 # Large mysqldump / pg_dump imports can run for hours on busy panels.
@@ -2595,88 +2589,20 @@ async def _run(
     *,
     quiet: bool = False,
 ) -> tuple[bool, str]:
-    """Run argv; stream logs; kill process group on timeout (never leave orphans)."""
-    import os
-    import signal
-
-    if not quiet:
-        job.log(f"$ {' '.join(cmd)}")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except FileNotFoundError:
-        return False, "command not found"
-
-    output_lines: list[str] = []
-
-    async def _drain() -> None:
-        if proc.stdout is None:
+    """Run argv for a job; long alembic revisions also move the progress text."""
+    def on_line(text: str) -> None:
+        low = text.lower()
+        if quiet or not ("running upgrade" in low or "running stamp" in low):
             return
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").rstrip()
-            output_lines.append(text)
-            if not quiet and text.strip():
-                job.log(text)
-                # Heartbeat progress while a long alembic revision runs (no new %).
-                if "running upgrade" in text.lower() or "running stamp" in text.lower():
-                    try:
-                        short = text.strip()
-                        if len(short) > 120:
-                            short = short[:117] + "…"
-                        job.set_progress(
-                            max(getattr(job, "progress", 0) or 0, 93),
-                            short,
-                        )
-                    except Exception:
-                        pass
+        short = text.strip()
+        job.set_progress(
+            max(getattr(job, "progress", 0) or 0, 93),
+            short if len(short) <= 120 else short[:117] + "…",
+        )
 
-    def _kill_tree() -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-
-    try:
-        await asyncio.wait_for(_drain(), timeout=timeout)
-    except (TimeoutError, asyncio.TimeoutError):
-        _kill_tree()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except Exception:
-            pass
-        if not quiet:
-            job.log(f"command timed out after {timeout}s — killed")
-        # Keep streamed lines so callers can tell connect-hang vs mid-DDL kill.
-        body = "\n".join(output_lines).rstrip()
-        if body:
-            return False, body + f"\ncommand timed out after {timeout}s — killed"
-        return False, "Timeout"
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=5)
-    except (TimeoutError, asyncio.TimeoutError):
-        _kill_tree()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3)
-        except Exception:
-            pass
-        if not quiet:
-            job.log("command hung after stdout closed — killed")
-        body = "\n".join(output_lines).rstrip()
-        if body:
-            return False, body + "\ncommand hung after stdout closed — killed"
-        return False, "Timeout"
-    return proc.returncode == 0, "\n".join(output_lines)
+    return await run_command(
+        cmd, log=job.log, cwd=cwd, timeout=timeout, quiet=quiet, on_line=on_line,
+    )
 
 
 class _RestoreMini:
@@ -6863,9 +6789,7 @@ async def _restore_sqlite(job: MigrationJob, root: Path) -> None:
         raise RuntimeError("SQLite database not found in backup")
     PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
     dest = PASARGUARD_DATA / "db.sqlite3"
-    if dest.exists():
-        shutil.copy2(dest, dest.with_suffix(".sqlite3.bak-before-restore"))
-    shutil.copy2(src, dest)
+    copy_sqlite(src, dest)
     job.log(f"SQLite restored from {src.name} → {dest}")
 
 

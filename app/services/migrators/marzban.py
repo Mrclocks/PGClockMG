@@ -37,6 +37,7 @@ from app.services.pasarguard_ops import (
 from app.services.backup_analyzer import resolve_extract_root, find_file_in_upload
 from app.services.pg_restore import soft_db_family
 from app.services.pg_access import get_panel_access_info
+from app.services.sqlite_files import copy_sqlite
 from app.services.marzban_inbound_certs import relocate_inbound_certs_in_xray_config
 from app.services.marzban_core_sync import (
     assert_server_core_matches_xray,
@@ -118,7 +119,7 @@ class MarzbanMigrator(BaseMigrator):
             if not src.exists():
                 raise RuntimeError("Marzban db.sqlite3 not found at /var/lib/marzban/")
             source_sqlite = work_dir / "db.sqlite3"
-            shutil.copy2(src, source_sqlite)
+            copy_sqlite(Path(src), source_sqlite)
             extra_data_dir = MARZBAN_DATA
             self.job.log(f"Using live Marzban database: {src}")
             await self._apply_live_marzban_env(target_db)
@@ -137,7 +138,7 @@ class MarzbanMigrator(BaseMigrator):
                 source_db = "sqlite"
                 self.params["source_db"] = "sqlite"
                 source_sqlite = work_dir / "db.sqlite3"
-                shutil.copy2(fallback, source_sqlite)
+                copy_sqlite(Path(fallback), source_sqlite)
                 self._record_sqlite_expected(source_sqlite)
             # Same as live SQLite: copy certs/xray_config and merge .env so panel
             # alembic can seed core_configs/inbounds (previously left extra_data_dir=None).
@@ -207,7 +208,7 @@ class MarzbanMigrator(BaseMigrator):
         PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             self._backup_file(dest, BACKUP_DIR)
-        shutil.copy2(source_sqlite, dest)
+        copy_sqlite(source_sqlite, dest)
         self.job.log(f"Imported Marzban SQLite → {dest}")
         if extra_data_dir:
             await self._copy_marzban_assets(extra_data_dir)
@@ -348,7 +349,7 @@ class MarzbanMigrator(BaseMigrator):
         dest = PASARGUARD_DATA / "db.sqlite3"
         PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
         if Path(sqlite_path).resolve() != dest.resolve():
-            shutil.copy2(sqlite_path, dest)
+            copy_sqlite(Path(sqlite_path), dest)
 
         # Keep a side copy of the upgraded PasarGuard SQLite before convert.
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1112,7 +1113,7 @@ class MarzbanMigrator(BaseMigrator):
         if source_sqlite and source_sqlite.parent != work_dir:
             dest = work_dir / source_sqlite.name
             if not dest.exists():
-                shutil.copy2(source_sqlite, dest)
+                copy_sqlite(source_sqlite, dest)
             source_sqlite = dest
         else:
             source_sqlite = None

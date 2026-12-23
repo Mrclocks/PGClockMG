@@ -375,66 +375,7 @@ def test_high11_hiddify_find_user_by_uuid_no_full_scan_and_no_duplicates():
 # inside background task before any migration step, with busy lock held.
 # ---------------------------------------------------------------------------
 
-def test_high26_start_migration_nonblocking_and_ordered(monkeypatch):
-    import asyncio
-    import time
-    from unittest.mock import patch
-    from app.services import orchestrator as orch
-
-    events = []
-    backup_release = None
-
-    async def _run():
-        nonlocal backup_release
-        orch._active_jobs.clear()
-        backup_started = asyncio.Event()
-        backup_release = asyncio.Event()
-
-        class FakeMigrator:
-            def __init__(self, job, params):
-                self.job = job
-                self.params = params
-
-            async def run(self, params):
-                events.append("migrator_run")
-                return {"ok": True}
-
-        async def fake_to_thread(fn, *a, **k):
-            if fn is orch.try_pre_restore_backup:
-                events.append("safety_start")
-                backup_started.set()
-                await backup_release.wait()
-                events.append("safety_end")
-                return {"backup_id": "pre1", "path": "/tmp/pre1.zip"}
-            return None
-
-        with patch.dict(orch.MIGRATORS, {"marzban": FakeMigrator}, clear=False), \
-             patch.object(orch.asyncio, "to_thread", side_effect=fake_to_thread), \
-             patch.object(orch, "acquire_panel_busy", side_effect=lambda **k: events.append("acquire_busy")), \
-             patch.object(orch, "release_panel_busy", side_effect=lambda **k: events.append("release_busy")), \
-             patch.object(orch, "write_incomplete_job_marker", side_effect=lambda **k: events.append("write_marker")), \
-             patch.object(orch, "clear_incomplete_job_marker", side_effect=lambda **k: events.append("clear_marker")):
-            # start_migration must return immediately without blocking on backup_release!
-            job = await asyncio.wait_for(
-                orch.start_migration({"source_panel": "marzban"}),
-                timeout=0.5,
-            )
-            assert job.job_id in orch._active_jobs
-            assert "acquire_busy" in events
-            await asyncio.wait_for(backup_started.wait(), timeout=1.0)
-            assert "migrator_run" not in events
-            backup_release.set()
-            for _ in range(50):
-                if job.status in ("success", "error"):
-                    break
-                await asyncio.sleep(0.02)
-            assert job.status == "success"
-            assert events.index("acquire_busy") < events.index("safety_start")
-            assert events.index("safety_end") < events.index("migrator_run")
-            assert events.index("migrator_run") < events.index("release_busy")
-            orch._active_jobs.clear()
-
-    asyncio.run(_run())
+# Covered by tests/test_safe_run.py (order, event loop, rollback).
 
 
 # ---------------------------------------------------------------------------

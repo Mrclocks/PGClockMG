@@ -22,7 +22,7 @@ from app.config import (
 )
 from app.services.migrators.base import MigrationJob
 
-JobKind = Literal["migrate", "restore"]
+JobKind = Literal["migrate", "restore", "change_db"]
 
 PANEL_BUSY_FILE = BACKUP_HOME / ".panel_busy"
 INCOMPLETE_JOB_FILE = BACKUP_HOME / ".panel_job_incomplete"
@@ -65,12 +65,22 @@ def get_running_panel_job() -> RunningPanelJob | None:
     from app.services.orchestrator import get_running_migration_job
     from app.services.pg_restore import get_running_restore_job
 
+    from app.services.safe_run import get_running_recovery_job
+
+    recovery = get_running_recovery_job()
+    if recovery:
+        return RunningPanelJob(kind="restore", job=recovery)
     mig = get_running_migration_job()
     if mig:
         return RunningPanelJob(kind="migrate", job=mig)
     rest = get_running_restore_job()
     if rest:
         return RunningPanelJob(kind="restore", job=rest)
+    from app.services.db_switch import get_running_switch_job
+
+    switch = get_running_switch_job()
+    if switch:
+        return RunningPanelJob(kind="change_db", job=switch)
     return None
 
 
@@ -186,6 +196,7 @@ def write_incomplete_job_marker(
     job_id: str,
     pre_restore_backup_id: str | None = None,
     pre_restore_path: str | None = None,
+    rollback: bool = False,
 ) -> None:
     payload = {
         "kind": kind,
@@ -193,6 +204,7 @@ def write_incomplete_job_marker(
         "started_at": time.time(),
         "pre_restore_backup_id": pre_restore_backup_id,
         "pre_restore_path": pre_restore_path,
+        "rollback": rollback,
         "message": "Last panel operation did not finish cleanly.",
     }
     _write_json_file(INCOMPLETE_JOB_FILE, payload)
@@ -215,10 +227,14 @@ def read_incomplete_job_marker() -> dict[str, Any] | None:
 
 def incomplete_operation_status() -> dict[str, Any] | None:
     """Shape suitable for /api/info — None when no leftover marker."""
+    from app.services.safe_run import get_running_recovery_job
+
     info = read_incomplete_job_marker()
     if not info:
         return None
     return {
+        "recovering": bool(get_running_recovery_job()),
+        "rollback": bool(info.get("rollback")),
         "kind": info.get("kind"),
         "job_id": info.get("job_id"),
         "started_at": info.get("started_at"),

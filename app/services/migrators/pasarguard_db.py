@@ -10,6 +10,7 @@ from app.services.env_migration import (
     env_points_to_db,
     transform_pasarguard_env_for_target,
 )
+from app.services.sqlite_files import copy_sqlite
 from app.services.native_migration import run_cross_db_migration
 from app.services.pasarguard_ops import safe_start_pasarguard, docker_compose_up, resolve_db_service
 
@@ -51,7 +52,7 @@ class PasarguardDbMigrator(BaseMigrator):
             self.job.set_progress(40, "Replacing SQLite database...")
             dest = PASARGUARD_DATA / "db.sqlite3"
             PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, dest)
+            copy_sqlite(Path(source_path), dest)
         elif source_db == target_db:
             # Native same-engine refresh (stage → wipe → copy). Avoids external
             # TOOLS_DIR/db-migrations which drifted from wizard heals.

@@ -214,6 +214,7 @@ async def ensure_nats_ready(
 async def wait_for_panel_boot(job: MigrationJob, timeout: int = 120) -> bool:
     """Wait until panel logs show startup markers (multi-worker needs stricter markers)."""
     from app.services.pasarguard_ops import _panel_startup_markers_for_stack
+    from app.services.rollback_point import panel_http_healthy
 
     panel = panel_compose_service()
     info = detect_multiworker_stack()
@@ -231,7 +232,7 @@ async def wait_for_panel_boot(job: MigrationJob, timeout: int = 120) -> bool:
             quiet=True,
         )
         text = logs or ""
-        if any(marker in text for marker in markers):
+        if any(marker in text for marker in markers) or await asyncio.to_thread(panel_http_healthy):
             job.log("Panel application startup detected")
             return True
         if waited == 0:

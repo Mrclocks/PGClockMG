@@ -47,14 +47,14 @@ TABLE_ORDER = [
     "temp_keys",
     "node_usage_reset_logs",
     "user_subscription_updates",
+    "admin_usage_logs",
+    "user_usage_logs",
+    "node_stats",
 ]
 
 SKIP_TABLES = {
     "alembic_version",
     "passkey_challenges",  # short-lived login challenges — nothing worth carrying over
-    "admin_usage_logs",
-    "user_usage_logs",
-    "node_stats",
     "proxies",
     "tls",
 }
