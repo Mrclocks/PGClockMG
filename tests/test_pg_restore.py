@@ -1617,7 +1617,8 @@ def test_analyze_reads_pgclockmg_manifest():
             )
             zf.writestr(
                 "db_backup.sql",
-                "--\n-- PostgreSQL database dump\n--\nCREATE TABLE users(id int);\nINSERT INTO users VALUES (1);\n" * 3,
+                "--\n-- PostgreSQL database dump\n--\nCREATE TABLE users(id int);\nINSERT INTO users VALUES (1);\n" * 3
+                + "--\n-- PostgreSQL database dump complete\n--\n",
             )
             zf.writestr(
                 "pgclockmg-manifest.json",
@@ -1789,6 +1790,7 @@ MYSQL_PANEL_DUMP = (
     ") ENGINE=InnoDB;\n"
     "INSERT INTO `users` VALUES (1,'alice');\n"
     "CREATE TABLE `hosts` (`id` int) ENGINE=InnoDB;\n"
+    "-- Dump completed on 2026-01-01  0:00:00\n"
 )
 
 

@@ -19,6 +19,7 @@ from typing import Callable
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA, UPLOAD_DIR, WORK_DIR
 from app.services.archive_guard import safe_upload_name
 from app.services.command import run_command
+from app.services.detect_upload import CUT_OFF, dump_cut_off
 from app.services.env_migration import (
     detect_db_type_from_env,
     env_points_to_db,
@@ -2301,6 +2302,9 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
                 "fa": "PasarGuard روی این سرور نصب نیست",
                 "ru": "PasarGuard не установлен",
             })
+        if artifacts.get("dump_path") and dump_cut_off(Path(artifacts["dump_path"])):
+            ok = False
+            warnings.append(CUT_OFF)
         experimental_db_change = False
         convert_blocked = False
         if db_type and installed_db and db_type != installed_db:

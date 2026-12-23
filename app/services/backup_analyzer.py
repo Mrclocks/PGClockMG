@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from app.services.archive_guard import resolve_within
-from app.services.detect_upload import identify_folder
+from app.services.detect_upload import CUT_OFF, dump_cut_off, identify_folder
 from app.services.env_migration import (
     transform_marzban_env,
     detect_db_type_from_env,
@@ -290,6 +290,11 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
     else:
         backup_ok = bool(paths["sqlite"] or paths["sql"] )
 
+    used = Path(database["path"]) if database else Path(paths["sql"]) if paths["sql"] else None
+    if used and backup_ok and detected_source_db != "sqlite" and dump_cut_off(used):
+        backup_ok = False
+        missing.append(CUT_OFF)
+
     warnings: list[dict] = []
     if panel_hint == "marzban" and backup_ok and not paths["env"]:
         warnings.append(_msg(
@@ -353,6 +358,8 @@ def _detect_panel(inventory: list[dict], paths: dict) -> str | None:
         return "3x-ui"
     if any("hiddify" in item["path"].lower() for item in inventory):
         return "hiddify"
+    if any("lib/pasarguard/" in item["path"].lower() for item in inventory):
+        return "pasarguard"
     return "marzban" if paths.get("sqlite") or paths.get("sql") else None
 
 

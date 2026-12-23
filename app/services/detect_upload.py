@@ -17,8 +17,34 @@ _CREATE = re.compile(
 )
 _COLUMN = re.compile(r'^\s*["`]?(\w+)["`]?\s+\w')
 _ROWS = re.compile(r'^(?:COPY|INSERT INTO) (?:["`]?\w+["`]?\.)?["`]?(\w+)["`]?', re.I)
+_DUMP_HEAD = re.compile(rb"^-- (?:MySQL dump |MariaDB dump |PostgreSQL database (?:cluster )?dump\r?$)", re.M)
+_DUMP_END = re.compile(rb"^-- (?:Dump completed|PostgreSQL database (?:cluster )?dump complete)", re.M)
+CUT_OFF = {
+    "en": "The database file breaks off before its end, so users could be missing. Make the backup again, or send the file again.",
+    "fa": "فایل دیتابیس ناقص است و پیش از پایان قطع شده؛ ممکن است بخشی از کاربران در آن نباشد. دوباره بکاپ بگیرید یا فایل را دوباره بفرستید.",
+    "ru": "Файл базы обрывается до конца, часть пользователей может отсутствовать. Сделайте копию заново или отправьте файл ещё раз.",
+}
 _SKIP = {"PRIMARY", "UNIQUE", "KEY", "CONSTRAINT", "INDEX", "FULLTEXT", "FOREIGN", "CHECK"}
 _USER_TABLES = {"3x-ui": ("clients", "client_traffics"), "s-ui": ("clients",), "hiddify": ("users", "user")}
+
+
+def dump_cut_off(path: Path) -> bool:
+    """True when an SQL dump ends before the line its own tool closes every dump with.
+
+    Restoring such a file can pass without an error and still miss users.
+    """
+    opener = gzip.open if Path(path).suffix.lower() == ".gz" else open
+    try:
+        with opener(path, "rb") as fh:
+            if not _DUMP_HEAD.search(fh.read(4096)):
+                return False  # another tool, or comments switched off: nothing to go by
+            tail = b""
+            fh.seek(max(0, Path(path).stat().st_size - 65536) if opener is open else 0)
+            while chunk := fh.read(1 << 20):
+                tail = (tail + chunk)[-65536:]
+    except (OSError, EOFError):
+        return False
+    return not _DUMP_END.search(tail)
 
 
 class DumpSchema:
@@ -66,7 +92,11 @@ class DumpSchema:
 
 
 def _panel_of(schema) -> str | None:
-    if schema.has("core_configs", "users") or schema.has("users", "users_groups_association"):
+    # The second pair also names a dump that breaks off before its users.
+    if (
+        schema.has("core_configs", "users") or schema.has("core_configs", "client_templates")
+        or schema.has("users", "users_groups_association")
+    ):
         return "pasarguard"
     found = identify(schema)
     if found:

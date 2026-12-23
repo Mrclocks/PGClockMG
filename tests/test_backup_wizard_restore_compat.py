@@ -90,6 +90,7 @@ def _realistic_pg_dump(*, users: int = 5) -> str:
         "COPY public.inbounds (id) FROM stdin;\n"
         "1\n"
         "\\.\n"
+        "--\n-- PostgreSQL database dump complete\n--\n"
     )
 
 
@@ -109,6 +110,7 @@ def _realistic_mysql_dump(*, users: int = 5) -> str:
         "INSERT INTO `inbounds` VALUES (1);\n"
         "CREATE TABLE `hosts` (`id` int);\n"
         "CREATE TABLE `groups` (`id` int);\n"
+        "-- Dump completed on 2026-01-01  0:00:00\n"
     )
 
 
