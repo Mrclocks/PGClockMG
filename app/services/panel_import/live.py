@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -185,14 +186,22 @@ def _listeners(port: int) -> dict[int, str]:
     return {int(pid): name for name, pid in re.findall(r'"([^"]+)",pid=(\d+)', out)}
 
 
+def port_is_free(port: int) -> bool:
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
+
 def free_port(port: int) -> bool:
     """True when nothing listens on ``port``. Leftovers of an old panel are ended first."""
     for step in range(12):
+        if port_is_free(port):
+            return True
         holders = _listeners(port)
-        if not holders:
-            _ok, out = _sh(["ss", "-Hlnt", f"sport = :{int(port)}"], timeout=10)
-            if not out:
-                return True
         for pid, name in holders.items():
             if name in _PANEL_PROGRAMS and step in (2, 8):
                 with contextlib.suppress(OSError):

@@ -81,6 +81,29 @@ def get_target_connection(params: dict) -> dict:
     }
 
 
+def fill_known_connections(params: dict) -> dict:
+    """Add the logins the installed panels keep in their own .env; the caller's values win."""
+    from app.config import MARZBAN_DIR
+    from app.services.env_migration import extract_env_summary, get_pasarguard_admin_connection
+
+    out = dict(params)
+
+    def fill(role: Role, known: dict) -> None:
+        for field in ("user", "password", "name", "host", "port"):
+            if not _field(out, role, field) and known.get(field):
+                out[f"{role}_db_{field}"] = str(known[field])
+
+    if db_needs_credentials(out.get("target_db")) and PASARGUARD_ENV.exists():
+        conn = get_pasarguard_admin_connection(out["target_db"])
+        fill("target", {**conn, "name": conn.get("database")})
+    live = not (out.get("upload_path") or out.get("upload_work_dir"))
+    env = MARZBAN_DIR / ".env"
+    if live and out.get("source_panel") == "marzban" and db_needs_credentials(out.get("source_db")) and env.is_file():
+        found = extract_env_summary(env.read_text(encoding="utf-8", errors="ignore"))
+        fill("source", {f: found.get(f"db_{f}") for f in ("user", "password", "name", "host", "port")})
+    return out
+
+
 def migration_port(conn: dict, db_type: str) -> str:
     port = conn.get("port") or _DEFAULT_PORTS.get(db_type, "5432")
     if db_type in ("postgresql", "timescaledb") and port == "6432":

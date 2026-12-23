@@ -61,7 +61,7 @@ def _batches(cur: Any) -> Iterator[tuple]:
 
 
 def open_sqlite(path: Path) -> SourceDb:
-    conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, check_same_thread=False)
     conn.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
     names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
     tables = {

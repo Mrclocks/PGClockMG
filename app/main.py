@@ -8,7 +8,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, WebSocket, WebSocketDisconnect, Form
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Form
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -22,6 +22,7 @@ from app.panels import (
 from app.services.prerequisites import check_prerequisites, get_recommended_target_dbs, get_system_status
 from app.services.orchestrator import start_migration, get_job, MigrationAlreadyRunning
 from app.services.panel_job_lock import PanelJobAlreadyRunning
+from app.services.db_credentials import fill_known_connections
 from app.services.validation import validate_migration
 from app.services.upload import save_upload, get_upload_path, get_upload_analysis
 from app.services.upload_bundle import (
@@ -219,10 +220,42 @@ def _server_ip() -> str:
         return "127.0.0.1"
 
 
+def _active_job() -> dict | None:
+    """The job running now, so a reloaded page can go back to watching it."""
+    from app.services.db_switch import get_running_switch_job
+    from app.services.orchestrator import get_running_migration_job
+    from app.services.pg_restore import get_running_restore_job
+
+    for kind, find in (
+        ("migrate", get_running_migration_job), ("restore", get_running_restore_job),
+        ("database", get_running_switch_job),
+    ):
+        job = find()
+        if job:
+            return {"kind": kind, "job_id": job.job_id, "panel": getattr(job, "source_panel", None)}
+    return None
+
+
+def _installed_panels() -> list[dict]:
+    """Other panels on this server; their data can be read without an upload."""
+    from app.services.panel_import import IMPORTERS
+    from app.services.panel_import.live import is_installed, live_sqlite
+    from app.services.prerequisites import get_marzban_db_type, is_marzban_installed
+
+    found = [
+        {"id": p, "engine": "sqlite" if p != "hiddify" and live_sqlite(p) else PANELS[p].supported_source_dbs[-1]}
+        for p in IMPORTERS if is_installed(p)
+    ]
+    if is_marzban_installed():
+        found.insert(0, {"id": "marzban", "engine": get_marzban_db_type() or "sqlite"})
+    return found
+
+
 @app.get("/api/info")
 async def api_info():
     from app.services.panel_job_lock import incomplete_operation_status
 
+    active = _active_job()
     return {
         "version": APP_VERSION,
         "server_ip": _server_ip(),
@@ -241,7 +274,9 @@ async def api_info():
         "subscription_labels": SUBSCRIPTION_LABELS,
         "system": get_system_status(),
         "panel_access": get_panel_access_info(),
-        "incomplete_operation": incomplete_operation_status(),
+        "incomplete_operation": None if active else incomplete_operation_status(),
+        "active_job": active,
+        "installed_panels": _installed_panels(),
         "upload_limits": {
             "max_upload_bytes": MAX_UPLOAD_BYTES,
             "max_override_upload_bytes": MAX_OVERRIDE_UPLOAD_BYTES,
@@ -723,23 +758,23 @@ def _resolve_upload_params(params: dict) -> dict:
     return params
 
 
+def _migration_params(req: MigrationRequest) -> dict:
+    """The request plus everything this server can find out by itself."""
+    from app.services.secret_vault import apply_vault_passwords
+
+    params = apply_vault_passwords(_resolve_upload_params(req.model_dump()))
+    return fill_known_connections(params)
+
+
 @app.post("/api/validate-migration")
 async def api_validate_migration(req: MigrationRequest):
-    from app.services.secret_vault import apply_vault_passwords
-    params = req.model_dump()
-    params = _resolve_upload_params(params)
-    params = apply_vault_passwords(params)
-    return validate_migration(params)
+    return await run_in_threadpool(lambda: validate_migration(_migration_params(req)))
 
 
 @app.post("/api/migrate")
 async def api_migrate(req: MigrationRequest):
-    from app.services.secret_vault import apply_vault_passwords
-    params = req.model_dump()
-    params = _resolve_upload_params(params)
-    params = apply_vault_passwords(params)
-
-    validation = validate_migration(params)
+    params = await run_in_threadpool(_migration_params, req)
+    validation = await run_in_threadpool(validate_migration, params)
     if not validation["ok"]:
         raise HTTPException(400, {"errors": validation["errors"]})
 
@@ -795,45 +830,6 @@ async def api_migrate_choice(job_id: str, body: dict):
     if not job.answer_choice(key, value):
         raise HTTPException(409, "No matching question is pending")
     return {"ok": True}
-
-
-@app.websocket("/ws/migrate/{job_id}")
-async def ws_migrate(websocket: WebSocket, job_id: str):
-    if not token_matches(
-        websocket.cookies.get(COOKIE_NAME) or websocket.query_params.get("token")
-    ):
-        await websocket.close(code=4401)
-        return
-    await websocket.accept()
-    job = get_job(job_id)
-    if not job:
-        await websocket.close(code=4004)
-        return
-
-    sent = 0
-    try:
-        while True:
-            while sent < len(job.logs):
-                await websocket.send_json({"type": "log", "message": job.logs[sent]})
-                sent += 1
-            await websocket.send_json({
-                "type": "status",
-                "status": job.status,
-                "progress": job.progress,
-                "message": job.message,
-                "result": job.public_result(),
-                "pending_choice": _public_choice(job),
-            })
-            if job.status in ("success", "error"):
-                await websocket.send_json({
-                    "type": "done",
-                    "status": job.status,
-                    "result": job.public_result(),
-                })
-                break
-            await asyncio.sleep(1)
-    except WebSocketDisconnect:
-        pass
 
 
 @app.post("/api/stream/listen")

@@ -1441,7 +1441,7 @@ html[dir="rtl"] .ios-toggle input:checked ~ .ios-toggle-track .ios-toggle-thumb 
 .icon-warn,
 .check-icon .icon-warn { color: var(--warn-fg); }
 
-.support-experimental { color: var(--danger-fg); }
+
 .support-db_only { background: var(--purple-bg); color: var(--purple-fg); }
 
 .db-badge { color: var(--ok-fg); }
@@ -2174,4 +2174,104 @@ textarea.text-input {
 /* Long step names (Russian) must stay inside their pill */
 @media (max-width: 640px) {
   .step { max-width: none; }
+}
+
+/* ---------- Start screen ---------- */
+.home-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--warn-soft);
+  color: var(--warn-fg);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.home-status.is-ready,
+#databaseCurrent {
+  background: var(--ok-soft);
+  color: var(--ok-fg);
+}
+
+.home-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.home-banner.hidden { display: none; }
+
+.upload-zone.home-drop {
+  padding: 34px 20px;
+  margin-bottom: 16px;
+  border: 1.5px dashed var(--brand-line);
+  border-radius: var(--radius);
+  background: var(--brand-soft);
+}
+
+.upload-zone.home-drop:hover,
+.upload-zone.home-drop.dragover {
+  background: var(--sel-bg);
+  border-style: solid;
+}
+
+.upload-zone.home-drop:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+
+.home-drop strong {
+  display: block;
+  margin: 10px 0 6px;
+  color: var(--fg);
+  font-size: 1.15rem;
+}
+
+.home-drop p {
+  max-width: 46ch;
+  margin: 0 auto;
+  line-height: 1.7;
+}
+
+.home-drop .home-types {
+  margin-top: 8px;
+  color: var(--dim);
+  font-size: 0.82rem;
+}
+
+.home-upload-status { margin-bottom: 16px; }
+.home-upload-status:not(.hidden) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+#homeInstalled { margin-bottom: 16px; }
+#homeOr { margin-top: 8px; }
+#panel-welcome .welcome-note { margin: 18px 0 0; }
+
+#databaseGrid .db-card {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+}
+
+#restoreRollback:not(.hidden),
+#errorRollback:not(.hidden) { margin: 14px 0; text-align: start; }
+
+/* A new importer is a caution, not an error. */
+.support-badge.support-experimental {
+  background: var(--warn-soft);
+  color: var(--warn-fg);
+  border-color: var(--warn-line);
 }

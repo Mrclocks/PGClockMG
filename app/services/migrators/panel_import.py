@@ -13,7 +13,6 @@ import asyncio
 import json
 import os
 import shutil
-import socket
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -297,7 +296,7 @@ class PanelImportMigrator(ImportBase):
         taken = {old["port"], *(old.get("extra_ports") or [])}
         if port not in taken:
             return
-        new = next((p for p in range(port + 1, port + 200) if p not in taken and _port_free(p)), None)
+        new = next((p for p in range(port + 1, port + 200) if p not in taken and live.port_is_free(p)), None)
         if not new:
             return
         PASARGUARD_ENV.write_text(_set_env_var_simple(env, "UVICORN_PORT", str(new)), encoding="utf-8")
@@ -396,16 +395,6 @@ def _public_host(old: dict) -> str:
         if host and "*" not in host:
             return host
     return ""
-
-
-def _port_free(port: int) -> bool:
-    with socket.socket() as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("0.0.0.0", port))
-            return True
-        except OSError:
-            return False
 
 
 def _unpack(upload: Path, box: Path) -> Path:

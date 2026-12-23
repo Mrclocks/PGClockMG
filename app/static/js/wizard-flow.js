@@ -1,45 +1,16 @@
-/* Pre-migration wizard phases: welcome → install guide | change_db | migrate */
+/* Wizard screens around the migration steps: start, install guide, restore */
 
 Object.assign(state, {
-  phase: 'welcome', // welcome | pg | choose | restore | migrate
-  wizardGoal: null, // install | change_db | migrate
+  phase: 'welcome', // welcome | pg | restore | database | migrate
+  wizardGoal: null, // install | smart | restore | database | migrate
   panelAccess: null,
   installGuide: null,
   restoreUploadId: null,
   restoreAnalysis: null,
   restoreStage: 'form', // form | running | error | done
-  pendingLoginUrl: null,
   cleanupPlan: null,
   cleanupSelected: null,
 });
-
-let _restorePollTimer = null;
-
-function stopRestorePoll() {
-  if (_restorePollTimer) {
-    clearTimeout(_restorePollTimer);
-    _restorePollTimer = null;
-  }
-}
-
-/** Append-only log update (avoids rewriting huge textContent every poll). */
-function appendJobLogs(term, logs, cursor, job) {
-  if (!term || !Array.isArray(logs) || !logs.length) return cursor.lastLen;
-  const start = Number.isInteger(job?.log_start) ? job.log_start : 0;
-  const total = Number.isInteger(job?.log_total) ? job.log_total : start + logs.length;
-  if (total <= cursor.lastLen) return cursor.lastLen;
-  const skip = Math.max(0, cursor.lastLen - start);
-  if (skip >= logs.length) {
-    cursor.lastLen = total;
-    return cursor.lastLen;
-  }
-  const chunk = logs.slice(skip).join('\n');
-  const prefix = term.textContent ? '\n' : '';
-  term.appendChild(document.createTextNode(prefix + chunk));
-  cursor.lastLen = total;
-  term.scrollTop = term.scrollHeight;
-  return cursor.lastLen;
-}
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -118,39 +89,6 @@ function applyUiProgress(fillEl, textEl, pct, key) {
   return shown;
 }
 
-function resetUiProgress(key) {
-  state[key] = 0;
-}
-
-function renderGuideSections(container, access) {
-  if (!container) return;
-  const lang = state.lang || 'fa';
-  const sections = (access?.guide && access.guide[lang]) || [];
-  if (!sections.length) {
-    const owner = (access?.owner_notes && access.owner_notes[lang]) || [];
-    const noSsl = !access?.ssl ? ((access?.no_ssl_notes && access.no_ssl_notes[lang]) || []) : [];
-    container.innerHTML = [...owner, ...noSsl].map(n => `<p class="guide-line">${escapeHtml(n)}</p>`).join('');
-    return;
-  }
-  container.innerHTML = sections.map((sec, si) => {
-    const items = (sec.items || []).map((it, ii) => {
-      const copy = it.copy;
-      if (copy) {
-        const id = `guide-${si}-${ii}`;
-        return `<div class="guide-item">
-          <p class="guide-line">${escapeHtml(it.text || '')}</p>
-          <div class="install-cmd-row">
-            <div class="install-cmd-box"><code id="${id}">${escapeHtml(copy)}</code></div>
-            <button type="button" class="btn btn-copy" onclick="copyText('${id}')">${escapeHtml(t('copy'))}</button>
-          </div>
-        </div>`;
-      }
-      return `<p class="guide-line">${escapeHtml(it.text || '')}</p>`;
-    }).join('');
-    return `<section class="guide-block"><h4 class="guide-title">${escapeHtml(sec.title || '')}</h4>${items}</section>`;
-  }).join('');
-}
-
 function resolveLoginUrl(access) {
   const a = access || state.panelAccess || {};
   // Prefer server-built URL (already includes DASHBOARD_PATH from .env)
@@ -170,49 +108,6 @@ function resolveLoginUrl(access) {
     return `https://${host}:${port}${dash}`;
   }
   return '';
-}
-
-function openFinishModal(loginUrl) {
-  state.pendingLoginUrl = loginUrl;
-  const modal = document.getElementById('finishModal');
-  if (!modal) {
-    goToPanel(loginUrl);
-    return;
-  }
-  document.getElementById('finishModalTitle').textContent = t('finishModal.title');
-  document.getElementById('finishModalDesc').textContent = t('finishModal.desc');
-  document.getElementById('btnFinishCancel').textContent = t('finishModal.cancel');
-  document.getElementById('btnFinishUninstall').textContent = t('finishModal.uninstall');
-  document.getElementById('btnFinishContinue').textContent = t('finishModal.continue');
-  modal.classList.remove('hidden');
-}
-
-function closeFinishModal() {
-  document.getElementById('finishModal')?.classList.add('hidden');
-}
-
-function goToPanel(url) {
-  const u = url || state.pendingLoginUrl || resolveLoginUrl();
-  if (u) window.open(u, '_blank');
-}
-
-function bindFinishModal() {
-  const modal = document.getElementById('finishModal');
-  if (!modal || modal.dataset.bound) return;
-  modal.dataset.bound = '1';
-  document.getElementById('btnFinishCancel')?.addEventListener('click', () => closeFinishModal());
-  document.getElementById('btnFinishContinue')?.addEventListener('click', () => {
-    closeFinishModal();
-    goToPanel();
-  });
-  document.getElementById('btnFinishUninstall')?.addEventListener('click', async () => {
-    closeFinishModal();
-    await uninstallWizard(true);
-    goToPanel();
-  });
-  modal.addEventListener('click', (e) => {
-    if (e.target === modal) closeFinishModal();
-  });
 }
 
 let _appModalResolver = null;
@@ -346,8 +241,8 @@ window.bindAppModal = bindAppModal;
 const PHASE_PANELS = {
   welcome: 'panel-welcome',
   pg: 'panel-pg',
-  choose: 'panel-choose',
   restore: 'panel-restore',
+  database: 'panel-database',
 };
 
 function hideAllMainPanels() {
@@ -361,20 +256,21 @@ function showPhase(phase) {
     const id = PHASE_PANELS[phase];
     if (id) document.getElementById(id)?.classList.add('active');
   }
+  if (phase === 'welcome') refreshHome();
   if (phase === 'pg') renderPgSetup();
-  if (phase === 'choose') applyChooseI18n();
+  if (phase === 'database') renderDatabasePhase();
   if (phase === 'restore') {
-    state.restoreStage = state.restoreStage === 'done' ? 'done' : 'form';
-    if (state.restoreStage === 'form') setRestoreStage('form');
+    if (!state.job) setRestoreStage('form');
     setupRestoreUpload();
   }
   renderFlowSteps();
   applyPhaseI18n();
 }
 
-/** User picks goal on welcome: install | change_db | migrate */
+/** The user picked a task on the start screen. */
 async function startWizardGoal(goal) {
   state.wizardGoal = goal;
+  if (goal !== 'smart') state.smart = null;
   await loadSystemCheck();
   await refreshPanelAccess();
   const installed = !!(state.systemCheck?.pasarguard || state.panelAccess?.installed);
@@ -393,11 +289,6 @@ async function startWizardGoal(goal) {
   await continueAfterPgReady();
 }
 
-/** Legacy entry — keep for any leftover callers */
-function startWizard() {
-  startWizardGoal(state.wizardGoal || 'install');
-}
-
 /** After PG is confirmed installed, jump to chosen goal. */
 async function continueAfterPgReady() {
   const installed = !!(state.systemCheck?.pasarguard || state.panelAccess?.installed);
@@ -406,45 +297,17 @@ async function continueAfterPgReady() {
     return;
   }
   const goal = state.wizardGoal || 'install';
-  // Guide tab never "installs" — if user came from guide, stay/return home
-  if (goal === 'install') {
-    showPhase('pg');
-    return;
-  }
-  if (goal === 'change_db') {
-    showPhase('restore');
-    return;
-  }
-  if (goal === 'migrate') {
-    await choosePath('migrate');
-    return;
-  }
-  showPhase('choose');
+  if (goal === 'smart') return openSmart();
+  if (goal === 'migrate') return startManualMigration();
+  showPhase({ restore: 'restore', database: 'database' }[goal] || 'pg');
 }
 
-function backFromRestore() {
-  if (state.restoreStage === 'running') {
-    const msg = t('restore.runningBackHint');
-    if (msg && msg !== 'restore.runningBackHint' && !window.confirm(msg)) return;
-    // Leaving the screen does NOT stop the server-side restore job.
-    if (typeof stopRestorePoll === 'function') stopRestorePoll();
-  }
+/** Leaving the progress screen does not stop the job on the server. */
+async function backFromRestore() {
+  if (state.job && !(await confirmLeaveJob())) return;
+  stopWatchingJob();
   showPhase('welcome');
 }
-
-function cancelMigrationRun() {
-  // UI only: hide progress. The migration job keeps running on the server.
-  const msg = t('step5.hideProgressHint');
-  if (msg && msg !== 'step5.hideProgressHint' && !window.confirm(msg)) return;
-  if (typeof stopMigrationPoll === 'function') stopMigrationPoll();
-  else if (window._migrationPollTimer) {
-    clearTimeout(window._migrationPollTimer);
-    window._migrationPollTimer = null;
-  }
-  goStep(4);
-}
-
-window.cancelMigrationRun = cancelMigrationRun;
 
 function openNeedPgModal() {
   applyPhaseI18n();
@@ -457,7 +320,6 @@ function closeNeedPgModal() {
 
 function goToInstallGuide() {
   closeNeedPgModal();
-  if (!state.wizardGoal) state.wizardGoal = 'change_db';
   showPhase('pg');
 }
 
@@ -478,46 +340,16 @@ function renderFlowSteps() {
   const nav = document.getElementById('stepsNav');
   if (!nav) return;
 
-  const goal = state.wizardGoal;
-  let labels;
+  let labels = [];
   let activeIdx = 0;
-
-  if (goal === 'migrate' || state.phase === 'migrate') {
-    labels = t('stepsMigrate') || t('steps') || [];
-    if (state.phase === 'welcome') activeIdx = 0;
-    else if (state.phase === 'pg') activeIdx = 1;
-    else activeIdx = 1 + (state.currentStep || 1);
-  } else if (goal === 'change_db' || state.phase === 'restore') {
-    labels = t('stepsChangeDb') || t('stepsRestore') || [];
-    if (state.phase === 'welcome') activeIdx = 0;
-    else if (state.phase === 'pg') activeIdx = 1;
-    else if (state.restoreStage === 'done') activeIdx = 4;
-    else if (state.restoreStage === 'running' || state.restoreStage === 'error') activeIdx = 3;
-    else activeIdx = 2;
-  } else if (goal === 'install') {
-    labels = t('stepsInstall') || t('stepsSetup') || [];
-    if (state.phase === 'welcome') activeIdx = 0;
-    else if (state.phase === 'pg') activeIdx = 1;
-    else activeIdx = 2;
-  } else if (state.phase === 'welcome') {
-    labels = t('stepsSetup') || ['Welcome', 'Setup', 'Next'];
-    activeIdx = 0;
-  } else if (state.phase === 'pg') {
-    labels = t('stepsSetup') || ['Welcome', 'Setup', 'Next'];
-    activeIdx = 1;
-  } else if (state.phase === 'choose') {
-    labels = t('stepsSetup') || ['Welcome', 'Setup', 'Next'];
-    activeIdx = 2;
+  if (state.phase === 'migrate') {
+    labels = t(state.smart ? 'stepsShort' : 'stepsMigrate');
+    activeIdx = (state.currentStep || 1) - (state.smart ? 3 : 1);
   } else if (state.phase === 'restore') {
-    labels = t('stepsChangeDb') || t('stepsRestore') || [];
-    if (state.restoreStage === 'done') activeIdx = 4;
-    else if (state.restoreStage === 'running' || state.restoreStage === 'error') activeIdx = 3;
-    else activeIdx = 2;
-  } else if (state.phase === 'migrate') {
-    labels = t('stepsMigrate') || t('steps') || [];
-    activeIdx = 1 + (state.currentStep || 1);
-  } else {
-    labels = t('stepsSetup') || [];
+    labels = t(state.jobKind === 'database' ? 'stepsDatabase' : 'stepsRestore');
+    activeIdx = { form: 0, running: 1, error: 1, done: 2 }[state.restoreStage] || 0;
+  } else if (state.phase === 'database') {
+    labels = t('stepsDatabase');
   }
 
   const list = labels || [];
@@ -546,17 +378,7 @@ function applyPhaseI18n() {
     const el = document.getElementById(id);
     if (el) el.textContent = t(key);
   };
-  set('welcomeH2', 'welcome.h2');
-  set('welcomeDesc', 'welcome.desc');
-  set('welcomeNote', 'welcome.note');
-  set('welcomeBackupWarn', 'welcome.backupWarning');
-  set('welcomeGoalHint', 'welcome.goalHint');
-  set('welcomeGoalInstall', 'welcome.goalInstall');
-  set('welcomeGoalInstallDesc', 'welcome.goalInstallDesc');
-  set('welcomeGoalChangeDb', 'welcome.goalChangeDb');
-  set('welcomeGoalChangeDbDesc', 'welcome.goalChangeDbDesc');
-  set('welcomeGoalMigrate', 'welcome.goalMigrate');
-  set('welcomeGoalMigrateDesc', 'welcome.goalMigrateDesc');
+  applyHomeI18n();
   updateWelcomePgStatus();
 
   set('pgH2', 'pg.h2');
@@ -592,10 +414,8 @@ function applyPhaseI18n() {
 
   renderInstallCmdList();
   renderTutorialSteps();
-  applyChooseI18n();
-
-  set('restoreH2', 'restore.h2ChangeDb');
-  set('restoreDesc', 'restore.descChangeDb');
+  set('restoreH2', 'restore.h2');
+  set('restoreDesc', 'restore.desc');
   set('restoreDbTipText', 'restore.tip');
   set('restoreDragText', 'restore.drag');
   set('restoreSelectText', 'restore.select');
@@ -625,8 +445,8 @@ function applyPhaseI18n() {
     const doneTitle = document.getElementById('restoreDoneTitle');
     if (doneTitle) {
       doneTitle.textContent = warn
-        ? (t('restore.doneWithPanelWarnTitle') || t('restore.doneTitle'))
-        : t('restore.doneTitle');
+        ? (t('restore.doneWithPanelWarnTitle') || t(jobText('doneTitle')))
+        : t(jobText('doneTitle'));
     }
     renderPanelBootWarningBox(
       document.getElementById('restorePanelBootWarn'),
@@ -635,9 +455,9 @@ function applyPhaseI18n() {
     );
   }
   set('restorePanelLabel', 'restore.openPanel');
-  set('restoreRunningTitle', 'restore.runningTitle');
-  set('restoreRunningDesc', 'restore.runningDesc');
-  set('restoreErrorTitle', 'restore.errorTitle');
+  set('restoreRunningTitle', jobText('runningTitle'));
+  set('restoreRunningDesc', jobText('runningDesc'));
+  set('restoreErrorTitle', jobText('errorTitle'));
   set('restoreErrorDetailToggle', 'restore.errorDetail');
   set('btnRestoreErrorBack', 'restore.back');
   set('btnRestoreRetry', 'restore.retry');
@@ -645,7 +465,6 @@ function applyPhaseI18n() {
   set('restoreRetryHealHint', 'restore.retryStrongerHealHint');
   set('btnRestoreRunningBack', 'restore.hideProgress');
   set('btnStep5Back', 'step5.hideProgress');
-  set('restoreConvertNoteText', 'restore.autoConvertNote');
   set('btnCopyRestorePath', 'copy');
   // Re-render options labels in case language changed while analysis is showing
   if (state.restoreAnalysis) {
@@ -659,22 +478,6 @@ function applyPhaseI18n() {
   set('migrateUninstallTitle', 'uninstall.title');
   set('migrateUninstallTip', 'uninstall.tip');
   set('btnUninstallMigrate', 'uninstall.button');
-}
-
-function applyChooseI18n() {
-  const set = (id, key) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = t(key);
-  };
-  set('chooseH2', 'choose.h2');
-  set('chooseDesc', 'choose.desc');
-  set('chooseFinish', 'choose.finish');
-  set('chooseFinishDesc', 'choose.finishDesc');
-  set('chooseRestore', 'choose.restore');
-  set('chooseRestoreDesc', 'choose.restoreDesc');
-  set('chooseMigrate', 'choose.migrate');
-  set('chooseMigrateDesc', 'choose.migrateDesc');
-  set('btnChooseBack', 'choose.back');
 }
 
 function defaultInstallGuide() {
@@ -764,17 +567,13 @@ function formatDbLabel(db) {
 function updateWelcomePgStatus() {
   const el = document.getElementById('welcomePgStatus');
   if (!el) return;
-  const sys = state.systemCheck || {};
+  const sys = state.systemCheck;
+  el.classList.toggle('hidden', !sys);
+  if (!sys) return;
   const installed = !!(sys.pasarguard || state.panelAccess?.installed);
-  el.classList.remove('hidden', 'warning-card', 'success-card');
-  if (installed) {
-    const db = formatDbLabel(sys.pasarguard_db || state.panelAccess?.db_type) || '—';
-    el.classList.add('success-card');
-    el.textContent = String(t('welcome.pgInstalled') || '').replace('{db}', db);
-  } else {
-    el.classList.add('warning-card');
-    el.textContent = t('welcome.pgMissing');
-  }
+  const db = formatDbLabel(sys.pasarguard_db || state.panelAccess?.db_type) || '—';
+  el.classList.toggle('is-ready', installed);
+  el.textContent = installed ? fmtMsg(t('welcome.pgInstalled'), { db }) : t('welcome.pgMissing');
 }
 
 function renderInstalledSpecs() {
@@ -877,43 +676,6 @@ async function recheckAfterManualInstall() {
 
 window.recheckAfterManualInstall = recheckAfterManualInstall;
 
-async function choosePath(path) {
-  if (path === 'finish') {
-    state.wizardGoal = state.wizardGoal || 'install';
-    bindFinishModal();
-    await refreshPanelAccess();
-    const url = resolveLoginUrl(state.panelAccess);
-    openFinishModal(url);
-    renderFlowSteps();
-    return;
-  }
-  if (path === 'restore') {
-    state.wizardGoal = 'change_db';
-    const installed = !!(state.systemCheck?.pasarguard || state.panelAccess?.installed);
-    if (!installed) {
-      openNeedPgModal();
-      return;
-    }
-    showPhase('restore');
-    return;
-  }
-  if (path === 'migrate') {
-    state.wizardGoal = 'migrate';
-    const installed = !!(state.systemCheck?.pasarguard || state.panelAccess?.installed);
-    if (!installed) {
-      openNeedPgModal();
-      return;
-    }
-    state.phase = 'migrate';
-    state.currentStep = 1;
-    hideAllMainPanels();
-    document.getElementById('step1')?.classList.add('active');
-    renderPanels();
-    renderFlowSteps();
-    updateStepButtons();
-  }
-}
-
 function setupRestoreUpload() {
   const zone = document.getElementById('restoreUploadZone');
   const input = document.getElementById('restoreFileInput');
@@ -963,10 +725,6 @@ function restoreUploadLabel(files) {
   return arr.map((f) => f.name).join(', ');
 }
 
-async function uploadRestoreZip(file) {
-  return uploadRestoreFiles([file]);
-}
-
 async function uploadRestoreFiles(fileList) {
   const files = Array.from(fileList || []).filter(Boolean);
   if (!files.length) return;
@@ -979,14 +737,6 @@ async function uploadRestoreFiles(fileList) {
     pct: 'restoreUploadProgressPct',
     msg: 'restoreUploadProgressMsg',
     status: 'restoreUploadStatus',
-    replaceBtn: 'restoreUploadReplaceBtn',
-    onReplace: () => {
-      setUploadProgressUi(progressIds, { phase: 'idle' });
-      state.restoreUploadId = null;
-      state.restoreAnalysis = null;
-      if (btn) btn.disabled = true;
-      document.getElementById('restoreFileInput')?.click();
-    },
   };
 
   if (btn) btn.disabled = true;
@@ -1029,32 +779,48 @@ async function uploadRestoreFiles(fileList) {
       message: t('restore.partsAssembling') || t('restore.analyzing'),
     });
 
-    const ares = await fetch(`/api/pasarguard/restore/analyze/${data.upload_id}`);
-    const analysis = await ares.json();
-    if (!ares.ok) throw new Error(analysis.detail || 'analyze failed');
-    state.restoreAnalysis = analysis;
-    await loadCleanupPlan(data.upload_id);
-    renderRestoreAnalysis(analysis);
-    if (btn) btn.disabled = !analysis.ok;
-
-    const successName = data.merged_filename || label || files[0].name;
-    let successMsg = t('uploadSuccess');
-    if (Array.isArray(data.heals) && data.heals.length) {
-      successMsg = `${t('uploadSuccess')} · ${t('restore.partsHealed')}`;
-    }
-    document.getElementById('restoreUploadZone')?.classList.add('hidden');
-    document.getElementById('restoreUploadProgress')?.classList.add('hidden');
-    applyUploadSuccessStatus(document.getElementById('restoreUploadStatus'), {
-      ok: !!analysis.ok,
-      message: successMsg,
-      fileName: successName,
-      replaceId: 'restoreUploadReplaceBtn',
-      onReplace: progressIds.onReplace,
-    });
+    let note = t('uploadSuccess');
+    if (Array.isArray(data.heals) && data.heals.length) note += ` · ${t('restore.partsHealed')}`;
+    await openRestoreBackup(data.upload_id, data.merged_filename || label, note);
   } catch (e) {
     setUploadProgressUi(progressIds, { phase: 'error', message: e.message });
     if (btn) btn.disabled = true;
   }
+}
+
+/** Check a backup that is already on the server and show what will happen with it. */
+async function openRestoreBackup(uploadId, fileName, note = t('uploadSuccess')) {
+  const btn = document.getElementById('btnRestoreConfirm');
+  const res = await fetch(`/api/pasarguard/restore/analyze/${uploadId}`);
+  const analysis = await res.json();
+  if (!res.ok) throw new Error(analysis.detail || 'analyze failed');
+  state.restoreUploadId = uploadId;
+  state.restoreAnalysis = analysis;
+  await loadCleanupPlan(uploadId);
+  renderRestoreAnalysis(analysis);
+  if (btn) btn.disabled = !analysis.ok;
+  document.getElementById('restoreUploadZone')?.classList.add('hidden');
+  document.getElementById('restoreUploadProgress')?.classList.add('hidden');
+  applyUploadSuccessStatus(document.getElementById('restoreUploadStatus'), {
+    ok: !!analysis.ok,
+    message: note,
+    fileName,
+    replaceId: 'restoreUploadReplaceBtn',
+    onReplace: () => {
+      clearRestoreBackup();
+      document.getElementById('restoreFileInput')?.click();
+    },
+  });
+  return analysis;
+}
+
+function clearRestoreBackup() {
+  state.restoreUploadId = null;
+  state.restoreAnalysis = null;
+  document.getElementById('btnRestoreConfirm').disabled = true;
+  ['restoreUploadStatus', 'restoreDbInfoCard', 'restoreCleanup', 'restoreOptions', 'restoreBlock',
+    'restoreStreamTokenBox', 'restoreStreamPairBox'].forEach((id) => document.getElementById(id)?.classList.add('hidden'));
+  document.getElementById('restoreUploadZone')?.classList.remove('hidden');
 }
 
 function setRestoreStage(stage) {
@@ -1067,7 +833,11 @@ function setRestoreStage(stage) {
 }
 
 function resetRestoreForm() {
-  stopRestorePoll();
+  stopWatchingJob();
+  if (state.jobKind === 'database') {
+    showPhase('database');
+    return;
+  }
   setRestoreStage('form');
   document.getElementById('btnRestoreConfirm').disabled = !state.restoreAnalysis?.ok;
   applyPhaseI18n();
@@ -1292,7 +1062,6 @@ function renderRestoreCleanup(a) {
 function renderRestoreAnalysis(a) {
   const card = document.getElementById('restoreAnalysis');
   const warn = document.getElementById('restoreWarnings');
-  const note = document.getElementById('restoreConvertNote');
   if (card) {
     card.classList.add('hidden');
     card.innerHTML = '';
@@ -1301,7 +1070,6 @@ function renderRestoreAnalysis(a) {
     warn.classList.add('hidden');
     warn.innerHTML = '';
   }
-  if (note) note.classList.add('hidden');
 
   renderRestoreDbInfoCard(a);
   renderRestoreOptions(a);
@@ -1397,18 +1165,8 @@ async function startRestore() {
   if (state.restoreStage === 'running' || window._restoreStartLock) return;
   window._restoreStartLock = true;
 
-  stopRestorePoll();
-  setRestoreStage('running');
-  applyPhaseI18n();
-  resetUiProgress('_restoreUiProgress');
-  const fill = document.getElementById('restoreProgressFill');
-  const text = document.getElementById('restoreProgressText');
-  const status = document.getElementById('restoreStatusMsg');
+  showJobRunning('restore');
   const term = document.getElementById('restoreLogTerminal');
-  if (fill) fill.style.width = '0%';
-  if (text) text.textContent = '0%';
-  if (status) status.textContent = t('restore.restoring');
-  if (term) term.textContent = '';
 
   const disableNodes = document.getElementById('chkDisableNodes')?.checked || false;
   const strongerHeal = !!state._restoreStrongerHeal;
@@ -1437,64 +1195,22 @@ async function startRestore() {
     const data = await res.json();
     if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : (data.detail?.msg || JSON.stringify(data)));
     window._restoreStartLock = false;
-    pollRestore(data.job_id);
+    watchRestoreJob('restore', data.job_id);
   } catch (e) {
     window._restoreStartLock = false;
     showRestoreError({ fa: e.message, en: e.message, causes_fa: [], detail: e.message });
   }
 }
 
-async function pollRestore(jobId) {
-  stopRestorePoll();
-  const fill = document.getElementById('restoreProgressFill');
-  const text = document.getElementById('restoreProgressText');
-  const status = document.getElementById('restoreStatusMsg');
-  const term = document.getElementById('restoreLogTerminal');
-  const cursor = { lastLen: 0 };
-
-  const tick = async () => {
-    try {
-      const res = await fetch(`/api/pasarguard/restore/${jobId}?since=${cursor.lastLen}`);
-      const job = await res.json();
-      applyUiProgress(fill, text, job.progress || 0, '_restoreUiProgress');
-      if (status) {
-        const stage = restoreStageLabel(job.progress, job.message);
-        const msg = job.message || t('restore.restoring');
-        status.textContent = stage ? `${stage} — ${msg}` : msg;
-      }
-      appendJobLogs(term, job.logs, cursor, job);
-      maybePromptJobChoice(jobId, job.pending_choice, '/api/pasarguard/restore');
-
-      if (job.status === 'success') {
-        stopRestorePoll();
-        showRestoreDone(job.result || {});
-        return;
-      }
-      if (job.status === 'error') {
-        stopRestorePoll();
-        const explain = job.result?.error_explain || {
-          fa: job.message,
-          en: job.message,
-          causes_fa: [],
-          detail: job.result?.error || job.message,
-        };
-        showRestoreError(explain, job.logs);
-        return;
-      }
-      _restorePollTimer = setTimeout(tick, 900);
-    } catch (e) {
-      _restorePollTimer = setTimeout(tick, 1800);
-    }
-  };
-  tick();
-}
-
-function showRestoreError(explain, logs) {
+function showRestoreError(explain, logs, result) {
   setRestoreStage('error');
+  renderRollback('restoreRollback', result);
+  document.getElementById('btnRestoreRetryHeal')?.classList.toggle('hidden', state.jobKind === 'database');
+  document.getElementById('restoreRetryHealHint')?.classList.toggle('hidden', state.jobKind === 'database');
   applyPhaseI18n();
   const lang = state.lang || 'fa';
   const msg = (lang === 'fa' ? explain.fa : lang === 'ru' ? explain.ru : explain.en)
-    || explain.fa || explain.en || t('restore.errorTitle');
+    || explain.fa || explain.en || t(jobText('errorTitle'));
   const msgEl = document.getElementById('restoreErrorMsg');
   if (msgEl) msgEl.textContent = msg;
 
@@ -1589,7 +1305,6 @@ function renderPanelBootWarningBox(el, warning, titleKey) {
 }
 
 function showRestoreDone(result) {
-  stopRestorePoll();
   setRestoreStage('done');
   applyPhaseI18n();
   const access = { ...(state.panelAccess || {}), ...(result || {}) };
@@ -1602,8 +1317,8 @@ function showRestoreDone(result) {
   const titleEl = document.getElementById('restoreDoneTitle');
   if (titleEl) {
     titleEl.textContent = warn
-      ? (t('restore.doneWithPanelWarnTitle') || t('restore.doneTitle'))
-      : t('restore.doneTitle');
+      ? (t('restore.doneWithPanelWarnTitle') || t(jobText('doneTitle')))
+      : t(jobText('doneTitle'));
   }
   const link = document.getElementById('restorePanelLink');
   const url = resolveLoginUrl(access);
@@ -1628,8 +1343,8 @@ function showRestoreDone(result) {
       ? ` (${access.backup_db || '?'} → ${access.final_db || '?'})`
       : '';
     msg.textContent = convert
-      ? `${t('restore.doneTitle') || ''}${convert}`.trim()
-      : (t('restore.doneTitle') || '');
+      ? `${t(jobText('doneTitle')) || ''}${convert}`.trim()
+      : (t(jobText('doneTitle')) || '');
   }
   renderPanelBootWarningBox(
     document.getElementById('restorePanelBootWarn'),
@@ -1645,9 +1360,9 @@ function showRestoreDone(result) {
   );
   const tipsEl = document.getElementById('restorePostSuccessTips');
   if (tipsEl) {
-    const tips = [
-      `<p class="warn-line">${typeof statusIcon === 'function' ? statusIcon('warn') : '⚠️'}<span>${t('restore.disableOldPanelTip')}</span></p>`,
-    ];
+    const tips = [state.jobKind === 'database'
+      ? `<p class="info-note">${statusIcon('ok')}<span>${fmtMsg(t('database.downtime'), { seconds: result?.downtime_seconds ?? '?' })}</span></p>`
+      : `<p class="warn-line">${statusIcon('warn')}<span>${t('restore.disableOldPanelTip')}</span></p>`];
     const rowSkips = result?.copy_report?.row_skips || result?.skip_report || {};
     const skipParts = Object.entries(rowSkips)
       .map(([table, info]) => {
@@ -1657,21 +1372,28 @@ function showRestoreDone(result) {
       .filter(Boolean);
     if (skipParts.length) {
       tips.push(
-        `<p class="warn-line">${typeof statusIcon === 'function' ? statusIcon('warn') : '⚠️'}<span>${t('restore.skippedUsersNote')}: ${skipParts.join(', ')}</span></p>`,
+        `<p class="warn-line">${statusIcon('warn')}<span>${t('restore.skippedUsersNote')}: ${skipParts.join(', ')}</span></p>`,
       );
     }
+    if (Number(result?.attempts || 1) > 1) {
+      tips.push(`<p class="info-note">${statusIcon('ok')}<span>${t('job.repaired')}</span></p>`);
+    }
+    (result?.copy_report?.incomplete || []).forEach((item) => {
+      const text = fmtMsg(t('step6.incompleteCopied'), { copied: item.copied, source: item.source });
+      tips.push(`<p class="warn-line">${statusIcon('warn')}<span>${escapeHtml(transferTableLabel(item.table))}: ${escapeHtml(text)}</span></p>`);
+    });
     const usageCleared = Number(result?.usage_rows_cleared || 0);
     if (usageCleared > 0 || Number(result?.usage_tables_truncated || 0) > 0) {
       const note = String(t('restore.usageTruncatedNote') || '')
         .replace('{rows}', usageCleared.toLocaleString());
       tips.push(
-        `<p class="info-note">${typeof statusIcon === 'function' ? statusIcon('warn') : '⚠️'}<span>${note}</span></p>`,
+        `<p class="info-note">${statusIcon('warn')}<span>${note}</span></p>`,
       );
     }
     const clears = result?.value_clears || result?.copy_report?.value_clears || [];
     if (Array.isArray(clears) && clears.length) {
       tips.push(
-        `<p class="info-note">${typeof statusIcon === 'function' ? statusIcon('warn') : '⚠️'}<span>${t('restore.valueClearsNote')}: ${clears.length}</span></p>`,
+        `<p class="info-note">${statusIcon('warn')}<span>${t('restore.valueClearsNote')}: ${clears.length}</span></p>`,
       );
     }
     // Old subscription links (pg-redirect) restored automatically from the backup
@@ -1709,15 +1431,12 @@ function showRestoreDone(result) {
 
 // Expose for inline handlers / debugging
 window.showPhase = showPhase;
-window.startWizard = startWizard;
 window.startWizardGoal = startWizardGoal;
 window.continueAfterPgReady = continueAfterPgReady;
 window.backFromRestore = backFromRestore;
-window.choosePath = choosePath;
 window.startRestore = startRestore;
 window.retryRestoreStrongerHeal = retryRestoreStrongerHeal;
 window.applyUiProgress = applyUiProgress;
-window.resetUiProgress = resetUiProgress;
 window.resetRestoreForm = resetRestoreForm;
 window.setRestoreStage = setRestoreStage;
 window.startStreamListen = startStreamListen;
@@ -1807,7 +1526,9 @@ async function startStreamListen() {
         if (st.status === 'ready' && st.upload_id) {
           setTag('ready');
           setProgress(100, t('restore.streamReady'));
-          await applyStreamedBackup(st.upload_id, st.filename || 'streamed-backup.zip');
+          const analysis = await openRestoreBackup(st.upload_id, st.filename || 'streamed-backup.zip');
+          // On by default: the restore starts by itself when the backup is sound.
+          if (analysis.ok && document.getElementById('chkAutoRestoreOnStream')?.checked) await startRestore();
           if (btn) btn.disabled = false;
           return;
         }
@@ -1833,36 +1554,3 @@ async function startStreamListen() {
   }
 }
 
-async function applyStreamedBackup(uploadId, fileName) {
-  const btn = document.getElementById('btnRestoreConfirm');
-  state.restoreUploadId = uploadId;
-  const ares = await fetch(`/api/pasarguard/restore/analyze/${uploadId}`);
-  const analysis = await ares.json();
-  if (!ares.ok) throw new Error(analysis.detail || 'analyze failed');
-  state.restoreAnalysis = analysis;
-  await loadCleanupPlan(uploadId);
-  renderRestoreAnalysis(analysis);
-  if (btn) btn.disabled = !analysis.ok;
-  document.getElementById('restoreUploadZone')?.classList.add('hidden');
-  applyUploadSuccessStatus(document.getElementById('restoreUploadStatus'), {
-    ok: !!analysis.ok,
-    message: t('uploadSuccess'),
-    fileName,
-    replaceId: 'restoreUploadReplaceBtn',
-    onReplace: () => {
-      state.restoreUploadId = null;
-      state.restoreAnalysis = null;
-      if (btn) btn.disabled = true;
-      document.getElementById('restoreUploadZone')?.classList.remove('hidden');
-      document.getElementById('restoreUploadStatus')?.classList.add('hidden');
-      document.getElementById('restoreStreamTokenBox')?.classList.add('hidden');
-      document.getElementById('restoreStreamPairBox')?.classList.add('hidden');
-    },
-  });
-  const auto = document.getElementById('chkAutoRestoreOnStream');
-  // Default: auto-restore when analysis is OK (checkbox defaults checked).
-  // Manual confirm remains available if the user unchecks it.
-  if (analysis.ok && (!auto || auto.checked)) {
-    await startRestore();
-  }
-}
