@@ -4614,7 +4614,22 @@ def explain_restore_error(exc: Exception, backup_db: str | None = None, target_d
     tgt = (target_db or "").lower()
     bak = (backup_db or "").lower()
 
-    if "error in your sql syntax" in low or "invalid input syntax for type" in low or "unterminated" in low:
+    if low.startswith("nothing was changed: a rollback point"):
+        room = re.search(r"need (\d+) MB, free (\d+) MB", raw)
+        fa = "کاری شروع نشد و پنل دست‌نخورده است: نقطهٔ بازگشت ساخته نشد."
+        en = "Nothing was started and the panel is untouched: no return point could be made."
+        ru = "Ничего не начато, панель не тронута: не удалось создать точку возврата."
+        if room:
+            fa = f"فضای دیسک کم است؛ کاری شروع نشد و پنل دست‌نخورده است. {room[1]} مگابایت لازم است، {room[2]} مگابایت خالی است."
+            en = f"Not enough disk space; nothing was started and the panel is untouched. {room[1]} MB are needed, {room[2]} MB are free."
+            ru = f"Мало места на диске; ничего не начато, панель не тронута. Нужно {room[1]} МБ, свободно {room[2]} МБ."
+            _causes(
+                ["بکاپ‌های قدیمی را حذف کنید یا با دستور docker image prune ایمیج‌های بی‌استفاده را پاک کنید و دوباره شروع کنید."],
+                ["Delete old backups, or remove unused images with docker image prune, then start again."],
+            )
+        else:
+            _causes([raw.split("undone.", 1)[-1].strip()])
+    elif "error in your sql syntax" in low or "invalid input syntax for type" in low or "unterminated" in low:
         fa = "فایل بکاپ خراب یا ناقص است و دیتابیس آن را قبول نکرد."
         en = "The backup file is damaged or incomplete; the database refused it."
         ru = "Файл бэкапа повреждён или неполный; база его не приняла."
