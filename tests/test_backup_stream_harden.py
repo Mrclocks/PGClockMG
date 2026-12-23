@@ -129,6 +129,7 @@ def test_push_backup_file_includes_status_and_body(tmp_path, monkeypatch):
         def put(self, *a, **k):
             return _Resp()
 
+    monkeypatch.setattr(stream.time, "sleep", lambda s: None)
     monkeypatch.setattr(stream.httpx, "Client", _Client)
     monkeypatch.setattr(stream, "_normalize_dest_url", lambda u: "http://dest.example")
     result = stream.push_backup_file(path, dest_base_url="http://dest.example", token="tok")

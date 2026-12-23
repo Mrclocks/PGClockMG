@@ -870,6 +870,17 @@ async def api_stream_status(token: str):
     }
 
 
+@app.get("/api/stream/receive/{token}")
+async def api_stream_resume_point(token: str):
+    """After a cut connection the source asks here where to go on."""
+    from app.services.backup_stream import resume_offset
+
+    try:
+        return resume_offset(token)
+    except FileNotFoundError:
+        raise HTTPException(404, "listener_not_found")
+
+
 @app.put("/api/stream/receive/{token}")
 @app.post("/api/stream/receive/{token}")
 async def api_stream_receive(token: str, request: Request):
@@ -879,6 +890,7 @@ async def api_stream_receive(token: str, request: Request):
     filename = request.headers.get("X-Backup-Filename")
     sha = request.headers.get("X-Backup-Sha256")
     size_raw = request.headers.get("X-Backup-Size")
+    offset = request.headers.get("X-Backup-Offset") or ""
     expected_size = int(size_raw) if size_raw and size_raw.isdigit() else None
     try:
         result = await receive_stream(
@@ -887,6 +899,7 @@ async def api_stream_receive(token: str, request: Request):
             filename=filename,
             expected_sha256=sha,
             expected_size=expected_size,
+            offset=int(offset) if offset.isdigit() else 0,
         )
         return result
     except FileNotFoundError:
