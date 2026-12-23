@@ -173,7 +173,7 @@ def test_should_send_scheduled_telegram(monkeypatch):
     assert should_send_scheduled_telegram(
         {"telegram": {"enabled": True}},
         {"send_telegram": False},
-    ) is True  # telegram.enabled fallback
+    ) is False  # the schedule's own switch decides
 
     assert should_send_scheduled_telegram(
         {"telegram": {"enabled": False}},

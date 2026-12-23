@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -622,7 +623,6 @@ async def api_put_settings(body: SettingsPatch):
 
 @app.get("/api/telegram/status")
 async def api_telegram_status():
-    import asyncio
 
     cfg = load_settings()
     from app.services.backup_telegram import resolve_destinations, telegram_config
@@ -666,14 +666,13 @@ async def api_clear_last_error():
 async def api_update_status(force: bool = False):
     from app.services.backup_updater import check_for_update, get_update_job
 
-    info = check_for_update(current=APP_VERSION, force=force)
+    info = await asyncio.to_thread(check_for_update, current=APP_VERSION, force=force)
     job = get_update_job()
     return {**info, "job": job}
 
 
 @app.post("/api/update/apply")
 async def api_update_apply():
-    import asyncio
     from app.services.backup_updater import apply_update, get_update_job
 
     # Do not block the event loop on GitHub I/O — apply_update returns a running
@@ -689,10 +688,8 @@ async def api_update_apply():
 async def api_update_job():
     from app.services.backup_updater import get_update_job
 
-    job = get_update_job()
-    if not job:
-        raise HTTPException(404, "no_update_job")
-    return job
+    # After its restart the service has no job left; the version tells how it went.
+    return {"version": APP_VERSION, **(get_update_job() or {"status": "idle"})}
 
 
 @app.post("/api/password/change")

@@ -2849,32 +2849,6 @@ async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data:
     await _compose(job, "stop", *stop_svcs, timeout=120)
     data_dir = Path("/var/lib/postgresql/pasarguard")
     if wipe_data and data_dir.exists():
-        # Best-effort logical snapshot before irreversible volume wipe so a
-        # failed restore after align can still point operators at a dump.
-        try:
-            from app.config import BACKUP_DIR
-            from datetime import datetime, timezone
-
-            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            snap = BACKUP_DIR / f"ts-prewipe-{getattr(job, 'job_id', 'job')}-{stamp}.tgz"
-            # Tar the data dir while container is stopped (files consistent enough).
-            proc = await asyncio.create_subprocess_exec(
-                "tar", "-czf", str(snap), "-C", str(data_dir.parent), data_dir.name,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            out_b, _ = await proc.communicate()
-            if proc.returncode == 0 and snap.exists() and snap.stat().st_size > 64:
-                job.log(f"Pre-wipe Timescale volume snapshot → {snap}")
-                job._ts_prewipe_snapshot = str(snap)
-            else:
-                job.log(
-                    "Pre-wipe Timescale snapshot skipped: "
-                    + ((out_b or b"")[-200:]).decode("utf-8", errors="ignore")
-                )
-        except Exception as snap_exc:
-            job.log(f"Pre-wipe Timescale snapshot note: {snap_exc}")
         job.log(f"Resetting DB data directory {data_dir} for version alignment")
         shutil.rmtree(data_dir, ignore_errors=True)
         data_dir.mkdir(parents=True, exist_ok=True)

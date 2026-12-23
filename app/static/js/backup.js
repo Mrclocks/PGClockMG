@@ -50,7 +50,6 @@ const I18N = {
     errTelegramFailed: "ارسال به تلگرام انجام نشد.",
     errTelegramTestFailed: "تست تلگرام ناموفق بود. توکن و چت را بررسی کنید.",
     errWebhookUnsafe: "آدرس وب‌هوک مجاز نیست.",
-    errNoUpdateJob: "عملیات به‌روزرسانی فعالی نیست.",
     errValidation: "ورودی نامعتبر است. فیلدها را بررسی کنید.",
     errUnknown: "خطایی رخ داد. دوباره تلاش کنید.",
     authLoginTitle: "ورود به پنل بکاپ",
@@ -82,6 +81,7 @@ const I18N = {
     updateApplying: "در حال نصب به‌روزرسانی…",
     updateDone: "به‌روزرسانی نصب شد. سرویس در حال راه‌اندازی دوباره است.",
     updateFail: "به‌روزرسانی انجام نشد",
+    updateNoAnswer: "پنل بعد از به‌روزرسانی پاسخ نداد؛ وضعیت سرویس pg-backup را بررسی کنید",
     updateCheckFail: "بررسی آپدیت انجام نشد",
     errorCleared: "خطا پاک شد",
     secHealthTitle: "سلامت سرور و بکاپ",
@@ -277,7 +277,6 @@ const I18N = {
     errTelegramFailed: "Could not send to Telegram.",
     errTelegramTestFailed: "Telegram test failed. Check bot token and chat.",
     errWebhookUnsafe: "Webhook URL is not allowed.",
-    errNoUpdateJob: "No update job is running.",
     errValidation: "Invalid input. Check the fields and try again.",
     errUnknown: "Something went wrong. Please try again.",
     authLoginTitle: "Backup panel login",
@@ -309,6 +308,7 @@ const I18N = {
     updateApplying: "Installing update…",
     updateDone: "Update installed. The service is restarting.",
     updateFail: "Update failed",
+    updateNoAnswer: "the panel did not answer after the update; check the pg-backup service",
     updateCheckFail: "Could not check for updates",
     errorCleared: "Error cleared",
     secHealthTitle: "Server & backup health",
@@ -504,7 +504,6 @@ const I18N = {
     errTelegramFailed: "Не удалось отправить в Telegram.",
     errTelegramTestFailed: "Тест Telegram не удался. Проверьте токен и чат.",
     errWebhookUnsafe: "URL вебхука не разрешён.",
-    errNoUpdateJob: "Нет активного задания обновления.",
     errValidation: "Некорректный ввод. Проверьте поля.",
     errUnknown: "Произошла ошибка. Попробуйте ещё раз.",
     authLoginTitle: "Вход в панель бэкапа",
@@ -536,6 +535,7 @@ const I18N = {
     updateApplying: "Установка обновления…",
     updateDone: "Обновление установлено. Сервис перезапускается.",
     updateFail: "Обновление не удалось",
+    updateNoAnswer: "панель не ответила после обновления; проверьте службу pg-backup",
     updateCheckFail: "Не удалось проверить обновление",
     errorCleared: "Ошибка удалена",
     secHealthTitle: "Здоровье сервера и бэкапа",
@@ -1051,7 +1051,6 @@ function localizeApiError(detail, status) {
     telegram_failed: "errTelegramFailed",
     telegram_test_failed: "errTelegramTestFailed",
     webhook_url_unsafe: "errWebhookUnsafe",
-    no_update_job: "errNoUpdateJob",
     validation_failed: "errValidation",
     "Internal Server Error": "errServer",
   };
@@ -2583,21 +2582,21 @@ async function applyPanelUpdate() {
   try {
     // Backend returns a running job immediately (work is backgrounded).
     let job = await api("/api/update/apply", { method: "POST", body: "{}" });
+    const before = (await api("/api/update/job")).version;
+    let lost = 0; // seconds without an answer while the service restarts
     while (job && (job.status === "running" || job.status === "queued")) {
       const pct = Number(job.progress);
       setUpdateProgressUI(Number.isFinite(pct) ? pct : 5, t("updateApplying"), job.logs || []);
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => setTimeout(r, 1000));
       try {
-        job = await api("/api/update/job");
+        const next = await api("/api/update/job");
+        // A restarted service has no job any more; its version tells how it went.
+        if (next.status !== "idle") job = next;
+        else job = { ...job, status: next.version === before ? "error" : "success", error: "update_failed" };
+        lost = 0;
       } catch (_) {
-        // service may be restarting — treat as success path
-        job = {
-          status: "success",
-          progress: 100,
-          restart_scheduled: true,
-          logs: (job && job.logs) || [],
-        };
-        break;
+        lost += 1;
+        if (lost > 90) job = { ...job, status: "error", error: t("updateNoAnswer") };
       }
     }
     box?.classList.remove("is-running");

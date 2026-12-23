@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.config import BACKUP_SETTINGS_FILE, TELEGRAM_BOT_MAX_BYTES
 
 _LOCK = threading.RLock()
+log = logging.getLogger("pgclockmg.backup_settings")
 
 # Hours (0.5 = 30 minutes). Stored as interval_hours for backward compatibility.
 SCHEDULE_INTERVALS = (0.5, 1, 2, 3, 6, 8, 12, 24)
@@ -340,12 +343,14 @@ def normalize_integrity(patch: dict | None) -> dict:
 
 def _atomic_write(path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, ensure_ascii=False)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must not leave an empty file
         os.replace(tmp, path)
         try:
             os.chmod(path, 0o600)
@@ -375,17 +380,44 @@ def load_settings() -> dict:
             data = deepcopy(DEFAULT_SETTINGS)
             _atomic_write(BACKUP_SETTINGS_FILE, data)
             return data
-        try:
-            raw = json.loads(BACKUP_SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        return _merge(DEFAULT_SETTINGS, raw if isinstance(raw, dict) else {})
+        return _merge(DEFAULT_SETTINGS, _read_or_recover())
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _read_or_recover() -> dict:
+    """The saved settings; a damaged file is put aside and the previous copy comes back."""
+    raw = _read_json(BACKUP_SETTINGS_FILE)
+    if raw is not None:
+        return raw
+    previous = _read_json(_previous_file())
+    log.error("backup settings are damaged; %s", "previous copy restored" if previous else "defaults are used")
+    aside = BACKUP_SETTINGS_FILE.with_suffix(".damaged")
+    try:
+        os.replace(BACKUP_SETTINGS_FILE, aside)
+    except OSError:
+        return previous or {}  # unreadable, not damaged: leave the file alone
+    if previous:
+        _atomic_write(BACKUP_SETTINGS_FILE, previous)
+    return previous or {}
+
+
+def _previous_file() -> Path:
+    return BACKUP_SETTINGS_FILE.with_suffix(".previous")
 
 
 def update_settings(patch: dict) -> dict:
     with _LOCK:
         current = load_settings()
         merged = _merge(current, patch)
+        if merged != current:
+            _atomic_write(_previous_file(), current)
         _atomic_write(BACKUP_SETTINGS_FILE, merged)
         return merged
 

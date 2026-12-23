@@ -179,45 +179,66 @@ def _matched_table(m: re.Match) -> str:
     return ""
 
 
-def _statement_is_complete(text: str) -> bool:
-    """True when text ends a SQL statement outside any quoted literal.
+# One step outside a literal: skip to a quote, a parenthesis or a semicolon.
+_OUTSIDE = re.compile(r"""[^'"`();]*""")
+# The rest of a literal per quote; backslash escapes and doubled quotes are part of it.
+_INSIDE = {
+    q: re.compile(rf"(?:[^{q}\\]|\\.|{q}{q})*", re.DOTALL) for q in ("'", '"', "`")
+}
+_VALUES_SPLIT = re.compile(r"\bVALUES\b", re.IGNORECASE)
 
-    Tracks single/double quote and backtick state, backslash escapes and doubled
-    quotes, so a ';' or newline inside a string value never ends the statement.
+
+class _Statement:
+    """One INSERT read line by line: knows where it ends and how many rows it has.
+
+    A ';' or newline inside a string value never ends the statement. Every character
+    is looked at once, so a statement of a hundred thousand lines stays fast.
     """
-    quote: str | None = None
-    i = 0
-    n = len(text)
-    last_semicolon_at_end = False
-    while i < n:
-        c = text[i]
-        if quote:
-            if c == "\\":
-                i += 2
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.quote = ""
+        self.depth = 0
+        self.rows = 0
+        self.values = False
+
+    def feed(self, line: str) -> bool:
+        """Add a line; True when the statement is complete."""
+        self.lines.append(line)
+        text, i, n = line, 0, len(line)
+        if not self.values:
+            m = _VALUES_SPLIT.search(text)
+            if m:
+                self.values, i = True, m.end()
+        ended = False
+        while i < n:
+            if self.quote:
+                i = _INSIDE[self.quote].match(text, i).end()
+                if i < n:
+                    self.quote = ""
+                    i += 1
                 continue
-            if c == quote:
-                # '' inside a '-quoted literal is an escaped quote, not the end
-                if i + 1 < n and text[i + 1] == quote:
-                    i += 2
-                    continue
-                quote = None
+            m = _OUTSIDE.match(text, i)
+            if m.group().strip():
+                ended = False
+            i = m.end()
+            if i >= n:
+                break
+            c = text[i]
+            ended = c == ";"
+            if c in _INSIDE:
+                self.quote = c
+            elif c == "(":
+                self.rows += self.values and self.depth == 0
+                self.depth += 1
+            elif c == ")":
+                self.depth = max(self.depth - 1, 0)
             i += 1
-            continue
-        if c in "'\"`":
-            quote = c
-            i += 1
-            continue
-        if c == ";":
-            last_semicolon_at_end = True
-            i += 1
-            # only trailing whitespace may follow for the statement to be over
-            while i < n and text[i] in " \t\r\n":
-                i += 1
-            if i < n:
-                last_semicolon_at_end = False
-            continue
-        i += 1
-    return quote is None and last_semicolon_at_end
+        return ended
+
+    @property
+    def text(self) -> str:
+        return "".join(self.lines)
 
 
 @dataclass
@@ -266,8 +287,8 @@ def filter_sql_stream(src, dst, tables: set[str]) -> FilterStats:
     in_copy_table: str | None = None
     copy_dropping = False
 
-    pending: list[str] = []
-    pending_table: str | None = None
+    pending: _Statement | None = None
+    pending_table = ""
 
     line_iter = iter(src)
     for line in line_iter:
@@ -284,13 +305,10 @@ def filter_sql_stream(src, dst, tables: set[str]) -> FilterStats:
             write(line)
             continue
 
-        if pending_table is not None:
-            pending.append(line)
-            if _statement_is_complete("".join(pending)):
-                stmt = "".join(pending)
-                stats.add(pending_table, _count_value_tuples(stmt), measure(stmt))
-                pending = []
-                pending_table = None
+        if pending is not None:
+            if pending.feed(line):
+                stats.add(pending_table, pending.rows or 1, measure(pending.text))
+                pending = None
             continue
 
         m = _COPY_RE.match(line)
@@ -306,64 +324,21 @@ def filter_sql_stream(src, dst, tables: set[str]) -> FilterStats:
         m = _INSERT_RE.match(line)
         if m and _matched_table(m) in tables:
             table = _matched_table(m)
-            if _statement_is_complete(line):
-                stats.add(table, _count_value_tuples(line), measure(line))
+            statement = _Statement()
+            if statement.feed(line):
+                stats.add(table, statement.rows or 1, measure(line))
             else:
-                pending = [line]
-                pending_table = table
+                pending, pending_table = statement, table
             continue
 
         write(line)
 
     # An unterminated statement at EOF means the dump is truncated. Emit what was
     # buffered rather than silently swallowing it.
-    if pending:
-        stmt = "".join(pending)
-        write(stmt)
-        if pending_table:
-            stats.rows.pop(pending_table, None)
-            stats.bytes.pop(pending_table, None)
+    if pending is not None:
+        write(pending.text)
 
     return stats
-
-
-_VALUES_SPLIT = re.compile(r"\bVALUES\b", re.IGNORECASE)
-
-
-def _count_value_tuples(statement: str) -> int:
-    """Count row tuples in an INSERT ... VALUES statement, ignoring literals."""
-    parts = _VALUES_SPLIT.split(statement, maxsplit=1)
-    if len(parts) < 2:
-        return 1
-    body = parts[1]
-    quote: str | None = None
-    depth = 0
-    rows = 0
-    i = 0
-    n = len(body)
-    while i < n:
-        c = body[i]
-        if quote:
-            if c == "\\":
-                i += 2
-                continue
-            if c == quote:
-                if i + 1 < n and body[i + 1] == quote:
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-        if c in "'\"`":
-            quote = c
-        elif c == "(":
-            if depth == 0:
-                rows += 1
-            depth += 1
-        elif c == ")":
-            depth = max(depth - 1, 0)
-        i += 1
-    return rows or 1
 
 
 def _sql_files(root: Path) -> list[Path]:
