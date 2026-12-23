@@ -95,7 +95,7 @@ def can_convert_databases(source_db: str | None, target_db: str | None) -> bool:
 
 def _import_panel(
     panel_id: str, title: str, icon: str, engines: list[str], *, file: dict[str, str],
-    experimental: bool = True, admins: bool = True,
+    experimental: bool = True, admins: bool = True, users_only: bool = False,
 ) -> PanelInfo:
     """Panels moved by ``migrators/panel_import.py``; they differ only in their files."""
     warnings = {
@@ -118,6 +118,20 @@ def _import_panel(
             "Старая панель на этом сервере будет остановлена, чтобы освободить порты; ничего не удаляется.",
         ],
     }
+    everything = {
+        "en": f"Everything from {title}: users, inbounds, hosts, groups and certificates. Old links keep working.",
+        "fa": f"همه‌چیز از {title}: کاربر، اینباند، هاست، گروه و سرتیفیکیت. لینک‌های قدیمی کار می‌کنند.",
+        "ru": f"Всё из {title}: пользователи, inbound, хосты, группы, сертификаты. Старые ссылки работают.",
+    }
+    if users_only:
+        everything = {
+            "en": f"All users of {title} with their UUIDs and limits. Old links keep working.",
+            "fa": f"همهٔ کاربران {title} با همان UUID و محدودیت‌ها. لینک‌های قدیمی کار می‌کنند.",
+            "ru": f"Все пользователи {title} с их UUID и лимитами. Старые ссылки работают.",
+        }
+        warnings["en"][2] = "Users join your PasarGuard and get its inbounds; Hiddify's own inbounds are not moved."
+        warnings["fa"][2] = "کاربران به پاسارگارد شما اضافه می‌شوند و اینباندهای آن را می‌گیرند؛ اینباندهای هیدیفای منتقل نمی‌شود."
+        warnings["ru"][2] = "Пользователи добавятся в ваш PasarGuard и получат его inbound; inbound Hiddify не переносятся."
     if not admins:
         warnings["en"].append("Admins cannot be moved (their password format differs).")
         warnings["fa"].append("ادمین‌ها منتقل نمی‌شوند (قالب رمزشان فرق دارد).")
@@ -125,11 +139,7 @@ def _import_panel(
     return PanelInfo(
         id=panel_id, name={lang: title for lang in ("en", "fa", "ru")}, icon=icon,
         support_level="experimental" if experimental else "full", subscription_mode="redirect",
-        description={
-            "en": f"Everything from {title}: users, inbounds, hosts, groups and certificates. Old links keep working.",
-            "fa": f"همه‌چیز از {title}: کاربر، اینباند، هاست، گروه و سرتیفیکیت. لینک‌های قدیمی کار می‌کنند.",
-            "ru": f"Всё из {title}: пользователи, inbound, хосты, группы, сертификаты. Старые ссылки работают.",
-        },
+        description=everything,
         warnings=warnings,
         prerequisites=PanelPrerequisites(
             pasarguard_required=True, pasarguard_required_before=True,
@@ -224,63 +234,14 @@ PANELS: dict[str, PanelInfo] = {
         file={"en": "s-ui.db", "fa": "فایل s-ui.db", "ru": "s-ui.db"},
     ),
 
-    "hiddify": PanelInfo(
-        id="hiddify",
-        name={"en": "Hiddify Manager", "fa": "Hiddify Manager", "ru": "Hiddify Manager"},
-        icon="🔮",
-        support_level="partial",
-        subscription_mode="redirect",
-        enabled=True,
-        coming_soon=False,
-        description={
-            "en": "Users + subscription redirect only. JSON → group hiddify-test → same UUIDs → pg-redirect. Inbounds/proxies/admins are NOT migrated.",
-            "fa": "فقط کاربران + ریدایرکت اشتراک. JSON → گروه hiddify-test → همان UUID → pg-redirect. اینباند/پروکسی/ادمین منتقل نمی‌شود.",
-            "ru": "Только пользователи + redirect. JSON → группа hiddify-test → те же UUID → pg-redirect. Inbound/proxy/admins НЕ переносятся.",
+    "hiddify": _import_panel(
+        "hiddify", "Hiddify Manager", "🔮", ["mysql", "mariadb"],
+        file={
+            "en": "the JSON export from the panel, or its SQL dump",
+            "fa": "فایل JSON خروجی پنل، یا دامپ SQL",
+            "ru": "JSON-экспорт панели или SQL-дамп",
         },
-        warnings={
-            "en": [
-                "Scope is users + old-link redirect only — configure inbounds/proxies yourself in PasarGuard.",
-                "Creates group hiddify-test; imports users with preserved UUID; redirects like 3x-ui.",
-                "Trojan passwords come from the export when present; otherwise they are derived from UUID (clients may need update).",
-                "PasarGuard MUST be installed before migration (any DB engine).",
-                "Upload Hiddify JSON Export backup (or use live panel / current.json on this server).",
-                "Previous user links keep working via pg-redirect on port 443 (and Hiddify tls_ports).",
-                "Uses Hiddify SSL certs from /opt/hiddify-manager/ssl when present so old domains keep working.",
-                "Create the PasarGuard owner account before migration (admins are not migrated).",
-            ],
-            "fa": [
-                "محدوده فقط کاربران + ریدایرکت لینک قدیمی است — اینباند/پروکسی را خودتان در پاسارگارد بسازید.",
-                "گروه hiddify-test ساخته می‌شود؛ کاربران با حفظ UUID وارد می‌شوند؛ ریدایرکت مثل 3x-ui.",
-                "رمز Trojan اگر در export باشد همان استفاده می‌شود؛ وگرنه از UUID ساخته می‌شود (کلاینت ممکن است آپدیت بخواهد).",
-                "PasarGuard باید قبل از مهاجرت نصب باشد (هر نوع دیتابیس).",
-                "بکاپ JSON Export هیدیفای را آپلود کنید (یا پنل زنده / current.json روی همین سرور).",
-                "لینک‌های قبلی کاربران با pg-redirect روی پورت 443 (و tls_ports هیدیفای) کار می‌کنند.",
-                "اگر موجود باشد از سرتیفیکیت‌های /opt/hiddify-manager/ssl استفاده می‌شود تا دامنه قدیمی بماند.",
-                "قبل از مهاجرت حساب Owner پاسارگارد را بسازید (ادمین‌ها منتقل نمی‌شوند).",
-            ],
-            "ru": [
-                "Область: только пользователи + redirect старых ссылок — inbound/proxy настройте в PasarGuard.",
-                "Создаётся группа hiddify-test; пользователи с UUID; redirect как 3x-ui.",
-                "Пароли Trojan берутся из export при наличии; иначе из UUID (клиентам может понадобиться обновление).",
-                "PasarGuard должен быть установлен заранее (любая СУБД).",
-                "Загрузите JSON Export Hiddify (или live / current.json на этом сервере).",
-                "Старые ссылки работают через pg-redirect на 443 (и tls_ports Hiddify).",
-                "При наличии берутся сертификаты /opt/hiddify-manager/ssl для старых доменов.",
-                "Создайте owner PasarGuard до миграции (админы не переносятся).",
-            ],
-        },
-        prerequisites=PanelPrerequisites(
-            pasarguard_required=True,
-            pasarguard_required_before=True,
-            source_panel_required=False,
-            source_panel_required_before=False,
-            install_notes={
-                "en": "1) Install PasarGuard and create owner. 2) Upload Hiddify JSON Export. Old links redirect automatically.",
-                "fa": "۱) PasarGuard را نصب و Owner بسازید. ۲) بکاپ JSON هیدیفای را آپلود کنید. لینک‌های قبلی خودکار ریدایرکت می‌شوند.",
-                "ru": "1) Установите PasarGuard и создайте owner. 2) Загрузите JSON Export Hiddify. Старые ссылки редиректятся автоматически.",
-            },
-        ),
-        supported_source_dbs=["mysql", "mariadb"],
+        experimental=False, admins=False, users_only=True,
     ),
 
     "pasarguard": PanelInfo(

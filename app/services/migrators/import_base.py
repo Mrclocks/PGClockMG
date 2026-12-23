@@ -477,7 +477,6 @@ class ImportBase(BaseMigrator):
         work_dir: Path | None = None,
         extra_ports: list[int] | None = None,
         prefer_given_certificate: bool = False,
-        stop_competing: bool = True,
     ) -> tuple[bool, str]:
         """Install native pg-redirect so old x-ui /sub links keep working.
 
@@ -553,7 +552,6 @@ class ImportBase(BaseMigrator):
                 ssl_cert=cert_pem,
                 ssl_key=key_pem,
                 extra_ports=extra_ports,
-                stop_competing=stop_competing,
             )
         if ok:
             return True, ""
@@ -575,8 +573,7 @@ class ImportBase(BaseMigrator):
                     ssl_cert=generated[0],
                     ssl_key=generated[1],
                     extra_ports=extra_ports,
-                    stop_competing=stop_competing,
-                )
+                    )
                 if ok2 or await pg_redirect_is_active(self):
                     self.job.log("pg-redirect active with self-signed TLS")
                     self._redirect_tls_src = "self-signed"

@@ -77,24 +77,14 @@ def validate_migration(params: dict) -> dict:
         errors.extend(_validate_marzban(source_db, target_db, upload_path, upload_analysis, bundle_status))
     elif panel_id in IMPORTERS:
         errors.extend(_validate_import(panel_id, upload_path, bundle_status))
-    elif panel_id == "hiddify":
-        errors.extend(_validate_hiddify(upload_path, bundle_status, upload_analysis))
     elif panel_id == "pasarguard":
         if not (PASARGUARD_DATA / "db.sqlite3").exists() and not upload_path:
             errors.append(_msg("PasarGuard database or backup upload required", "دیتابیس یا بکاپ PasarGuard لازم است", "Нужна БД или копия PasarGuard"))
 
-    if source_db != target_db and panel_id != "hiddify" and panel_id not in IMPORTERS:
+    # Only a live source needs a login; dumps are read in a temporary server.
+    if source_db != target_db and panel_id not in IMPORTERS and not upload_path and not bundle_status:
         errors.extend(validate_db_credentials(params, "source"))
-
-    # Hiddify JSON import runs inside PasarGuard container — no wizard DB passwords
-    if panel_id not in ("hiddify",):
-        errors.extend(validate_db_credentials(params, "target"))
-    elif panel_id == "hiddify" and not is_pasarguard_installed():
-        errors.append(_msg(
-            "PasarGuard must be installed first",
-            "ابتدا PasarGuard را نصب کنید",
-            "Сначала установите PasarGuard",
-        ))
+    errors.extend(validate_db_credentials(params, "target"))
 
     return {"ok": len(errors) == 0, "errors": errors}
 
@@ -183,31 +173,6 @@ def _validate_import(panel_id: str, upload_path, bundle_status=None) -> list:
             "The old panel is not on this server — upload its database",
             "پنل قبلی روی این سرور نیست — دیتابیسش را آپلود کنید",
             "Старой панели нет на сервере — загрузите её базу",
-        ))
-    return errors
-
-
-def _validate_hiddify(upload_path, bundle_status=None, upload_analysis=None) -> list:
-    errors = []
-    if not is_pasarguard_installed():
-        errors.append(_msg(
-            "PasarGuard must be installed first",
-            "ابتدا PasarGuard را نصب کنید",
-            "Сначала установите PasarGuard",
-        ))
-    from app.services.prerequisites import is_hiddify_installed
-
-    has_source = bool(upload_path) or (bundle_status and bundle_status.get("complete"))
-    has_source = has_source or is_hiddify_installed()
-    if upload_analysis and upload_analysis.get("backup_ok"):
-        has_source = True
-    if upload_analysis and upload_analysis.get("paths", {}).get("hiddify_json"):
-        has_source = True
-    if not has_source:
-        errors.append(_msg(
-            "Hiddify JSON Export not found — upload backup",
-            "بکاپ JSON هیدیفای یافت نشد — آپلود کنید",
-            "JSON Export Hiddify не найден — загрузите копию",
         ))
     return errors
 

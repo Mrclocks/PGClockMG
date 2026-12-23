@@ -121,7 +121,6 @@ def test_restore_installs_without_stopping_other_services(tmp_path, monkeypatch)
     mig = _Mig()
     out = asyncio.run(ro.restore_pg_redirect_from_backup(mig, root, tmp_path, run_selftest=False))
     assert out["present"] and out["installed"]
-    assert calls["stop_competing"] is False
     assert calls["listen_port"] == 2096 and calls["extra_ports"] == [2097]
     assert calls["config_override"]["port"] == 2096
     assert calls["mapping"].is_file()
@@ -189,19 +188,19 @@ def test_restore_corrupt_config_is_soft(tmp_path):
     assert out["present"] and not out["installed"] and out["messages"]
 
 
-def test_install_no_stop_competing_never_touches_other_services(tmp_path):
+def test_install_never_touches_other_services(tmp_path):
     mapping = tmp_path / "mapping.json"
     mapping.write_text(json.dumps({"mappings": {}}), encoding="utf-8")
     mig = _Mig()
     ok, _ = asyncio.run(ro.install_pg_redirect(
         mig, mapping, listen_port=443, redirect_base="", panel="hiddify",
-        config_override=_cfg(port=443), stop_competing=False,
+        config_override=_cfg(port=443),
     ))
     assert ok
     joined = "\n".join(mig.cmds)
     assert "systemctl stop x-ui" not in joined
     assert "hiddify-nginx" not in joined
-    assert "docker stop" not in joined
+    assert "docker stop" not in joined and "fuser" not in joined
     cfg = json.loads((tmp_path / "pg-redirect-config.json").read_text(encoding="utf-8"))
     assert cfg["port"] == 443 and cfg["pasarguard_env"]
 

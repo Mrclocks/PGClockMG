@@ -7,7 +7,6 @@ from app.panels import PANELS
 from app.services.panel_import import IMPORTERS
 from app.services.panel_import.live import is_installed
 from app.services.prerequisites import (
-    is_hiddify_installed,
     is_marzban_installed,
 )
 
@@ -106,7 +105,6 @@ def get_upload_requirements(
 ) -> dict:
     """Return upload policy and slot list for the wizard."""
     marzban_live = is_marzban_installed()
-    hiddify_live = is_hiddify_installed()
 
     upload_mode = "none"
     slots: list[dict] = []
@@ -145,6 +143,8 @@ def get_upload_requirements(
         engines = PANELS[panel_id].supported_source_dbs
         accept = [".db", ".sqlite3"] if "sqlite" in engines else []
         accept += [".sql", ".gz", ".dump"] if engines != ["sqlite"] else []
+        if panel_id == "hiddify":
+            accept.append(".json")
         slots = [
             _slot("bundle_zip", False, exclusive=True),
             _slot("database", True, accept=accept, db_types=engines, hint={
@@ -156,40 +156,6 @@ def get_upload_requirements(
         ]
         if panel_id in ("marzneshin", "rebecca"):
             slots.insert(3, _slot("xray_config", False))
-
-    elif panel_id == "hiddify":
-        hiddify_json_slot = _slot(
-            "database",
-            not hiddify_live,
-            accept=[".json"],
-            db_types=["mysql", "mariadb"],
-            label={
-                "en": "Hiddify JSON backup",
-                "fa": "بکاپ JSON هیدیفای",
-                "ru": "JSON бэкап Hiddify",
-            },
-            hint={
-                "en": "Upload the panel JSON Export file only",
-                "fa": "فقط فایل JSON Export پنل را آپلود کنید",
-                "ru": "Загрузите только JSON Export панели",
-            },
-        )
-        if hiddify_live:
-            upload_mode = "optional"
-            reason = {
-                "en": "Live Hiddify found — JSON Export upload optional if migrating another backup",
-                "fa": "هیدیفای روی سرور یافت شد — آپلود بکاپ JSON اختیاری است",
-                "ru": "Hiddify на сервере найден — загрузка JSON опциональна",
-            }
-            slots = [hiddify_json_slot]
-        else:
-            upload_mode = "required"
-            reason = {
-                "en": "Upload Hiddify JSON Export backup",
-                "fa": "بکاپ JSON Export هیدیفای را آپلود کنید",
-                "ru": "Загрузите JSON Export Hiddify",
-            }
-            slots = [hiddify_json_slot]
 
     elif panel_id == "pasarguard":
         upload_mode = "optional"
@@ -203,11 +169,10 @@ def get_upload_requirements(
             _slot("database", False, accept=[".sqlite3", ".sql"], db_types=["sqlite", "mysql", "mariadb", "postgresql"]),
         ]
 
-    allow_zip = allow_separate = panel_id != "hiddify"
     return {
         "upload_mode": upload_mode,
-        "allow_zip": allow_zip,
-        "allow_separate": allow_separate,
+        "allow_zip": True,
+        "allow_separate": True,
         "reason": reason,
         "slots": slots,
     }
@@ -219,7 +184,7 @@ def _marzban_slots(source_db: str | None) -> list[dict]:
     if db == "sqlite":
         slots.append(_slot("database", True, accept=[".sqlite3", ".db"], db_types=["sqlite"]))
     else:
-        slots.append(_slot("database", True, accept=[".sql"], db_types=["mysql", "mariadb"]))
+        slots.append(_slot("database", True, accept=[".sql", ".gz"], db_types=["mysql", "mariadb"]))
     slots.extend([
         _slot("env", False),
         _slot("xray_config", False),

@@ -95,9 +95,9 @@ def _validate_slot_file(
 
     rules = {
         "bundle_zip": [".zip", ".gz", ".tgz", ".tar"],
-        "database": [".sqlite3", ".db", ".sql", ".json"] if panel_id == "hiddify" else (
-            [".sqlite3", ".db", ".sql"] if not source_db else (
-                [".sqlite3", ".db"] if source_db == "sqlite" else [".sql", ".json"]
+        "database": (
+            [".sqlite3", ".db", ".sql", ".gz", ".json"] if not source_db else (
+                [".sqlite3", ".db"] if source_db == "sqlite" else [".sql", ".gz", ".json"]
             )
         ),
         "env": [".env", ".txt"],
@@ -302,29 +302,17 @@ def _database_slot_ok(
     source_db: str | None,
     panel_id: str | None,
 ) -> bool:
-    """Mark database slot complete for sqlite/sql/Hiddify JSON uploads."""
+    """Mark database slot complete for an uploaded database file."""
     if not dest.exists():
         return False
     ext = dest.suffix.lower()
     cats = analysis.get("categories") or {}
-    paths = analysis.get("paths") or {}
-    if panel_id == "hiddify" or analysis.get("panel_hint") == "hiddify":
-        return bool(
-            paths.get("hiddify_json")
-            or cats.get("database_hiddify_json", 0) > 0
-            or ext == ".json"
-            or cats.get("database_sql", 0) > 0
-            or ext == ".sql"
-        )
+    if panel_id in IMPORTERS or analysis.get("panel_hint") in IMPORTERS:
+        return bool(analysis.get("backup_ok"))
     if source_db == "sqlite":
         return cats.get("database_sqlite", 0) > 0 or ext in (".sqlite3", ".db")
     if source_db in ("mysql", "mariadb"):
-        return (
-            cats.get("database_sql", 0) > 0
-            or ext == ".sql"
-            or cats.get("database_hiddify_json", 0) > 0
-            or (ext == ".json" and analysis.get("panel_hint") == "hiddify")
-        )
+        return cats.get("database_sql", 0) > 0 or ext in (".sql", ".gz")
     return True
 
 

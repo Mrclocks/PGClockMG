@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from types import ModuleType
 
-from app.services.panel_import import marzneshin, rebecca, remnawave, sui, xui
+from app.services.panel_import import hiddify, marzneshin, rebecca, remnawave, sui, xui
 from app.services.panel_import.source_db import SourceDb
 
 # Order matters: the most specific schema is tried first.
 IMPORTERS: dict[str, ModuleType] = {
     "remnawave": remnawave, "rebecca": rebecca, "marzneshin": marzneshin, "s-ui": sui, "3x-ui": xui,
+    "hiddify": hiddify,
 }
 
 

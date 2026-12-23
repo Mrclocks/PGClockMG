@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import re
+import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.config import XUI_DB_PATHS
+from app.config import HIDDIFY_DIR, HIDDIFY_MYSQL_PASS, XUI_DB_PATHS
 from app.services.panel_import.source_db import is_sqlite
 
 
@@ -37,8 +43,14 @@ INSTALLS: dict[str, Install] = {
         compose_dirs=("/opt/rebecca",), data_dir="/var/lib/rebecca",
         sqlite=("/var/lib/rebecca/db.sqlite3",), units=("rebecca",),
     ),
+    "hiddify": Install(data_dir=str(HIDDIFY_DIR), units=(
+        "hiddify-panel", "hiddify-panel-background-tasks", "hiddify-nginx", "hiddify-haproxy", "hiddify-xray",
+        "hiddify-singbox", "hiddify-ssh-liberty-bridge", "hiddify-cli", "mtproto-proxy", "mtproxy",
+    )),
     "remnawave": Install(compose_dirs=("/opt/remnawave",), services=("remnawave-db",)),
 }
+# Programs that only an old panel or its converter runs.
+_PANEL_PROGRAMS = {"x-ui", "3x-ui", "sui", "s-ui", "redirect-server"}
 _COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml")
 
 # The dump tools read the password from the container's own environment.
@@ -68,6 +80,8 @@ def live_sqlite(panel: str) -> Path | None:
 
 
 def is_installed(panel: str) -> bool:
+    if panel == "hiddify":
+        return HIDDIFY_DIR.is_dir()
     return panel in INSTALLS and bool(compose_dir(panel) or live_sqlite(panel))
 
 
@@ -97,6 +111,24 @@ def _database_container(panel: str) -> str:
     return ""
 
 
+def _hiddify_dump(target: Path) -> None:
+    """Hiddify runs MariaDB on the host; root logs in through the socket."""
+    password = HIDDIFY_MYSQL_PASS.read_text(encoding="utf-8").strip() if HIDDIFY_MYSQL_PASS.is_file() else ""
+    tool = shutil.which("mariadb-dump") or shutil.which("mysqldump") or "mysqldump"
+    error = ""
+    for login in (["-uroot"], ["-uhiddifypanel", "-h127.0.0.1"]):
+        with open(target, "wb") as out:
+            r = subprocess.run(
+                [tool, *login, "--single-transaction", "--no-tablespaces", "hiddifypanel"],
+                stdout=out, stderr=subprocess.PIPE, timeout=1800, env={**os.environ, "MYSQL_PWD": password},
+            )
+        if r.returncode == 0:
+            return
+        error = r.stderr.decode(errors="replace")[-300:]
+    target.unlink(missing_ok=True)
+    raise RuntimeError(f"The Hiddify database could not be read: {error}")
+
+
 def _dump_to(container: str, target: Path) -> None:
     with open(target, "wb") as out:
         r = subprocess.run(
@@ -111,6 +143,12 @@ async def fetch(panel: str, work: Path) -> Path | None:
     """Database file or fresh dump of the panel installed on this server."""
     if panel not in INSTALLS:
         return None
+    if panel == "hiddify":
+        if not HIDDIFY_DIR.is_dir():
+            return None
+        target = work / "hiddify-live.sql"
+        await asyncio.to_thread(_hiddify_dump, target)
+        return target
     container = await asyncio.to_thread(_database_container, panel)
     if container:
         target = work / f"{panel}-live.sql"
@@ -139,3 +177,25 @@ def switch_off(panel: str) -> list[list[str]]:
 def switch_on(undo: list[list[str]]) -> None:
     for command in undo:
         _sh(command, timeout=180)
+
+
+def _listeners(port: int) -> dict[int, str]:
+    """pid → program listening on a TCP port."""
+    _ok, out = _sh(["ss", "-Hlntp", f"sport = :{int(port)}"], timeout=10)
+    return {int(pid): name for name, pid in re.findall(r'"([^"]+)",pid=(\d+)', out)}
+
+
+def free_port(port: int) -> bool:
+    """True when nothing listens on ``port``. Leftovers of an old panel are ended first."""
+    for step in range(12):
+        holders = _listeners(port)
+        if not holders:
+            _ok, out = _sh(["ss", "-Hlnt", f"sport = :{int(port)}"], timeout=10)
+            if not out:
+                return True
+        for pid, name in holders.items():
+            if name in _PANEL_PROGRAMS and step in (2, 8):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM if step == 2 else signal.SIGKILL)
+        time.sleep(0.5)
+    return False

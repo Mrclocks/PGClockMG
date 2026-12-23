@@ -7,6 +7,7 @@ matching engine and read from there, so the importers only ever see rows as dict
 from __future__ import annotations
 
 import gzip
+import json
 import re
 import shutil
 import sqlite3
@@ -91,6 +92,34 @@ def open_postgres(dsn: dict) -> SourceDb:
     return SourceDb(conn, _information_schema(conn, "'public'"))
 
 
+class _JsonSource(SourceDb):
+    """An export made of named lists of rows."""
+
+    def __init__(self, data: dict):
+        lists = {k: [r for r in v if isinstance(r, dict)] for k, v in data.items() if isinstance(v, list)}
+        super().__init__(None, {k: set().union(*(r.keys() for r in v)) for k, v in lists.items()})
+        self._lists = lists
+        self.engine = "json"
+
+    def rows(self, table: str, order: str = "") -> Iterator[dict]:
+        return iter(self._lists.get(table) or [])
+
+    def count(self, table: str) -> int:
+        return len(self._lists.get(table) or [])
+
+    def close(self) -> None:
+        pass
+
+
+def open_json(path: Path) -> SourceDb | None:
+    """A Hiddify export, or None for any other JSON file."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return _JsonSource(data) if isinstance(data, dict) and "hconfigs" in data and "users" in data else None
+
+
 def _information_schema(conn: Any, schema: str) -> dict[str, set[str]]:
     tables: dict[str, set[str]] = {}
     with conn.cursor() as cur:
@@ -145,6 +174,8 @@ def candidates(root: Path) -> list[Path]:
             continue
         if is_sqlite(p) or (p.name.lower().endswith((".sql", ".sql.gz", ".dump", ".gz")) and dump_engine(p)):
             found.append(p)
+        elif p.suffix.lower() == ".json" and b'"hconfigs"' in p.read_bytes() and open_json(p):
+            found.append(p)
     return sorted(found, key=lambda p: ("bak" in p.name.lower(), -p.stat().st_size))
 
 
@@ -155,6 +186,8 @@ async def open_source(migrator: Any, path: Path, work: Path) -> SourceDb:
         local = work / "source.sqlite3"
         copy_sqlite(path, local)
         return open_sqlite(local)
+    if path.suffix.lower() == ".json" and (export := open_json(path)):
+        return export
     engine = dump_engine(path)
     if not engine:
         raise RuntimeError(f"{path.name} is not a SQLite database or an SQL dump")

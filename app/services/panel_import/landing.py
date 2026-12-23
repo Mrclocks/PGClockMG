@@ -103,7 +103,8 @@ def subscription_token(user_id: int, secret: str) -> str:
 class Landing:
     """One open target database plus everything worth telling the operator."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, merge: bool = False):
+        """``merge`` keeps the users and inbounds that are already in the database."""
         self.path = Path(path)
         self.db = sqlite3.connect(str(self.path))
         self.db.row_factory = sqlite3.Row
@@ -115,8 +116,14 @@ class Landing:
         self.notes: Counter[str] = Counter()
         self.samples: dict[str, list[str]] = {}
         # A new panel comes with a sample core; its inbounds would sit next to ours.
-        for table in ("inbounds_groups_association", "hosts", "inbounds", "core_configs"):
-            self.db.execute(f"DELETE FROM {table}")
+        self.merge = merge
+        if merge:
+            self.tags = {r["tag"]: r["id"] for r in self.db.execute("SELECT id, tag FROM inbounds")}
+            self._names["users"] = {r[0].casefold() for r in self.db.execute("SELECT username FROM users")}
+            self._names["groups"] = {r[0].casefold() for r in self.db.execute("SELECT name FROM groups")}
+        else:
+            for table in ("inbounds_groups_association", "hosts", "inbounds", "core_configs"):
+                self.db.execute(f"DELETE FROM {table}")
         self._kept_admins = {
             r["username"].casefold(): r["id"] for r in self.db.execute("SELECT id, username FROM admins")
         }
@@ -124,6 +131,9 @@ class Landing:
 
     def finish(self) -> None:
         """Existing nodes run the first imported core that has work to do."""
+        if self.merge:
+            self.db.commit()
+            return
         for row in self.db.execute("SELECT id, config FROM core_configs ORDER BY id").fetchall():
             if json.loads(row["config"])["inbounds"]:
                 self.db.execute("UPDATE nodes SET core_config_id=?", (row["id"],))
@@ -161,7 +171,8 @@ class Landing:
 
     def unique(self, kind: str, name: Any, limit: int, fallback: str) -> str:
         """A name that is unique without regard to case, the way MySQL compares it."""
-        base = re.sub(r"[\x00-\x1f]", "", str(name or "")).strip()[:limit] or fallback
+        base = re.sub(r"[\x00-\x1f]", "", str(name or "")).strip()
+        base = base.replace("/", "-")[:limit] or fallback  # names are part of API paths
         name, n, used = base, 1, self._names[kind]
         while name.casefold() in used:
             n += 1
@@ -171,6 +182,15 @@ class Landing:
         if n > 1 and kind == "users":
             self.note("renamed_user", f"{base} → {name}")
         return name
+
+    def by_uuid(self) -> dict[str, dict]:
+        """Users already here, by VLESS id."""
+        found = {}
+        for row in self.db.execute("SELECT id, username, proxy_settings FROM users"):
+            uid = ((as_json(row["proxy_settings"], {}) or {}).get("vless") or {}).get("id")
+            if uid:
+                found[str(uid)] = {"id": row["id"], "username": row["username"]}
+        return found
 
     # ── configuration ────────────────────────────────────────────────
 
@@ -262,6 +282,10 @@ class Landing:
         return self.insert("hosts", **row)
 
     def group(self, name: Any, tags: Iterable[str], *, disabled: bool = False) -> int:
+        if self.merge:  # a second run uses the group of the first
+            row = self.db.execute("SELECT id FROM groups WHERE name=?", (str(name),)).fetchone()
+            if row:
+                return int(row["id"])
         gid = self.insert(
             "groups", name=self.unique("groups", name, 64, "group"), is_disabled=int(disabled),
         )

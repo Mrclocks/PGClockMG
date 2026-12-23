@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from app.config import BACKUP_DIR, PASARGUARD_DATA, PASARGUARD_ENV
 from app.services import certificates
+from app.services.detect_upload import identify_folder
 from app.services.env_migration import _parse_env_lines, _set_env_var_simple, read_env_var
 from app.services.migrators.import_base import ImportBase, detect_public_ip, host_points_to_this_server
 from app.services.panel_import import IMPORTERS, identify, live
@@ -57,11 +58,15 @@ class PanelImportMigrator(ImportBase):
             importer = IMPORTERS[panel]
             files = await asyncio.to_thread(self._side_files, panel, root)
             old = importer.listen(source, files["env"])
+            merge = getattr(importer, "MERGES", False)
+            if hasattr(importer, "certificate_files"):
+                importer.certificate_files(source, work / "tls")
+                files["roots"].append(work / "tls")
             files["address"] = _public_host(old) or detect_public_ip()
 
             job.set_progress(20, "Preparing a new PasarGuard database...")
             land = work / "new.sqlite3"
-            replaced = await self._base_database(env_before, land)
+            replaced = await self._base_database(env_before, land, keep_all=merge)
 
             job.set_progress(35, "Converting users, inbounds, hosts and groups...")
             summary = await asyncio.to_thread(self._convert, importer, source, land, files)
@@ -73,7 +78,7 @@ class PanelImportMigrator(ImportBase):
             mapping.write_text(json.dumps(summary.pop("mapping"), ensure_ascii=False), encoding="utf-8")
 
             job.set_progress(50, "Checking certificates...")
-            certs = await asyncio.to_thread(self._certificates, land, files["roots"])
+            certs = {} if merge else await asyncio.to_thread(self._certificates, land, files["roots"])
             old_pair = await asyncio.to_thread(self._old_link_certificate, old, files["roots"])
 
             job.set_progress(58, "Stopping the panels...")
@@ -92,7 +97,7 @@ class PanelImportMigrator(ImportBase):
 
             job.set_progress(65, "Writing the new database...")
             land_db = PASARGUARD_DATA / "db.sqlite3"
-            self._xui_source_clients = summary["users"]
+            self._xui_source_clients = summary["total"]
             await asyncio.to_thread(copy_sqlite, land, land_db)
             if target_db != "sqlite":
                 job.set_progress(70, f"Converting to {target_db}...")
@@ -131,6 +136,9 @@ class PanelImportMigrator(ImportBase):
         if upload and Path(upload).exists():
             root = await asyncio.to_thread(_unpack, Path(upload), work / "upload")
             paths = await asyncio.to_thread(candidates, root)
+            best = await asyncio.to_thread(identify_folder, root)
+            if best:
+                paths.sort(key=lambda p: str(p) != best["path"])
             if not paths:
                 raise RuntimeError("The upload holds no database file (SQLite or SQL dump)")
         else:
@@ -177,7 +185,7 @@ class PanelImportMigrator(ImportBase):
 
     # ── target database ──────────────────────────────────────────────
 
-    async def _base_database(self, env: str, land: Path) -> int:
+    async def _base_database(self, env: str, land: Path, *, keep_all: bool = False) -> int:
         """Current-schema SQLite holding what the installed panel keeps.
 
         Returns how many users the installed panel had (they are replaced).
@@ -194,9 +202,13 @@ class PanelImportMigrator(ImportBase):
             await _ensure_db_running(self, self.params["target_db"])
             await exact_copy(self, direct_database_url(env), url, drop_bad_rows=True)
         except Exception as exc:  # noqa: BLE001 - a broken install must not block the import
+            if keep_all:
+                raise RuntimeError(f"The installed panel's data could not be read: {exc}") from exc
             self.job.log(f"The installed panel's data could not be read ({exc}); starting from an empty one")
             await asyncio.to_thread(copy_sqlite, blank, land)
         blank.unlink(missing_ok=True)
+        if keep_all:
+            return 0
         with sqlite3.connect(land) as db:
             users = db.execute("SELECT count(*) FROM users").fetchone()[0]
             tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
@@ -206,20 +218,25 @@ class PanelImportMigrator(ImportBase):
         return users
 
     def _convert(self, importer, source: SourceDb, land: Path, files: dict) -> dict:
-        landing = Landing(land)
+        merge = getattr(importer, "MERGES", False)
+        landing = Landing(land, merge=merge)
         try:
+            before = landing.counts()["users"]
             result = importer.convert(source, landing, files)
             landing.finish()
             counts = landing.counts()
-            if counts["users"] != result["users"]:
-                raise RuntimeError(f"Only {counts['users']} of {result['users']} users were converted")
-            if not counts["inbounds"]:
+            landed = counts["users"] - before + landing.notes["already_here"]
+            if landed != result["users"]:
+                raise RuntimeError(f"Only {landed} of {result['users']} users were converted")
+            if merge:
+                self._warn("inbounds_not_moved")
+            elif not counts["inbounds"]:
                 raise RuntimeError("The old panel has no inbound that Xray can run (VMess, VLESS, Trojan, Shadowsocks)")
             self.job.log("Converted: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
             for code, n in sorted(landing.notes.items()):
                 self.job.log(f"  note {code} × {n}: {', '.join(landing.samples.get(code) or [])}")
             return {
-                "users": counts["users"], "counts": counts,
+                "users": landed, "total": counts["users"], "counts": counts,
                 "notes": dict(landing.notes), "samples": landing.samples,
                 "mapping": landing.link_mapping(result.get("suffixes"), result.get("query_formats")),
             }
@@ -296,16 +313,18 @@ class PanelImportMigrator(ImportBase):
         if not wanted:
             return links
         self.job.set_progress(95, "Keeping the old subscription links alive...")
-        # 443 usually belongs to a web server in front of PasarGuard; never take it by force.
-        shared = old["port"] in (80, 443)
-        if shared and not _port_free(old["port"]) and not await self._redirect_running():
-            self._warn("redirect_port_busy", port=old["port"], base=base)
-            return links
+        ports = [old["port"], *(old.get("extra_ports") or [])]
+        if not await self._redirect_running():
+            busy = [p for p in ports if not await asyncio.to_thread(live.free_port, p)]
+            if old["port"] in busy:  # another program's port is never taken by force
+                self._warn("redirect_port_busy", port=old["port"], base=base)
+                return links
+            ports = [p for p in ports if p not in busy]
         ok, error = await self._install_redirect_server(
             mapping, listen_port=old["port"], redirect_domain=base,
             ssl_cert=str(pair[0]) if pair else "", ssl_key=str(pair[1]) if pair else "",
-            ssl_wanted=old["https"], work_dir=work, extra_ports=old.get("extra_ports"),
-            prefer_given_certificate=True, stop_competing=not shared,
+            ssl_wanted=old["https"], work_dir=work, extra_ports=ports[1:],
+            prefer_given_certificate=True,
         )
         links["installed"], links["error"] = ok, error
         if not ok:
@@ -467,6 +486,13 @@ WARNINGS: dict[str, dict[str, str]] = {
         "برای زنده ماندن لینک‌های قدیمی پورت را آزاد و مهاجرت را دوباره اجرا کنید. لینک‌های تازه با {base} شروع می‌شوند.",
         "Старые ссылки используют порт {port}, занятый другой программой (обычно веб-сервером). Остальное перенесено. "
         "Освободите порт и повторите миграцию. Новые ссылки начинаются с {base}."),
+    "inbounds_not_moved": _msg(
+        "Hiddify has no fixed inbounds to move. Users are in the group “Hiddify”, connected to the inbounds "
+        "PasarGuard already has; add or change inbounds there.",
+        "هیدیفای اینباند ثابتی برای انتقال ندارد. کاربران در گروه «Hiddify» هستند و به اینباندهای فعلی پاسارگارد وصل‌اند؛ "
+        "اینباندها را همان‌جا اضافه یا ویرایش کنید.",
+        "У Hiddify нет постоянных inbound для переноса. Пользователи в группе «Hiddify» и подключены к текущим "
+        "inbound PasarGuard; добавляйте и меняйте их там."),
     "redirect_self_signed": _msg(
         "Old https links are served with a self-signed certificate; many apps refuse it. "
         "Add a valid certificate for the old domain and run the migration again.",
@@ -493,6 +519,18 @@ WARNINGS: dict[str, dict[str, str]] = {
         "Chained hosts are not supported; the chain of these was dropped: {items}.",
         "هاست زنجیره‌ای پشتیبانی نمی‌شود؛ زنجیرهٔ این‌ها حذف شد: {items}.",
         "Цепочки хостов не поддерживаются: {items}."),
+    "bad_uuid": _msg(
+        "{count} user(s) had no valid UUID and were left out: {items}.",
+        "{count} کاربر UUID معتبر نداشتند و منتقل نشدند: {items}.",
+        "Пользователи без корректного UUID пропущены ({count}): {items}."),
+    "already_here": _msg(
+        "{count} user(s) were already in PasarGuard with the same UUID; they were kept and their old links renewed.",
+        "{count} کاربر با همین UUID از قبل در پاسارگارد بودند؛ دست نخوردند و لینک قدیمی‌شان دوباره وصل شد.",
+        "Пользователи с тем же UUID уже были в PasarGuard ({count}); они сохранены, старые ссылки обновлены."),
+    "no_link_path": _msg(
+        "The backup has no link path, so old subscription links may not open.",
+        "مسیر لینک‌ها در بکاپ نیست؛ ممکن است لینک‌های قدیمی باز نشوند.",
+        "В копии нет пути ссылок; старые ссылки могут не открываться."),
     "removed_user": _msg(
         "{count} user(s) deleted in the old panel were not imported.",
         "{count} کاربر که در پنل قبلی حذف شده بودند منتقل نشدند.",

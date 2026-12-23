@@ -7,7 +7,6 @@ from typing import Callable
 from app.services.migrators.base import MigrationJob
 from app.services.migrators.marzban import MarzbanMigrator
 from app.services.migrators.panel_import import PanelImportMigrator
-from app.services.migrators.hiddify import HiddifyMigrator
 from app.services.migrators.pasarguard_db import PasarguardDbMigrator
 
 from app.services.panel_import import IMPORTERS
@@ -35,8 +34,6 @@ def _cleanup_job_workdirs(panel: str, job_id: str) -> None:
     targets = []
     if panel == "marzban":
         targets = [BACKUP_DIR / f"marzban-{job_id}", BACKUP_DIR / f"marzban-pg-ready-{job_id}.sqlite3"]
-    elif panel == "hiddify":
-        targets = [BACKUP_DIR / job_id]
     elif panel in IMPORTERS:
         targets = [BACKUP_DIR / f"import-{job_id}"]
     for path in targets:
@@ -52,7 +49,6 @@ def _cleanup_job_workdirs(panel: str, job_id: str) -> None:
 MIGRATORS = {
     "marzban": MarzbanMigrator,
     **{panel: PanelImportMigrator for panel in IMPORTERS},
-    "hiddify": HiddifyMigrator,
     "pasarguard": PasarguardDbMigrator,
 }
 

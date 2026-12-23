@@ -371,19 +371,6 @@ def check_prerequisites(panel_id: str, marzban_mode: str | None = None, upload_i
             },
         })
 
-    if panel_id == "hiddify":
-        checks.append({
-            "id": "hiddify",
-            "label": {"en": "Hiddify Manager", "fa": "Hiddify", "ru": "Hiddify"},
-            "ok": hiddify_installed,
-            "optional": not hiddify_installed,
-            "detail": {
-                "en": f"At {HIDDIFY_DIR}" if hiddify_installed else "Upload Hiddify JSON Export in next step",
-                "fa": "یا بکاپ JSON آپلود کنید" if not hiddify_installed else f"در {HIDDIFY_DIR}",
-                "ru": "Загрузите JSON Export" if not hiddify_installed else "Найден",
-            },
-        })
-
     required_failed = [c for c in checks if not c.get("optional") and not c["ok"]]
     ok = len(required_failed) == 0
 

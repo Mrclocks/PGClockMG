@@ -46,7 +46,8 @@ def build_redirect_url(new_url: str, redirect_base: str) -> str:
 class PathIndex(dict):
     """old path → new path, plus how the old panel asked for a certain client format.
 
-    ``client_suffixes``: last path segment → PasarGuard client type (``/sub/x/clash``).
+    ``client_suffixes``: what follows the link → PasarGuard client type (``/sub/x/clash``);
+    an empty type means the normal answer.
     ``query_formats``: the same for a query parameter (``/sub/x?format=clash``).
     """
 
@@ -62,10 +63,13 @@ class PathIndex(dict):
                     if client:
                         return f"{hit}/{client}"
                 return hit
-            parent, _, last = candidate.rstrip("/").rpartition("/")
-            client = self.client_suffixes.get(last)
-            if client and parent in self:
-                return f"{self[parent]}/{client}"
+            parent, tail = candidate.rstrip("/"), ""
+            for _ in range(3):
+                parent, _, last = parent.rpartition("/")
+                tail = f"{last}/{tail}" if tail else last
+                client = self.client_suffixes.get(tail)
+                if client is not None and parent in self:
+                    return f"{self[parent]}/{client}" if client else self[parent]
         return None
 
 

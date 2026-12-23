@@ -139,26 +139,6 @@ def _xui_db(path: Path, clients: int, inbounds: int = 1) -> Path:
 
 # --- Hiddify ---------------------------------------------------------------------
 
-def _hiddify_json(path: Path, users: int) -> Path:
-    path.write_text(json.dumps({
-        "users": [{"uuid": f"00000000-0000-0000-0000-{i:012d}", "name": f"u{i}"} for i in range(users)],
-        "hconfigs": [{"key": "proxy_path_client", "value": "abc"}],
-    }))
-    return path
-
-
-def test_hiddify_picks_newest_export_with_users(tmp_path):
-    from app.services.migrators.hiddify_lib import find_hiddify_json_in_dir
-
-    old = _hiddify_json(tmp_path / "backup-old.json", 3)
-    new = _hiddify_json(tmp_path / "backup-new.json", 50)
-    empty = _hiddify_json(tmp_path / "backup-newest-empty.json", 0)
-    _age(old, 3 * 86400)
-    _age(new, 86400)
-    assert empty.exists()
-    assert find_hiddify_json_in_dir(tmp_path) == new
-
-
 # --- PasarGuard restore -------------------------------------------------------------
 
 def test_restore_prefers_dump_with_users(tmp_path):

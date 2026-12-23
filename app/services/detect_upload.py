@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from app.services.panel_import import identify
-from app.services.panel_import.source_db import candidates, dump_engine, is_sqlite, open_sqlite
+from app.services.panel_import.source_db import candidates, dump_engine, is_sqlite, open_json, open_sqlite
 
 _CREATE = re.compile(
     r'^\s*CREATE (?:UNLOGGED )?TABLE (?:IF NOT EXISTS )?(?:["`]?\w+["`]?\.)?["`]?(\w+)["`]?\s*\(', re.I,
@@ -18,7 +18,7 @@ _CREATE = re.compile(
 _COLUMN = re.compile(r'^\s*["`]?(\w+)["`]?\s+\w')
 _ROWS = re.compile(r'^(?:COPY|INSERT INTO) (?:["`]?\w+["`]?\.)?["`]?(\w+)["`]?', re.I)
 _SKIP = {"PRIMARY", "UNIQUE", "KEY", "CONSTRAINT", "INDEX", "FULLTEXT", "FOREIGN", "CHECK"}
-_USER_TABLES = {"3x-ui": ("clients", "client_traffics"), "s-ui": ("clients",)}
+_USER_TABLES = {"3x-ui": ("clients", "client_traffics"), "s-ui": ("clients",), "hiddify": ("users", "user")}
 
 
 class DumpSchema:
@@ -93,6 +93,9 @@ def identify_database(path: Path) -> dict | None:
         finally:
             source.close()
         return {"panel": panel, "engine": "sqlite", "users": users, "file": path.name} if panel else None
+    if path.suffix.lower() == ".json":
+        export = open_json(path)
+        return {"panel": "hiddify", "engine": "json", "users": export.count("users"), "file": path.name} if export else None
     engine = dump_engine(path)
     if not engine:
         return None
@@ -105,7 +108,11 @@ def identify_database(path: Path) -> dict | None:
         return None
     if engine == "postgresql" and "timescaledb" in _first_text(path):
         engine = "timescaledb"
-    return {"panel": panel, "engine": engine, "users": schema.row_counts.get("users", 0), "file": path.name}
+    return {"panel": panel, "engine": engine, "users": _dump_users(schema, panel), "file": path.name}
+
+
+def _dump_users(schema: DumpSchema, panel: str) -> int:
+    return max(schema.row_counts.get(t, 0) for t in ("users", *_USER_TABLES.get(panel, ())))
 
 
 def _first_text(path: Path) -> str:
@@ -115,9 +122,9 @@ def _first_text(path: Path) -> str:
 
 
 def identify_folder(root: Path) -> dict | None:
-    """The best database in an extracted upload: most users first."""
+    """The best database in an extracted upload: most users, then newest."""
     found = [
         {**hit, "path": str(p)}
         for p in candidates(Path(root))[:12] if (hit := identify_database(p)) and hit["panel"]
     ]
-    return max(found, key=lambda h: h["users"] or 0, default=None)
+    return max(found, key=lambda h: (h["users"] or 0, Path(h["path"]).stat().st_mtime), default=None)
