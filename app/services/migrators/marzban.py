@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import gzip
 import json
 import shutil
 import sqlite3
@@ -30,7 +31,7 @@ from app.services.db_credentials import get_source_connection, get_target_connec
 from app.services.pasarguard_ops import (
     safe_start_pasarguard,
 )
-from app.services.backup_analyzer import resolve_extract_root, find_file_in_upload
+from app.services.backup_analyzer import find_file_in_upload
 from app.services.pg_access import get_panel_access_info
 from app.services.sqlite_files import copy_sqlite
 from app.services import certificates
@@ -59,6 +60,14 @@ from app.services.marzban_migrate_heal import (
 
 class MarzbanDataLandingError(RuntimeError):
     """Dump had users but they did not land in the PasarGuard DB (retryable)."""
+
+
+def _gunzip(packed: Path) -> None:
+    """``dump.sql.gz`` → ``dump.sql`` next to it."""
+    name = packed.name[:-3]
+    with gzip.open(packed, "rb") as src, (packed.parent / (name if "." in name else f"{name}.sql")).open("wb") as out:
+        shutil.copyfileobj(src, out, 1 << 20)
+    packed.unlink()
 
 
 class MarzbanMigrator(BaseMigrator):
@@ -1090,9 +1099,11 @@ class MarzbanMigrator(BaseMigrator):
         upload = Path(upload_path)
         upload_dir = upload.parent
 
-        if upload.suffix.lower() == ".zip":
-            extract_root = resolve_extract_root(upload_dir)
-            if extract_root.exists():
+        from app.services.archive_guard import is_tar_or_zip, safe_extract_archive
+
+        if is_tar_or_zip(upload):
+            if (upload_dir / "extracted").is_dir():
+                extract_root = upload_dir / "extracted"  # all of it: dump and assets can be in different folders
                 for p in extract_root.rglob("*"):
                     if p.is_file():
                         rel = p.relative_to(extract_root)
@@ -1101,11 +1112,12 @@ class MarzbanMigrator(BaseMigrator):
                         shutil.copy2(p, dest)
                 self.job.log(f"Using pre-extracted backup ({len(list(work_dir.rglob('*')))} items)")
             else:
-                ok, _ = await self._run_cmd(["unzip", "-o", str(upload), "-d", str(work_dir)])
-                if not ok:
-                    raise RuntimeError("Failed to extract zip backup")
+                await asyncio.to_thread(safe_extract_archive, upload, work_dir, allow_large=True)
         else:
             shutil.copy2(upload, work_dir / upload.name)
+        for packed in list(work_dir.rglob("*.gz")):
+            if not is_tar_or_zip(packed):
+                await asyncio.to_thread(_gunzip, packed)
 
         source_sqlite = find_file_in_upload(upload_dir, ("db.sqlite3", "marzban.db"))
         if source_sqlite and source_sqlite.parent != work_dir:
