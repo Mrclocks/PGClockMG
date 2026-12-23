@@ -66,7 +66,7 @@ _DUMP = (
 
 def compose_dir(panel: str) -> Path | None:
     for folder in INSTALLS[panel].compose_dirs:
-        if any((Path(folder) / name).is_file() for name in _COMPOSE_NAMES):
+        if any(os.path.isfile(os.path.join(folder, name)) for name in _COMPOSE_NAMES):  # False without access
             return Path(folder)
     return None
 
@@ -75,14 +75,14 @@ def live_sqlite(panel: str) -> Path | None:
     """The live SQLite file, if this panel is installed here and uses one."""
     for name in INSTALLS[panel].sqlite:
         path = Path(name)
-        if path.is_file() and path.stat().st_size > 0 and is_sqlite(path):
+        if os.path.isfile(path) and path.stat().st_size > 0 and is_sqlite(path):
             return path
     return None
 
 
 def is_installed(panel: str) -> bool:
     if panel == "hiddify":
-        return HIDDIFY_DIR.is_dir()
+        return os.path.isdir(HIDDIFY_DIR)
     return panel in INSTALLS and bool(compose_dir(panel) or live_sqlite(panel))
 
 

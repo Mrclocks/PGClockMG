@@ -951,12 +951,12 @@ def _resolve_ssl_cert_path(path_str: str | None) -> Path | None:
         candidate = base / path_str.lstrip("/")
         if candidate.is_file():
             return candidate
-        # basename search under certs/
-        name = Path(normalized).name
-        if name:
-            hit = next((PASARGUARD_DATA / "certs").rglob(name), None) if (PASARGUARD_DATA / "certs").exists() else None
-            if hit and hit.is_file():
-                return hit
+    # Same name below certs/: only when it is the one, or lies in a folder of the same domain.
+    name = Path(normalized).name
+    hits = sorted(h for h in (PASARGUARD_DATA / "certs").rglob(name) if h.is_file()) if name else []
+    same_folder = [h for h in hits if h.parent.name == Path(normalized).parent.name]
+    if len(same_folder or hits) == 1:
+        return (same_folder or hits)[0]
     return p if p.is_absolute() else PASARGUARD_DIR / path_str
 
 

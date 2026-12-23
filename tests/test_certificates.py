@@ -153,3 +153,12 @@ def test_crash_loop_on_certificate_is_not_a_running_upgrade():
            "ValueError: The certificate is self-signed and not issued by a trusted CA.\n"
            "INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\n")
     assert not _alembic_bootstrap_active(log, started_at=0, now=5)
+
+
+def test_a_file_name_shared_by_two_domains_is_never_guessed(data):
+    from app.services.env_migration import _resolve_ssl_cert_path
+
+    for name in ("a.com", "b.com"):
+        make_pair(data / "certs" / name, name)
+    assert _resolve_ssl_cert_path("/etc/letsencrypt/live/b.com/privkey.pem") == data / "certs/b.com/privkey.pem"
+    assert not _resolve_ssl_cert_path("/etc/letsencrypt/live/c.com/privkey.pem").is_file()
