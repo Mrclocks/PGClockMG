@@ -242,15 +242,74 @@ def test_nothing_is_copied_while_the_panel_still_runs(tmp_path, monkeypatch):
         asyncio.run(switch.run({}))
 
 
-def test_import_stops_when_the_panel_does_not(monkeypatch):
+@pytest.mark.parametrize("by_name", [True, False])
+def test_a_failed_switch_never_touches_the_live_folder(tmp_path, monkeypatch, by_name):
+    """The service may be called ``postgres``, or its folder be known to the rollback point only."""
+    switch, fresh = _switch(tmp_path, monkeypatch, "postgresql", "timescaledb")
+    live_dir = tmp_path / "pg"
+    live_dir.mkdir()
+    (live_dir / "PG_VERSION").write_text("live")
+    volume = f"{live_dir}:/var/lib/postgresql/data"
+    switch.doc = {"services": {"postgres": {"volumes": [volume if by_name else "${DATA}:/var/lib/postgresql/data"]}}}
+    switch.new_doc = {"services": {"timescaledb": {"volumes": [volume]}}}
+    monkeypatch.setattr(rollback_point, "load", lambda _j: {"files": [{"path": str(live_dir.resolve())}]})
+    switch._swap_files(fresh(), True)
+    assert not switch.set_aside and [p.name for p in live_dir.iterdir()] == ["new"]
+    (live_dir / "PG_VERSION").write_text("live")  # what the rollback puts back
+    switch.placed = live_dir.resolve()
+    switch.clean_target()
+    assert (live_dir / "PG_VERSION").exists()
+
+
+def _stop_args(tmp_path, monkeypatch, compose, *, multi="", env="", answer=(True, "")):
+    from app.services import multiworker_stack, pasarguard_ops, pg_restore
     from app.services.native_migration.cross_db import _stop_panel
 
-    class Migrator:
-        async def _run_cmd(self, *_a, **_k):
-            return False, "timed out"
+    (tmp_path / "docker-compose.yml").write_text(compose)
+    if multi:
+        (tmp_path / "docker-compose.multi.yml").write_text(multi)
+    (tmp_path / ".env").write_text(env)
+    for module in (multiworker_stack, pasarguard_ops):
+        monkeypatch.setattr(module, "PASARGUARD_DIR", tmp_path)
+        monkeypatch.setattr(module, "PASARGUARD_ENV", tmp_path / ".env")
+    calls = []
 
+    async def run(_job, args, **_k):
+        calls.append(args)
+        return answer
+
+    monkeypatch.setattr(pg_restore, "_run", run)
+
+    class Migrator:
+        job = MigrationJob()
+
+    asyncio.run(_stop_panel(Migrator()))
+    return calls[0][calls[0].index("stop") + 1:]
+
+
+@pytest.mark.parametrize("name", ["pasarguard", "panel", "app", "pg"])
+def test_the_panel_is_stopped_under_its_own_name(tmp_path, monkeypatch, name):
+    # A network or volume called like another candidate is not the panel.
+    compose = f"services:\n  {name}:\n    image: x\n    networks:\n      pasarguard: {{}}\nnetworks:\n  pasarguard: {{}}\n"
+    assert _stop_args(tmp_path, monkeypatch, compose) == [name]
+
+
+def test_multi_worker_stops_every_writer(tmp_path, monkeypatch):
+    multi = "services:\n  nats:\n    image: n\n  panel:\n    image: x\n  node-worker:\n    image: x\n  scheduler:\n    image: x\n"
+    stopped = _stop_args(
+        tmp_path, monkeypatch, "services:\n  pasarguard:\n    image: x\n", multi=multi,
+        env="UVICORN_WORKERS=4\nNATS_ENABLED=1\n",
+    )
+    assert stopped == ["node-worker", "scheduler", "panel"]
+
+
+@pytest.mark.parametrize("compose,answer", [
+    ("services:\n  panel:\n    image: x\n", (False, "timed out")),
+    ("services:\n  something:\n    image: x\n", (True, "")),
+])
+def test_import_stops_when_the_panel_does_not(tmp_path, monkeypatch, compose, answer):
     with pytest.raises(RuntimeError, match="could not be stopped"):
-        asyncio.run(_stop_panel(Migrator()))
+        _stop_args(tmp_path, monkeypatch, compose, answer=answer)
 
 
 # ---- stream

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from typing import TYPE_CHECKING, Any
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV
@@ -11,6 +10,7 @@ from app.services.env_migration import _set_env_var_simple, read_env_var
 from app.services.pasarguard_ops import (
     _compose_text,
     compose_file_prefix,
+    compose_text_has_service,
     panel_compose_service,
     resolve_pasarguard_service,
 )
@@ -32,7 +32,7 @@ def compose_has_service(name: str) -> bool:
     text = _compose_text()
     if not text.strip():
         return False
-    return bool(re.search(rf"^\s*{re.escape(name)}\s*:", text, re.MULTILINE))
+    return compose_text_has_service(text, name)
 
 
 def parse_env_bool(val: str | None) -> bool:
@@ -134,21 +134,27 @@ async def _compose_job(
     )
 
 
-async def stop_panel_stack(job: MigrationJob) -> None:
+async def stop_panel_stack(job: MigrationJob) -> tuple[bool, str]:
     """Stop panel + node-worker/scheduler before alembic or DB restore."""
     info = detect_multiworker_stack()
     if not info["orchestrate"]:
         panel = info["panel_service"]
         if compose_has_service(panel):
-            await _compose_job(job, "stop", panel, timeout=120)
-        elif compose_has_service("pasarguard"):
-            await _compose_job(job, "stop", "pasarguard", timeout=120)
-        return
+            return await _compose_job(job, "stop", panel, timeout=120)
+        return False, f"docker-compose.yml has no `{panel}` service"
 
     services = panel_stack_stop_services()
     if services:
         job.log(f"Stopping multi-worker stack: {', '.join(services)}")
-        await _compose_job(job, "stop", *services, timeout=120)
+        return await _compose_job(job, "stop", *services, timeout=120)
+    return False, "docker-compose.yml has no panel service"
+
+
+async def require_panel_stopped(job: MigrationJob) -> None:
+    """Stop the panel, or fail: it would go on writing into data that is being replaced."""
+    ok, out = await stop_panel_stack(job)
+    if not ok:
+        raise RuntimeError(f"The panel could not be stopped: {(out or '')[-300:]}")
 
 
 async def ensure_nats_ready(

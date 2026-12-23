@@ -6016,9 +6016,9 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         job.add_secret(bak_db_pass, bak_mysql_root, bak_pg_pass)
 
         job.set_progress(40, "Restoring database...")
-        from app.services.multiworker_stack import stop_panel_stack
+        from app.services.multiworker_stack import require_panel_stopped
 
-        await stop_panel_stack(job)
+        await require_panel_stopped(job)
 
         restore_engine = backup_db
         if backup_db == "sqlite" or analysis.get("layout") == "sqlite_file":

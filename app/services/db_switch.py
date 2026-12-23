@@ -210,6 +210,7 @@ class DatabaseSwitch(BaseMigrator):
         self.source, self.target = params["source_db"], params["target_db"]
         self.staging = f"pgclock-switch-{job.job_id}"
         self.placed: Path | None = None  # target folder that was not part of the live panel
+        self.in_point: list[Path] = []  # live folders and files the rollback point brings back
         self.set_aside: Path | None = None  # data found in it, kept under another name
 
     async def _sh(self, *args: str, timeout: int = 300, quiet: bool = True) -> tuple[bool, str]:
@@ -359,7 +360,9 @@ class DatabaseSwitch(BaseMigrator):
 
     def _swap_files(self, folder: Path, admin_gui: bool) -> None:
         """Old data is still in the rollback point, so the live folders can be replaced."""
-        old_dir = _data_dir(self.doc["services"].get(self.source))
+        point = rollback_point.load(self.job.job_id) or {}
+        self.in_point = [Path(item["path"]) for item in point.get("files") or []]
+        old_dir = self._source_dir()
         if self.source == "sqlite":
             remove_sqlite(SQLITE_FILE)
         elif old_dir and old_dir.exists():
@@ -384,9 +387,18 @@ class DatabaseSwitch(BaseMigrator):
             shutil.copystat(path, tmp)
             os.replace(tmp, path)
 
+    def _source_dir(self) -> Path | None:
+        services = self.doc["services"]
+        names = ("postgresql", "postgres") if self.source == "postgresql" else (self.source,)
+        return next((d for n in names if (d := _data_dir(services.get(n)))), None)
+
     def _is_source(self, folder: Path) -> bool:
-        old = _data_dir(self.doc["services"].get(self.source))
-        return bool(old) and old.resolve() == folder.resolve()
+        """Data of the live panel, however its compose file names or mounts it."""
+        real, old = folder.resolve(), self._source_dir()
+        return bool(old and old.resolve() == real) or self._is_restored(real)
+
+    def _is_restored(self, real: Path) -> bool:
+        return any(p == real or p in real.parents or real in p.parents for p in self.in_point)
 
     def _keep_foreign_data(self, path: Path) -> None:
         """Data left by an earlier install is in no rollback point: rename it, never delete it."""
@@ -408,6 +420,8 @@ class DatabaseSwitch(BaseMigrator):
             if self.set_aside:
                 remove_sqlite(self.set_aside)
             return
+        if self._is_restored(self.placed):
+            return  # the live database is running on it again
         if self.placed.is_dir():
             clear_folder(self.placed)
         if self.set_aside:

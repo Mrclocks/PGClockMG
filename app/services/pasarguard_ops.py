@@ -303,6 +303,30 @@ def _compose_text() -> str:
     return "\n".join(parts)
 
 
+def compose_text_has_service(text: str, name: str) -> bool:
+    """Is ``name`` a service, not a network, volume or setting of the same name?
+
+    ``text`` may be several compose files joined together.
+    """
+    if not re.search(r"^services\s*:", text, re.MULTILINE):
+        return bool(re.search(rf"^\s*{re.escape(name)}\s*:", text, re.MULTILINE))
+    inside, indent = False, None
+    for line in text.splitlines():
+        body = line.strip()
+        if not body or body.startswith("#"):
+            continue
+        depth = len(line) - len(line.lstrip())
+        if depth == 0:
+            inside, indent = bool(re.match(r"services\s*:", body)), None
+            continue
+        if not inside:
+            continue
+        indent = depth if indent is None else indent
+        if depth == indent and re.match(rf"""["']?{re.escape(name)}["']?\s*:""", body):
+            return True
+    return False
+
+
 def _multi_overlay_services(text: str) -> bool:
     return bool(
         re.search(
@@ -2219,7 +2243,7 @@ def resolve_pasarguard_service() -> str:
         except OSError:
             continue
         for name in PASARGUARD_SERVICE_CANDIDATES:
-            if re.search(rf"^\s*{re.escape(name)}\s*:", text, re.MULTILINE):
+            if compose_text_has_service(text, name):
                 per_file.append(name)
                 break
 

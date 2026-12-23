@@ -58,13 +58,9 @@ async def _ensure_db_running(migrator, db_type: str) -> None:
 
 
 async def _stop_panel(migrator) -> None:
-    ok, out = await migrator._run_cmd(
-        ["docker", "compose", "stop", "pasarguard"],
-        cwd=str(PASARGUARD_DIR),
-        timeout=120,
-    )
-    if not ok:  # it would go on writing into data that is being replaced
-        raise RuntimeError(f"The panel could not be stopped: {out[-300:]}")
+    from app.services.multiworker_stack import require_panel_stopped
+
+    await require_panel_stopped(migrator.job)
 
 
 async def _flush_pg_type_caches(migrator, target_db: str) -> None:
