@@ -19,7 +19,7 @@ from app.models import (
 from app.panels import (
     PANELS, DATABASE_TYPES, SUBSCRIPTION_LABELS, PASARGUARD_INSTALL_DBS,
     PASARGUARD_INSTALL_COMMANDS, DOCS_INSTALL_URL, DOCS_NODE_URL, PANEL_GITHUB_URL,
-    OWNER_TEMP_KEY_CMD, SSH_TUNNEL_CMD, can_convert_databases,
+    OWNER_TEMP_KEY_CMD, SSH_TUNNEL_CMD,
 )
 from app.services.prerequisites import check_prerequisites, get_recommended_target_dbs, get_system_status
 from app.services.orchestrator import start_migration, get_job, MigrationAlreadyRunning
@@ -254,7 +254,7 @@ def _installed_panels() -> list[dict]:
 
 
 @app.get("/api/info")
-async def api_info():
+def api_info():
     from app.services.panel_job_lock import incomplete_operation_status
 
     active = _active_job()
@@ -301,7 +301,7 @@ async def api_info():
 
 
 @app.get("/api/credentials/candidates")
-async def api_credential_candidates(scope: str):
+def api_credential_candidates(scope: str):
     """Scoped autofill: return plaintext password candidates for one vault scope.
 
     Broad endpoints (``/api/info``) stay scrubbed. This route is authenticated and
@@ -326,23 +326,8 @@ async def api_credential_candidates(scope: str):
 
 
 @app.get("/api/pasarguard/status")
-async def api_pasarguard_status():
+def api_pasarguard_status():
     return get_panel_access_info()
-
-
-@app.get("/api/convert-check")
-async def api_convert_check(source_db: str, target_db: str):
-    ok = can_convert_databases(source_db, target_db)
-    return {
-        "ok": ok,
-        "source_db": source_db,
-        "target_db": target_db,
-        "reason": None if ok else (
-            "Cannot convert non-SQLite databases to SQLite. Install PasarGuard with the target engine, then restore."
-            if target_db == "sqlite" and source_db != "sqlite"
-            else "Unsupported conversion"
-        ),
-    }
 
 
 @app.get("/api/pasarguard/restore/analyze/{upload_id}")
@@ -512,12 +497,12 @@ async def api_panels():
 
 
 @app.get("/api/system-check")
-async def api_system_check():
+def api_system_check():
     return get_system_status()
 
 
 @app.get("/api/redirect-defaults")
-async def api_redirect_defaults():
+def api_redirect_defaults():
     """Defaults for 3x-ui / Hiddify redirect destination form."""
     from app.services.subscription_prefix import default_redirect_fields
 
@@ -525,7 +510,7 @@ async def api_redirect_defaults():
 
 
 @app.get("/api/prerequisites/{panel_id}")
-async def api_prerequisites(
+def api_prerequisites(
     panel_id: str,
     marzban_mode: str | None = None,
     upload_id: str | None = None,
@@ -539,7 +524,7 @@ async def api_prerequisites(
 
 
 @app.get("/api/upload/{upload_id}/analysis")
-async def api_upload_analysis(upload_id: str):
+def api_upload_analysis(upload_id: str):
     from app.services.upload import get_upload_analysis
     analysis = get_upload_analysis(upload_id)
     if not analysis:
@@ -564,7 +549,7 @@ async def api_upload_requirements(
 
 
 @app.get("/api/upload-bundle/{bundle_id}")
-async def api_upload_bundle(bundle_id: str):
+def api_upload_bundle(bundle_id: str):
     status = get_bundle_status(bundle_id)
     if status is None:
         raise HTTPException(404, "Bundle not found")

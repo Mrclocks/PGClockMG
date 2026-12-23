@@ -80,17 +80,7 @@ SSH_TUNNEL_CMD = "ssh -L 8000:localhost:8000 user@serverip"
 
 def can_convert_databases(source_db: str | None, target_db: str | None) -> bool:
     """Every supported engine converts to every other one."""
-    if not source_db or not target_db:
-        return False
-    if source_db == target_db:
-        return True
-    soft = {source_db, target_db}
-    if soft <= {"mysql", "mariadb"} or soft <= {"postgresql", "timescaledb"}:
-        return True
-    engines = {"sqlite", "mysql", "mariadb", "postgresql", "timescaledb"}
-    if source_db not in engines or target_db not in engines:
-        return False
-    return True
+    return {source_db, target_db} <= {"sqlite", "mysql", "mariadb", "postgresql", "timescaledb"}
 
 
 def _import_panel(

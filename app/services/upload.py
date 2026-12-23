@@ -8,9 +8,10 @@ from pathlib import Path
 
 from app.config import UPLOAD_DIR
 from app.services.archive_guard import (
+    is_tar_or_zip,
     preferred_temp_dir,
     resolve_allow_large_for_zip,
-    safe_extract_zip_file,
+    safe_extract_archive,
     safe_upload_name,
 )
 from app.services.backup_crypt import decrypt, is_encrypted
@@ -49,10 +50,10 @@ def save_upload(
         zip_meta = None
         effective_large = bool(allow_large)
 
-        if filename.lower().endswith(".zip"):
+        if is_tar_or_zip(dest_file):  # by content: marzban.sh backups are tar.gz, often renamed
             effective_large = resolve_allow_large_for_zip(dest_file, allow_large)
             try:
-                zip_meta = safe_extract_zip_file(
+                zip_meta = safe_extract_archive(
                     dest_file, dest_dir / "extracted", allow_large=effective_large,
                 )
             except ValueError as e:
