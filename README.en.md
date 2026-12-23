@@ -1,4 +1,4 @@
-> 🚀 **`v5.1.0`** — 3x-ui migration: old JSON/Clash links keep working, automatic old-link self-test, redirect restored automatically from backups, External Proxy hosts
+> 🚀 **`v5.3.0`** — give it the file and the wizard finds out panel and database itself · new panels (experimental): S-UI, Marzneshin, Rebecca, Remnawave · change the database on the same server · automatic return to the previous state if a job fails
 > ⚠️ Always take a full backup before restore or migration.
 
 <p align="center">
@@ -64,9 +64,15 @@ URL: `http://SERVER_IP:7000/?token=...`
 
 ### Features
 - ✅ Restore PasarGuard backups (including DB engine changes)
+- ✅ One start page: upload the file (`zip`, `tar.gz`, `sql`, `db`, `json`); panel, database and user count are detected, and the manual steps open when they are not
 - ✅ Migrate Marzban / 3x-ui / Hiddify
+- 🧪 Experimental: S-UI / Marzneshin / Rebecca / Remnawave
+- ✅ Change PasarGuard's database on the same server, between all 5 engines
+- ✅ Old subscription links keep working and are tested after the job
+- ✅ Certificates move with their paths, also from outside the panel folder
+- ✅ A rollback point before every job: an error means repair and retry, otherwise the panel returns to where it was
 - ✅ Receive streamed backup → **manual confirm** → restore
-- ✅ TimescaleDB auto-heal
+- ✅ TimescaleDB version differences are solved automatically
 
 After a successful restore you can **Uninstall PGClockMG**; PGClockBackup keeps running if installed.
 
@@ -86,7 +92,10 @@ URL: `http://SERVER_IP:7001/` · First visit: **setup token** + strong password
 - 📊 Health dashboard & live stats
 - ⏰ Daily schedule + keep last N
 - 📱 Telegram (+ proxy) with Connected/Disconnected tag
-- 🌊 Stream to destination wizard → manual confirm → restore
+- 🧪 Restore test: a backup is really restored into a temporary database and counted
+- 🔒 Files sent to Telegram can be encrypted (AES); the wizard asks for the password
+- 🌊 Stream to destination wizard → manual confirm → restore; goes on where it was cut
+- ↩️ Restore button next to each backup opens the wizard with it
 - 🔐 Separate password, session, and install path
 
 ### Security highlights
