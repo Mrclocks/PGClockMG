@@ -391,6 +391,28 @@ def test_failed_first_install_leaves_no_service_running(machine, tmp_path):
     assert not ok and "disable --now pg-redirect" in (machine / "calls").read_text()
 
 
+@pytest.mark.parametrize(("names", "stopped"), [
+    ({"1": "ali", "2": "sara"}, False), ({"1": "ali2", "2": "sara"}, False), ({"1": "x", "2": "y"}, True), ({}, False),
+])
+def test_links_never_open_the_users_of_another_database(tmp_path, names, stopped):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "mapping.json").write_text(json.dumps({"mappings": {
+        "ali": _user("/a", "/sub/A", user_id=1), "earlier:sara": _user("/b", "/sub/B", user_id=2),
+        "zed": _user("/c", "/sub/C", user_id=3),
+    }}))
+    calls = []
+
+    class Fake(_Migrator):
+        async def _run_cmd(self, cmd, **_kw):
+            calls.append(cmd)
+            return True, "warning\nNAMES " + json.dumps(names)
+
+    out = asyncio.run(redirect_ops.retire_links_of_other_users(Fake(), etc))
+    assert out["present"] is stopped and any("disable" in c for c in calls) is stopped
+    assert etc.exists() is not stopped
+
+
 # ── renewed certificates ─────────────────────────────────────────────
 
 @needs_openssl

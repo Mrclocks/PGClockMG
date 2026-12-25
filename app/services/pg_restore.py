@@ -6679,10 +6679,12 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         # Old subscription links (pg-redirect) — reinstall + enable automatically.
         redirect_restore: dict = {}
         try:
-            from app.services.redirect_ops import restore_pg_redirect_from_backup
+            from app.services.redirect_ops import restore_pg_redirect_from_backup, retire_links_of_other_users
 
             job.set_progress(97, "Restoring old subscription links (pg-redirect)...")
             redirect_restore = await restore_pg_redirect_from_backup(mini, root, work)
+            if not redirect_restore.get("present"):
+                redirect_restore = await retire_links_of_other_users(mini)
         except Exception as e:  # never fail a verified restore here
             job.log(f"pg-redirect restore note: {e}")
 

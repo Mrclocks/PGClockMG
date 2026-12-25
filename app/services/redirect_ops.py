@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -1130,6 +1131,76 @@ async def _foreign_port_holders(migrator, ports: list[int]) -> dict[int, str]:
 
 def _restore_msgs(level: str, en: str, fa: str, ru: str) -> dict:
     return {"level": level, "en": en, "fa": fa, "ru": ru}
+
+
+_NAMES_SCRIPT = """
+import asyncio, json, os, sys
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+async def main():
+    engine = create_async_engine(os.environ["SQLALCHEMY_DATABASE_URL"])
+    async with engine.connect() as conn:
+        rows = await conn.execute(text("SELECT id, username FROM users WHERE id IN (%s)"))
+        print("NAMES " + json.dumps({str(i): n for i, n in rows}))
+    await engine.dispose()
+asyncio.run(main())
+"""
+
+
+async def _names_in_panel(migrator, ids: list[int]) -> dict[str, str]:
+    """User id → name, asked inside the running panel container (every database engine)."""
+    from app.services.pasarguard_ops import compose_file_prefix, panel_compose_service
+
+    ok, output = await migrator._run_cmd(
+        ["docker", "compose", *compose_file_prefix(), "exec", "-T", "-w", "/code", panel_compose_service(),
+         "python", "-c", _NAMES_SCRIPT % ",".join(map(str, ids))],
+        cwd=str(PASARGUARD_ENV.parent), timeout=120,
+    )
+    line = next((x for x in (output or "").splitlines() if x.startswith("NAMES ")), "")
+    if not ok or not line:
+        raise RuntimeError(f"the users could not be read: {(output or '')[-200:]}")
+    return json.loads(line[6:])
+
+
+async def retire_links_of_other_users(migrator, config_dir: str | Path = "") -> dict:
+    """After a restore without old links: stop the service when its links are not for these users.
+
+    A link leads to a user by number. When another database takes the place of the one the
+    links were made for, the same numbers belong to other people.
+    """
+    out: dict = {"present": False, "messages": []}
+    mapping = Path(config_dir or CONFIG_DIR) / "mapping.json"
+    if not mapping.is_file():
+        return out
+    entries = json.loads(mapping.read_text(encoding="utf-8")).get("mappings") or {}
+    # "earlier:ali" is a link of an earlier import; ":" is not allowed in a user name.
+    known = {
+        int(e["user_id"]): str(name).rpartition(":")[2]
+        for name, e in entries.items() if isinstance(e, dict) and str(e.get("user_id") or "").isdigit()
+    }
+    if not known:
+        return out
+    sample = dict(list(known.items())[:500])
+    now = await _names_in_panel(migrator, list(sample))
+    wrong = [n for i, n in sample.items() if str(i) in now and now[str(i)] != n]
+    if len(wrong) * 2 < len(sample):  # a few users may have been renamed
+        return out
+    ok, output = await migrator._run_cmd(["systemctl", "disable", "--now", SERVICE_NAME], timeout=60)
+    migrator.job.log(f"pg-redirect stopped, its links belong to other users ({len(wrong)} of {len(sample)}): {ok} {output[-120:]}")
+    # Out of the way, or the next backup would carry these links along and switch them on again.
+    aside = mapping.parent.with_name(f"{mapping.parent.name}.unused-{int(time.time())}")
+    mapping.parent.rename(aside)
+    out["present"] = True
+    out["messages"].append(_restore_msgs(
+        "warn",
+        "The service for old links on this server was switched off: its links were made for the users this restore "
+        "replaced and would have opened the subscriptions of other people. Its files are now in " + str(aside) + ".",
+        "سرویس لینک‌های قدیمی روی این سرور خاموش شد: لینک‌هایش برای کاربرانی ساخته شده بود که این ریستور جایگزینشان کرد "
+        "و اشتراک افراد دیگر را باز می‌کرد. فایل‌هایش در " + str(aside) + " هست.",
+        "Служба старых ссылок на этом сервере отключена: её ссылки созданы для пользователей, которых заменило "
+        "восстановление, и открывали бы подписки других людей. Файлы теперь в " + str(aside) + ".",
+    ))
+    return out
 
 
 def _base_of_this_server(cfg: dict) -> dict:
