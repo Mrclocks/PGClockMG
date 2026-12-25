@@ -3300,7 +3300,7 @@ async def heal_unknown_alembic_revision(
 
     Marzban-shaped (proxies present, groups absent): stamp just before PasarGuard
     transform migrations so panel-boot can run proxies→inbounds/groups.
-    PasarGuard-shaped: stamp head.
+    PasarGuard-shaped: a newer panel made it, so refuse (NewerBackup).
     """
     if conn.get("_ephemeral_container") is None and conn.get("_allow_live_alembic_heal") is not True:
         # Refuse to mutate a live source unless it is clearly a staging DB name.
@@ -3329,6 +3329,11 @@ async def heal_unknown_alembic_revision(
             f"stamping bridge {bridge} on staging (proxies→PasarGuard transforms)"
         )
         return write_alembic_version_on_conn(db_type, conn, bridge)
+
+    if has_groups:
+        from app.services.newer_backup import NewerBackup
+
+        raise NewerBackup(label)
 
     head = await get_alembic_head_revision(migrator)
     if head:
