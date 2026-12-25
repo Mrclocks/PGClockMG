@@ -8,10 +8,11 @@ import signal
 import ssl
 import tempfile
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
-from .base_url import resolve_live_base
-from .config import ServerConfig, load_config
+from . import bundle
+from .base_url import local_base, resolve_live_base
+from .config import ServerConfig, SslConfig, load_config
 from .mapping import PathIndex, build_redirect_url, load_path_index, path_only
 
 log = logging.getLogger("pg_redirect")
@@ -21,7 +22,7 @@ READ_TIMEOUT = 10.0
 
 def _http_response(status: int, reason: str, headers: dict[str, str], body: bytes = b"") -> bytes:
     lines = [f"HTTP/1.1 {status} {reason}"]
-    hdrs = dict(headers)
+    hdrs = {k.title(): v for k, v in headers.items()}
     hdrs.setdefault("Content-Length", str(len(body)))
     hdrs.setdefault("Connection", "close")
     hdrs.setdefault("Server", "pg-redirect")
@@ -36,8 +37,12 @@ async def _read_request(
     reader: asyncio.StreamReader,
     limit: int = 65536,
     timeout: float = READ_TIMEOUT,
+    headers: dict[str, str] | None = None,
 ) -> tuple[str, str]:
-    """Return (method, target) from the first request line; target keeps its query."""
+    """Return (method, target) from the first request line; target keeps its query.
+
+    The request headers are added to ``headers`` when given.
+    """
     try:
         line = await asyncio.wait_for(reader.readline(), timeout)
     except (asyncio.TimeoutError, ValueError, OSError):
@@ -74,6 +79,10 @@ async def _read_request(
         if not hdr or hdr in (b"\r\n", b"\n"):
             break
         total_bytes += len(hdr)
+        if headers is not None:
+            name, colon, value = hdr.decode("iso-8859-1").partition(":")
+            if colon and name.strip():
+                headers[name.strip()] = value.strip()
     return method.upper(), path
 
 
@@ -99,6 +108,22 @@ class RedirectApp:
             cache_key=f"{getattr(self.config, 'pasarguard_env', '')}|{self.config.redirect_base}",
         )
 
+    def _joined(self, mapped: str, headers: dict[str, str]) -> bundle.Answer | None:
+        """The answer for an old link that several users shared; None: redirect as usual."""
+        if not isinstance(self.path_index, PathIndex):
+            return None
+        paths, client = self.path_index.members(mapped)
+        accept = next((v for k, v in headers.items() if k.lower() == "accept"), "")
+        if not paths or "text/html" in accept:
+            return None
+        public = self.live_redirect_base()
+        local = local_base(self.config.pasarguard_env)
+        bases = [(local, urlsplit(public).netloc, False)] if local else []
+        answers = bundle.fetch_all(
+            [*bases, (public, "", True)], [f"{p}/{client}" if client else p for p in paths], headers,
+        )
+        return bundle.join(answers)
+
     def resolve_location(self, mapped: str) -> str:
         """Map relative (or legacy absolute) target → absolute Location with live base."""
         rel = path_only(mapped) if mapped else ""
@@ -113,7 +138,8 @@ class RedirectApp:
     ) -> None:
         peer = writer.get_extra_info("peername")
         try:
-            method, target_path = await _read_request(reader)
+            headers: dict[str, str] = {}
+            method, target_path = await _read_request(reader, headers=headers)
             path, _, query = target_path.partition("?")
             if not method:
                 writer.close()
@@ -153,6 +179,16 @@ class RedirectApp:
                 await writer.drain()
                 return
 
+            joined = await asyncio.to_thread(self._joined, mapped, headers)
+            if joined:
+                log.info("200 %s %s (shared link) peer=%s", method, path, peer)
+                writer.write(_http_response(
+                    200, "OK", {**joined.headers, "content-length": str(len(joined.body))},
+                    b"" if method == "HEAD" else joined.body,
+                ))
+                await writer.drain()
+                return
+
             target = self.resolve_location(mapped)
             log.info("301 %s %s -> %s peer=%s", method, path, target, peer)
             resp = _http_response(
@@ -177,46 +213,50 @@ class RedirectApp:
                 pass
 
 
-def _make_ssl_context(config: ServerConfig) -> ssl.SSLContext | None:
-    ssl_cfg = config.ssl
-    if not ssl_cfg or not ssl_cfg.enabled:
-        return None
+def _ssl_context(cert: SslConfig) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    # cert/key may be PEM text embedded in config
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".crt") as cf:
-        cf.write(ssl_cfg.cert)
-        cert_path = cf.name
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".key") as kf:
-        kf.write(ssl_cfg.key)
-        key_path = kf.name
-    try:
-        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
-    finally:
-        Path(cert_path).unlink(missing_ok=True)
-        Path(key_path).unlink(missing_ok=True)
+    # cert/key are PEM text embedded in the config
+    with tempfile.TemporaryDirectory() as folder:
+        files = Path(folder, "cert.pem"), Path(folder, "key.pem")
+        for file, text in zip(files, (cert.cert, cert.key)):
+            file.touch(mode=0o600)
+            file.write_text(text)
+        ctx.load_cert_chain(*files)
     return ctx
+
+
+def _make_ssl_context(certs: list[SslConfig]) -> ssl.SSLContext | None:
+    """The first certificate is the default; others answer for their own host names."""
+    if not certs:
+        return None
+    contexts = [(_ssl_context(c), c.names) for c in certs]
+    default = contexts[0][0]
+
+    def choose(sock: ssl.SSLObject, name: str | None, _ctx: ssl.SSLContext) -> None:
+        host = (name or "").lower()
+        for wanted in (host, "*." + host.partition(".")[2]):
+            for ctx, names in contexts:
+                if host and wanted in names:
+                    sock.context = ctx
+                    return
+
+    if len(contexts) > 1:
+        default.sni_callback = choose
+    return default
 
 
 async def serve(config: ServerConfig, path_index: dict[str, str]) -> None:
     app = RedirectApp(config, path_index)
-    ssl_ctx = _make_ssl_context(config)
-    ports = config.all_ports() if hasattr(config, "all_ports") else [config.port]
     servers = []
-    sock_labels: list[str] = []
-    for port in ports:
-        server = await asyncio.start_server(
-            app.handle,
-            host=config.host,
-            port=int(port),
-            ssl=ssl_ctx,
-        )
-        servers.append(server)
-        sock_labels.extend(str(s.getsockname()) for s in server.sockets or [])
-    mode = "HTTPS" if ssl_ctx else "HTTP"
+    labels: list[str] = []
+    for listener in config.all_listeners():
+        context = _make_ssl_context(listener.certs)
+        servers.append(await asyncio.start_server(app.handle, host=config.host, port=listener.port, ssl=context))
+        labels.append(f"{'https' if context else 'http'}:{listener.port}")
     log.info(
-        "pg-redirect listening %s on %s (%d mappings, base=%s)",
-        mode, ", ".join(sock_labels), len(path_index), config.redirect_base or "(none)",
+        "pg-redirect listening on %s (%d mappings, base=%s)",
+        ", ".join(labels), len(path_index), config.redirect_base or "(none)",
     )
 
     stop = asyncio.Event()

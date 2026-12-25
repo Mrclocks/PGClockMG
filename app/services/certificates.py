@@ -72,6 +72,10 @@ def _covers(names: set[str], domain: str) -> bool:
     return domain in names or "*." + domain.partition(".")[2] in names
 
 
+def covers(cert: Path, domain: str) -> bool:
+    return _covers(cert_info(cert)["names"], domain)
+
+
 def iter_pairs(roots: Iterable[Path]) -> Iterator[tuple[Path, Path]]:
     """Every matching certificate/key pair in the folders below ``roots``."""
     for root in roots:

@@ -6,6 +6,7 @@ changes later, redirects follow without reinstalling pg-redirect.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
 import time
@@ -27,10 +28,10 @@ _PREFIX_KEYS = (
 
 def _read_env_var(text: str, key: str) -> str:
     pat = re.compile(rf"^\s*{re.escape(key)}\s*=\s*(.*)$", re.I | re.M)
-    m = pat.search(text or "")
-    if not m:
+    found = pat.findall(text or "")  # the last one counts, as it does for the panel
+    if not found:
         return ""
-    raw = m.group(1).strip()
+    raw = found[-1].strip()
     if not raw or raw.startswith("#"):
         return ""
     if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
@@ -78,8 +79,12 @@ def _normalize_base(url: str) -> str:
     return val.rstrip("/")
 
 
-def resolve_from_env_text(env_text: str) -> str:
-    """Return public base (scheme://host:port) or empty if env is blank."""
+def resolve_from_env_text(env_text: str, fallback: str = "") -> str:
+    """Return public base (scheme://host:port) or empty if env is blank.
+
+    Behind NAT this machine only knows its private address, which no client can use: the
+    host of ``fallback``, worked out when the service was installed, is taken then.
+    """
     text = env_text or ""
     if not text.strip():
         return ""
@@ -96,17 +101,37 @@ def resolve_from_env_text(env_text: str) -> str:
     )
     scheme = "https" if has_ssl else "http"
     host = _guess_domain(text) or _server_ip()
+    if not _usable(host) and (known := urlparse(fallback).hostname or ""):
+        host = f"[{known}]" if ":" in known else known
     return f"{scheme}://{host}:{port}"
 
 
-def resolve_from_env_file(env_path: str | Path | None) -> str:
+def _usable(host: str) -> bool:
+    """A domain or a public address."""
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return True
+
+
+def local_base(env_path: str | Path) -> str:
+    """Address of the panel on this machine; empty when it cannot be known."""
+    try:
+        text = Path(env_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    tls = _read_env_var(text, "UVICORN_SSL_CERTFILE") and _read_env_var(text, "UVICORN_SSL_KEYFILE")
+    return f"{'https' if tls else 'http'}://127.0.0.1:{_read_env_var(text, 'UVICORN_PORT') or '8000'}"
+
+
+def resolve_from_env_file(env_path: str | Path | None, fallback: str = "") -> str:
     if not env_path:
         return ""
     path = Path(env_path)
     if not path.is_file():
         return ""
     try:
-        return resolve_from_env_text(path.read_text(encoding="utf-8", errors="ignore"))
+        return resolve_from_env_text(path.read_text(encoding="utf-8", errors="ignore"), fallback)
     except OSError:
         return ""
 
@@ -125,7 +150,7 @@ def resolve_live_base(
     if cached and (now - cached[0]) < ttl_sec:
         return cached[1]
 
-    live = resolve_from_env_file(env_path)
+    live = resolve_from_env_file(env_path, fallback)
     base = _normalize_base(live) or _normalize_base(fallback)
     if not base:
         port = "8000"

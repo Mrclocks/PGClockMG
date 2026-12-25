@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable
 
-from app.services import rollback_point
+from app.services import cert_renewal, rollback_point
 from app.services.panel_job_lock import (
     clear_incomplete_job_marker,
     put_marker_back,
@@ -102,6 +102,7 @@ async def run_with_rollback(
                     result["core_certs"] = job.core_certs
                 if point:
                     await asyncio.to_thread(rollback_point.prune, everything=True)
+                await asyncio.to_thread(cert_renewal.ensure, job.log)
                 return result
             except (Exception, asyncio.CancelledError) as exc:
                 if not point:

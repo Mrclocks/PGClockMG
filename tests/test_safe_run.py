@@ -249,3 +249,35 @@ def test_lock_of_a_killed_process_is_dead_at_once():
     os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # dead, not yet collected
     assert not lock._owner_alive(info, child.pid)
     child.wait()
+
+
+def test_rollback_covers_the_service_for_old_links(tmp_path, monkeypatch):
+    from app.services import redirect_ops
+
+    _fake_install(tmp_path, monkeypatch)
+    etc, code, unit = tmp_path / "etc-redirect", tmp_path / "opt-redirect", tmp_path / "pg-redirect.service"
+    for name, path in (("CONFIG_DIR", etc), ("INSTALL_ROOT", code), ("SERVICE_FILE", unit)):
+        monkeypatch.setattr(redirect_ops, name, str(path))
+    calls = []
+    monkeypatch.setattr(rollback_point, "_sh", lambda cmd, **_k: calls.append(cmd[1:]) or (etc.exists(), ""))
+
+    etc.mkdir()
+    (etc / "mapping.json").write_text("old")
+    unit.write_text("old")
+    rollback_point.create("job1", print)
+    (etc / "mapping.json").write_text("new")
+    code.mkdir()
+    assert rollback_point.rollback("job1", print)["ok"]
+    assert (etc / "mapping.json").read_text() == unit.read_text() == "old" and not code.exists()
+    assert ["restart", "pg-redirect"] in calls
+
+    import shutil
+    shutil.rmtree(etc)
+    unit.unlink()
+    calls.clear()
+    rollback_point.create("job2", print)
+    etc.mkdir()
+    unit.write_text("new")
+    assert rollback_point.rollback("job2", print)["ok"]
+    assert not etc.exists() and not unit.exists()
+    assert ["disable", "--now", "pg-redirect"] in calls and ["restart", "pg-redirect"] not in calls
