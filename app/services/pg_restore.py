@@ -5374,6 +5374,7 @@ async def _recover_hosts_if_missing(
     *,
     expected_hosts: int = 0,
     dump_candidates: list[Path] | None = None,
+    only_if_empty: bool = False,
 ) -> int:
     """Always reload hosts from dump after alembic when live count is short.
 
@@ -5446,7 +5447,7 @@ async def _recover_hosts_if_missing(
         job.log("Hosts ensure skipped — could not COUNT hosts")
         return -1
     # Always reload when empty; also when short vs dump (alembic may leave a few).
-    if actual >= want:
+    if actual >= want or (only_if_empty and actual > 0):
         job.log(f"Hosts ensure: live={actual} already ≥ want={want} — OK")
         return actual
 
@@ -6507,6 +6508,37 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 "db_type": final_engine,
             }
 
+        async def reload_hosts(*, only_if_empty: bool = False) -> None:
+            if final_engine not in ("postgresql", "timescaledb"):
+                return
+            hosts_dump = dump_path
+            if (not hosts_dump or not hosts_dump.exists()) and convert_source:
+                cand = Path(convert_source)
+                if cand.exists() and (
+                    cand.suffix.lower() == ".sql"
+                    or cand.name.lower().endswith(".sql.gz")
+                ):
+                    hosts_dump = cand
+            if not hosts_dump or not hosts_dump.exists():
+                hosts_dump = resolve_backup_sql_dump(root, env_db=backup_db)
+            if hosts_dump and hosts_dump.exists():
+                hosts_dump = _ensure_plain_sql(hosts_dump)
+            candidates = list(_backup_dump_files(root, max_files=8))
+            if hosts_dump and hosts_dump not in candidates:
+                candidates.insert(0, hosts_dump)
+            await _recover_hosts_if_missing(
+                job,
+                final_engine,
+                verify_pass,
+                verify_user,
+                verify_db,
+                hosts_dump,
+                expected_hosts=int(expected_counts.get("hosts") or 0),
+                dump_candidates=candidates,
+                only_if_empty=only_if_empty,
+            )
+
+        hosts_ready = False
         # Same-engine / soft-family: run one-shot alembic WHILE the panel is down.
         # Starting the panel first caused dual alembic (all-in-one + one-shot) on
         # the same DB — Timescale/PG restores hung or the panel vanished mid-Context.
@@ -6516,6 +6548,15 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
             from app.services.multiworker_stack import stop_panel_stack
 
             await stop_panel_stack(job)
+            from app.services.native_migration.schema_upgrade import DROPS_NOISE
+            from app.services.pasarguard_ops import _revision_known_to_pasarguard
+
+            if final_engine in ("postgresql", "timescaledb") and await _revision_known_to_pasarguard(
+                mini, DROPS_NOISE,
+            ):
+                # This panel's upgrade rewrites settings of the hosts, so they have to be there.
+                await reload_hosts()
+                hosts_ready = True
             try:
                 from app.services.pasarguard_ops import sync_alembic_for_startup
 
@@ -6597,32 +6638,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
 
         # Hosts are stripped from the dump during import and re-applied here
         # after alembic against the live schema (convert_value + INSERT).
-        if final_engine in ("postgresql", "timescaledb"):
-            hosts_dump = dump_path
-            if (not hosts_dump or not hosts_dump.exists()) and convert_source:
-                cand = Path(convert_source)
-                if cand.exists() and (
-                    cand.suffix.lower() == ".sql"
-                    or cand.name.lower().endswith(".sql.gz")
-                ):
-                    hosts_dump = cand
-            if not hosts_dump or not hosts_dump.exists():
-                hosts_dump = resolve_backup_sql_dump(root, env_db=backup_db)
-            if hosts_dump and hosts_dump.exists():
-                hosts_dump = _ensure_plain_sql(hosts_dump)
-            candidates = list(_backup_dump_files(root, max_files=8))
-            if hosts_dump and hosts_dump not in candidates:
-                candidates.insert(0, hosts_dump)
-            await _recover_hosts_if_missing(
-                job,
-                final_engine,
-                verify_pass,
-                verify_user,
-                verify_db,
-                hosts_dump,
-                expected_hosts=int(expected_counts.get("hosts") or 0),
-                dump_candidates=candidates,
-            )
+        await reload_hosts(only_if_empty=hosts_ready)
 
         verified = await _verify_restored_data(
             job,
@@ -6682,6 +6698,9 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         )
         access["copy_stats"] = copy_stats or verified
         access["copy_report"] = copy_report
+        from app.services.native_migration.schema_upgrade import warnings as upgrade_warnings
+
+        access["warnings"] = upgrade_warnings(job, _read_current_env())
         access["verified_counts"] = verified
         access["transfer_summary"] = build_transfer_summary(verified or copy_stats)
         if panel_boot_warning:

@@ -26,6 +26,7 @@ from app.services.migrators.import_base import ImportBase, detect_public_ip, hos
 from app.services.panel_import import IMPORTERS, identify, live
 from app.services.panel_import.landing import Landing, as_json
 from app.services.panel_import.source_db import SourceDb, candidates, close_source, open_source
+from app.services.native_migration import schema_upgrade
 from app.services.panel_job_lock import remember_undo
 from app.services.sqlite_files import copy_sqlite
 
@@ -245,7 +246,8 @@ class PanelImportMigrator(ImportBase):
 
     def _convert(self, importer, source: SourceDb, land: Path, files: dict) -> dict:
         merge = getattr(importer, "MERGES", False)
-        landing = Landing(land, merge=merge)
+        features = schema_upgrade.report_of(self.job).get("features") or {}
+        landing = Landing(land, merge=merge, server_ip=detect_public_ip(), features=features)
         try:
             before = landing.counts()["users"]
             result = importer.convert(source, landing, files)
@@ -578,6 +580,24 @@ WARNINGS: dict[str, dict[str, str]] = {
         "نام قبلی در یادداشت کاربر است: {items}.",
         "Изменено имён: {count} – PasarGuard их не принимает (не латиница или повтор); "
         "прежнее имя в заметке пользователя: {items}."),
+    "ss_method_changed": _msg(
+        "This PasarGuard has one Shadowsocks method for a whole inbound, not one for each user. {count} user(s) had "
+        "another method than the rest and must update their subscription: {items}.",
+        "در این نسخهٔ پاسارگارد متد شدوساکس برای کل اینباند یکی است، نه برای هر کاربر. {count} کاربر متد متفاوتی داشتند "
+        "و باید ساب را به‌روز کنند: {items}.",
+        "В этой версии PasarGuard метод Shadowsocks один на весь inbound. Пользователей с другим методом: {count}; "
+        "им нужно обновить подписку: {items}."),
+    "host_mask_dropped": _msg(
+        "The noise or fragment of {count} host(s) is not valid for this PasarGuard and was left out: {items}.",
+        "نویز یا فرگمنت {count} هاست برای این نسخهٔ پاسارگارد معتبر نبود و منتقل نشد: {items}.",
+        "Noise или fragment недопустимы для этой версии PasarGuard и пропущены, хостов: {count}: {items}."),
+    "external_config_moved": _msg(
+        "This PasarGuard no longer reads EXTERNAL_CONFIG from .env. Put that link in the panel under "
+        "Settings, Subscription, external links.",
+        "این نسخهٔ پاسارگارد دیگر EXTERNAL_CONFIG را از ‎.env‎ نمی‌خواند. آن لینک را در پنل، بخش تنظیمات اشتراک، "
+        "در قسمت لینک‌های خارجی (external links) بگذارید.",
+        "Эта версия PasarGuard больше не читает EXTERNAL_CONFIG из .env. Добавьте ссылку в панели: "
+        "настройки подписки, внешние ссылки (external links)."),
     "ss_password_extended": _msg(
         "{count} Shadowsocks password(s) were too short for PasarGuard and were extended; "
         "these users must update their subscription: {items}.",

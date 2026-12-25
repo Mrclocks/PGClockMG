@@ -168,6 +168,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             out.note("speed_limit_dropped", u["username"])
     if vision:
         out.set_flow(vision)
+    out.settle_ss_methods()
 
     # Links in Marzban's token form are signed with this key and keep working natively.
     secret = src.one("auth_secrets").get("subscription_secret_key") or src.one("jwt").get("subscription_secret_key")

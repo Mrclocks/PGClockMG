@@ -1378,6 +1378,9 @@ function showRestoreDone(result) {
       })
       .filter(Boolean);
     tips.push(...certificateNotes(result));
+    (tr(result?.warnings, state.lang) || []).forEach((text) => {
+      tips.push(`<p class="warn-line">${statusIcon('warn')}<span>${escapeHtml(text)}</span></p>`);
+    });
     if (result?.set_aside) {
       tips.push(`<p class="info-note">${statusIcon('warn')}<span>${escapeHtml(fmtMsg(t('database.setAside'), { path: result.set_aside }))}</span></p>`);
     }

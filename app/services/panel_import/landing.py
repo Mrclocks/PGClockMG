@@ -17,11 +17,12 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
+from app.services.native_migration.legacy_settings import (
+    DEFAULT_SS_METHOD, SS_METHODS, final_mask, inbound_masks,
+)
+from app.services.native_migration.schema_upgrade import settle_ss_methods
+
 PROTOCOLS = ("vmess", "vless", "trojan", "shadowsocks")
-SS_METHODS = {
-    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-poly1305",
-}
-DEFAULT_SS_METHOD = "chacha20-ietf-poly1305"
 SS_MIN_PASSWORD = 22  # shorter ones make the panel answer 500 on /sub
 VISION = "xtls-rprx-vision"
 _FINGERPRINTS = {
@@ -125,14 +126,22 @@ def panel_username(name: str) -> str:
 class Landing:
     """One open target database plus everything worth telling the operator."""
 
-    def __init__(self, path: Path, *, merge: bool = False):
-        """``merge`` keeps the users and inbounds that are already in the database."""
+    def __init__(
+        self, path: Path, *, merge: bool = False, server_ip: str = "", features: dict | None = None,
+    ):
+        """``merge`` keeps the users and inbounds that are already in the database.
+
+        ``features`` is what the installed panel version supports (panel_upgrade.py).
+        """
+        self.server_ip = server_ip or "{SERVER_IP}"
+        self.features = features or {}
         self.path = Path(path)
         self.db = sqlite3.connect(str(self.path))
         self.db.row_factory = sqlite3.Row
         self.now = sql_time(time.time())
         self._columns: dict[str, set[str]] = {}
         self._names: dict[str, set[str]] = {"users": set(), "admins": set(), "groups": set(), "cores": set()}
+        self._masks: dict[str, dict] = {}
         self.tags: dict[str, int] = {}
         self.links: list[dict] = []
         self.notes: Counter[str] = Counter()
@@ -255,6 +264,7 @@ class Landing:
             name=self.unique("cores", name, 256, "imported"),
             exclude_inbound_tags="", fallbacks_inbound_tags="",
         )
+        self._masks.update(inbound_masks([config]))
         for inbound in inbounds:
             if inbound.get("protocol") in PROTOCOLS:
                 self.tags[inbound["tag"]] = self.insert("inbounds", tag=inbound["tag"])
@@ -274,10 +284,22 @@ class Landing:
                     (json.dumps(config, ensure_ascii=False), row["id"]),
                 )
 
+    def settle_ss_methods(self) -> None:
+        """For panels where each user had a Shadowsocks method, when PasarGuard has one per inbound."""
+        if self.features.get("ss_method_on_inbound"):
+            for name in settle_ss_methods(self.db):
+                self.note("ss_method_changed", name)
+
     def host(self, tag: str, remark: Any, address: Any, port: Any = None, **extra: Any) -> int | None:
         if tag not in self.tags:
             return None
-        addresses = ",".join(_split(address))[:256] or "{SERVER_IP}"
+        # PasarGuard itself would write 127.0.0.1 for the placeholder.
+        addresses = (",".join(_split(address)) or "{SERVER_IP}").replace("{SERVER_IP}", self.server_ip)[:256]
+        noise, mask = extra.get("noise_settings"), None
+        if "noise_settings" not in self.columns("hosts"):
+            mask, lost = final_mask(extra.get("fragment_settings"), noise, inbound=self._masks.get(tag))
+            if lost:
+                self.note("host_mask_dropped", remark or tag)
         security = str(extra.get("security") or "inbound_default").lower()
         fingerprint = str(extra.get("fingerprint") or "none").lower()
         alpn = ",".join(a for a in _split(extra.get("alpn")) if a in ("h2", "h3", "http/1.1"))
@@ -296,7 +318,7 @@ class Landing:
             "use_sni_as_host": int(bool(extra.get("use_sni_as_host"))),
             "priority": self.db.execute("SELECT count(*)+1 FROM hosts").fetchone()[0],
             "status": "", "fragment_settings": extra.get("fragment_settings"),
-            "noise_settings": extra.get("noise_settings"),
+            "noise_settings": noise, "final_mask_settings": mask,
             "pinned_peer_cert_sha256": extra.get("pinned_peer_cert_sha256") or None,
         }
         return self.insert("hosts", **row)
@@ -375,6 +397,8 @@ class Landing:
                 "method": method if method in SS_METHODS else DEFAULT_SS_METHOD,
             },
         }
+        if self.features.get("mtproto"):
+            proxy["mtproto"] = {"secret": derived(vless, "mtproto").hex()[:32]}
         used, limit = max(0, _int(used)), max(0, _int(limit)) or None
         expire_at = sql_time(expire)
         hold = _int(hold_seconds)
