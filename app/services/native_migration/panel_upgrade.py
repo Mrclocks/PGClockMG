@@ -52,6 +52,7 @@ def features() -> dict:
     shadowsocks = fields("app.models.proxy", "ShadowsocksSettings")
     return {
         "ss_method_on_inbound": shadowsocks is not None and "method" not in shadowsocks,
+        "hysteria": "hysteria" in (fields("app.models.proxy", "ProxyTable") or ()),
         "mtproto": "mtproto" in (fields("app.models.proxy", "ProxyTable") or ()),
         "external_links": "external_links" in (fields("app.models.settings", "Subscription") or ()),
     }

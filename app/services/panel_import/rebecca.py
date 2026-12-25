@@ -123,6 +123,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
 
     sub_path = str(src.one("subscription_settings").get("subscription_path") or "sub").strip("/") or "sub"
     vision: set[str] = set()
+    id_tokens: dict[int, tuple[int, int]] = {}
     total = 0
     for u in src.rows("users", "id"):
         if u["status"] == "deleted":
@@ -143,15 +144,19 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             vision |= {host_tag[h] for h in linked if h in host_tag}
         names = [u["username"], *history.get(u["id"], [])]
         keys = [
-            k for k in (key and str(uuid.UUID(key)) if uid else key, key, str(u.get("subscription_token") or ""))
+            k for k in (key and str(uuid.UUID(key)) if uid else key, key, str(u.get("subscription_token") or ""),
+                      str(u.get("subadress") or ""))
             if k and hashlib.sha256((valid_uuid(k) or k).replace("-", "").lower().encode()).digest() not in retired
         ]
         paths = [f"/{sub_path}/{n}/{k}" for k in keys for n in names] + [f"/{sub_path}/{k}" for k in keys]
-        out.user(
-            u["username"], groups, uid=vless, vmess_id=(kept.get("vmess") or {}).get("id") or uid,
+        # The id stays: links of the "v2" and "v3" form carry it and PasarGuard reads them itself,
+        # so with another number they would open the subscription of somebody else.
+        new_id = out.user(
+            u["username"], groups, id=u["id"], uid=vless, vmess_id=(kept.get("vmess") or {}).get("id") or uid,
             trojan=(kept.get("trojan") or {}).get("password") or (password(key, "trojan") if key else None),
             ss_password=(kept.get("shadowsocks") or {}).get("password") or (password(key, "shadowsocks") if key else None),
             ss_method=(kept.get("shadowsocks") or {}).get("method"),
+            hysteria=(kept.get("hysteria") or {}).get("auth") or (password(key, "hysteria") if key else None),
             flow=VISION if flow.startswith(VISION) else "",
             status=u["status"] if u["status"] in ("active", "disabled", "on_hold", "limited", "expired") else "active",
             used=u.get("used_traffic"), limit=u.get("data_limit"), reset=str(u.get("data_limit_reset_strategy")),
@@ -162,6 +167,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             auto_delete_in_days=u.get("auto_delete_in_days"), created_at=u.get("created_at"), note=u.get("note"),
             sub_revoked_at=sql_time(u.get("sub_revoked_at")), old_paths=paths,
         )
+        id_tokens[u["id"]] = (int(u.get("subscription_revision") or 0), new_id)
         if int(u.get("ip_limit") or 0) > 0:
             out.note("ip_limit_dropped", u["username"])
         if int(u.get("speed_limit_kbps") or 0) > 0:
@@ -175,4 +181,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
     secret = secret or src.one("jwt").get("secret_key")
     if secret:
         out.db.execute("UPDATE jwt SET secret_key=?", (str(secret)[:64],))
-    return {"users": total, "suffixes": SUFFIXES}
+    return {
+        "users": total, "suffixes": SUFFIXES, "passthrough": [sub_path] if secret else [],
+        "tokens": {"prefix": sub_path, "secret": str(secret or ""), "users": id_tokens},
+    }

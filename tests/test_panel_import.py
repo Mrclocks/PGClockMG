@@ -368,3 +368,133 @@ def test_vision_flow_only_where_it_can_run():
                            inbound("tls", **http)]}
     set_vision_flow(config)
     assert [i.get("settings", {}).get("flow") for i in config["inbounds"]] == [VISION, VISION, None, None, None]
+
+
+# ── every client, every link ─────────────────────────────────────────
+
+@pytest.fixture
+def modern(tmp_path):
+    """A PasarGuard that knows Hysteria 2."""
+    path = tmp_path / "modern.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript(SCHEMA)
+    landing = Landing(path, features={"hysteria": True})
+    yield landing
+    landing.close()
+
+
+HY_STREAM = {
+    "network": "hysteria", "security": "tls", "hysteriaSettings": {"version": 1, "auth": "x"},
+    "tlsSettings": {"certificates": [{"certificateFile": "/c.pem", "keyFile": "/k.pem"}]},
+    "finalmask": {"udp": [{"type": "salamander", "settings": {"password": "obfs"}}]},
+}
+
+
+def test_xui_hysteria_keeps_password_and_obfuscation(tmp_path, modern):
+    src = _xui(tmp_path, [_client(id=None, auth="old-auth")], HY_STREAM, protocol="hysteria2")
+    IMPORTERS["3x-ui"].convert(src, modern, {})
+    inbound, = _core(modern)["inbounds"]
+    assert inbound["protocol"] == "hysteria" and inbound["settings"]["version"] == 2
+    assert inbound["streamSettings"]["hysteriaSettings"]["version"] == 2
+    assert inbound["streamSettings"]["finalmask"] == HY_STREAM["finalmask"]
+    user = _users(modern)["a"]
+    assert user["proxy"]["hysteria"] == {"auth": "old-auth"} and user["groups"] == {"Main"}
+
+
+def test_hysteria_without_tls_is_left_out(tmp_path, modern):
+    src = _xui(tmp_path, [_client(auth="p")], {"network": "hysteria"}, protocol="hysteria")
+    IMPORTERS["3x-ui"].convert(src, modern, {})
+    assert modern.notes["unsupported_inbound"] == 1 and modern.notes["user_without_inbound"] == 1
+    assert _users(modern)["a"]["groups"] == {"x-ui (no inbound)"}
+    assert not any(_core(modern)["inbounds"])
+
+
+def test_xui_clients_without_a_supported_inbound_still_move(tmp_path, target):
+    extra = f"""
+    CREATE TABLE clients (id INTEGER PRIMARY KEY, email TEXT, sub_id TEXT, uuid TEXT, password TEXT, enable INT);
+    CREATE TABLE client_inbounds (client_id INT, inbound_id INT);
+    INSERT INTO clients VALUES (1,'free','s9','{UUID}','',1);
+    """
+    src = _xui(tmp_path, [_client(auth="p")], HY_STREAM, protocol="hysteria", extra=extra)
+    result = IMPORTERS["3x-ui"].convert(src, target, {})
+    assert result["users"] == 2 and set(_users(target)) == {"a", "free"}
+    assert target.notes["user_without_inbound"] == 2
+    assert target.link_mapping()["mappings"]["free"]["old_subscription_url"] == "/sub/s9"
+
+
+def test_xui_shared_sub_id_opens_every_client(tmp_path, target):
+    clients = [_client("a", subId="both"), _client("b", subId="both"), _client("c")]
+    IMPORTERS["3x-ui"].convert(_xui(tmp_path, clients, {"network": "tcp"}), target, {})
+    mappings = target.link_mapping(sub_path="mine")["mappings"]
+    assert set(mappings) == {"a", "c"}
+    urls = mappings["a"]["new_subscription_urls"]
+    assert len(set(urls)) == 2 and mappings["a"]["new_subscription_url"] == urls[0]
+    assert all(u.startswith("/mine/") for u in urls) and "new_subscription_urls" not in mappings["c"]
+
+
+def test_xui_links_behind_a_web_server(tmp_path, target):
+    src = _xui(tmp_path, [_client()], {"network": "tcp"}, settings={
+        "subPort": "2096", "subURI": "https://sub.example.com/vip/", "subJsonURI": "https://sub.example.com:8443/j/"})
+    module = IMPORTERS["3x-ui"]
+    served = module.listen(src, {})
+    assert (served["port"], served["https"], served["extra_ports"]) == (2096, False, [443, 8443])
+    assert served["plain_ports"] == [2096]
+    module.convert(src, target, {})
+    entry = target.link_mapping()["mappings"]["a"]
+    assert [entry["old_subscription_url"], *entry["old_paths"]] == ["/sub/sub-a", "/vip/sub-a"]
+    assert entry["typed_paths"] == {"/j/sub-a": "xray"}
+
+
+def test_sui_hysteria(tmp_path, modern):
+    tls = json.dumps({"enabled": True, "server_name": "a.com", "certificate_path": "/c.pem", "key_path": "/k.pem"})
+    good = json.dumps({"listen_port": 443, "obfs": {"type": "salamander", "password": "ob"}})
+    config = json.dumps({"hysteria2": {"password": "hy-pw"}, "vless": {"uuid": UUID}})
+    src = _source(tmp_path / "s-ui.db", f"""
+    CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, password TEXT);
+    CREATE TABLE tls (id INTEGER PRIMARY KEY, name TEXT, server TEXT, client TEXT);
+    INSERT INTO tls VALUES (1,'t','{tls}','{{}}');
+    CREATE TABLE inbounds (id INTEGER PRIMARY KEY, type TEXT, tag TEXT, tls_id INT, addrs TEXT, options TEXT);
+    INSERT INTO inbounds VALUES (1,'hysteria2','h',1,'[]','{good}'),(2,'hysteria2','bare',0,'[]','{{"listen_port":444}}');
+    CREATE TABLE clients (id INTEGER PRIMARY KEY, enable INT, name TEXT, config TEXT, inbounds TEXT, volume INT,
+      expiry INT, down INT, up INT);
+    INSERT INTO clients VALUES (1,1,'u','{config}','[1]',0,0,0,0);
+    """)
+    IMPORTERS["s-ui"].convert(src, modern, {})
+    inbound, = _core(modern)["inbounds"]
+    stream = inbound["streamSettings"]
+    assert inbound["protocol"] == "hysteria" and stream["security"] == "tls" and stream["tlsSettings"]["alpn"] == ["h3"]
+    assert stream["finalmask"]["udp"] == [{"type": "salamander", "settings": {"password": "ob"}}]
+    assert _users(modern)["u"]["proxy"]["hysteria"] == {"auth": "hy-pw"} and modern.notes["unsupported_inbound"] == 1
+
+
+def test_remnawave_links_below_the_prefix_of_the_page():
+    from app.services.panel_import import remnawave
+
+    served = remnawave.listen(None, {"SUB_PUBLIC_DOMAIN": "sub.example.com/vip/"})
+    assert (served["path"], served["domain"]) == ("vip", "sub.example.com")
+
+
+def test_rebecca_links_of_every_kind(tmp_path, target):
+    src = _source(tmp_path / "rebecca.db", f"""
+    CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, credential_key TEXT, status TEXT, service_id INT,
+      used_traffic INT, data_limit INT, expire INT, subadress TEXT, subscription_revision INT);
+    INSERT INTO users VALUES (40,'ali','{UUID.replace("-", "")}','active',1,0,NULL,NULL,'custom-link',3);
+    CREATE TABLE services (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO services VALUES (1,'vip');
+    CREATE TABLE service_hosts (service_id INT, host_id INT);
+    CREATE TABLE subscription_settings (id INTEGER PRIMARY KEY, subscription_path TEXT);
+    INSERT INTO subscription_settings VALUES (1,'mysub');
+    CREATE TABLE jwt (id INTEGER PRIMARY KEY, secret_key TEXT, subscription_secret_key TEXT);
+    INSERT INTO jwt VALUES (1,'admin','links');
+    """)
+    result = IMPORTERS["rebecca"].convert(src, target, {})
+    data = target.link_mapping(result["suffixes"], tokens=result["tokens"], passthrough=result["passthrough"])
+    entry = data["mappings"]["ali"]
+    paths = {entry["old_subscription_url"], *entry["old_paths"]}
+    assert {f"/mysub/ali/{UUID}", f"/mysub/{UUID}", "/mysub/custom-link", "/mysub/ali/custom-link"} <= paths
+    assert target.db.execute("SELECT id FROM users").fetchall()[0][0] == 40  # links of older versions carry it
+    signed, = data["signed_ids"]
+    assert (signed["prefix"], signed["secret"]) == ("mysub", "links")
+    assert signed["users"] == {"40": [3, entry["new_subscription_url"]]}
+    assert data["passthrough"] == [{"from": "mysub", "to": "sub"}]
+    assert target.db.execute("SELECT secret_key FROM jwt").fetchone()[0] == "links"

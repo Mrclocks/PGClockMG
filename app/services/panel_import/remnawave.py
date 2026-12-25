@@ -26,7 +26,7 @@ def listen(src: SourceDb, env: dict) -> dict:
     public = public if "://" in public else f"https://{public}"
     parts = urlsplit(public)
     return {
-        "port": parts.port or 443, "path": "", "domain": parts.hostname or "", "public": public,
+        "port": parts.port or 443, "path": parts.path.strip("/"), "domain": parts.hostname or "", "public": public,
         "cert": "", "key": "", "https": True,
     }
 
@@ -89,6 +89,9 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         str(r.get("id") or r.get("t_id") or r.get("user_uuid")): r for r in src.rows("user_traffic")
     }
 
+    # The subscription page may run below a path of its own (CUSTOM_SUB_PREFIX).
+    env = files.get("env") or {}
+    folders = [listen(src, env)["path"], str(env.get("CUSTOM_SUB_PREFIX") or "").strip("/"), "", "api/sub", "sub"]
     total = 0
     for u in src.rows("users", "created_at"):
         total += 1
@@ -98,7 +101,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         status = str(u["status"]).split(".")[-1].lower()
         out.user(
             u["username"], [g for i in ids for g in member.get(i, [])], uid=u["vless_uuid"],
-            trojan=u["trojan_password"], ss_password=u["ss_password"], flow=VISION if flows else "",
+            trojan=u["trojan_password"], ss_password=u["ss_password"], hysteria=u["vless_uuid"], flow=VISION if flows else "",
             status=status if status in ("active", "disabled", "limited", "expired") else "active",
             used=usage.get("used_traffic_bytes"), limit=u.get("traffic_limit_bytes"),
             reset=RESETS.get(str(u.get("traffic_limit_strategy")).split(".")[-1], "no_reset"),
@@ -106,7 +109,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             lifetime=usage.get("lifetime_used_traffic_bytes"), last_reset=u.get("last_traffic_reset_at"), note=u.get("description"),
             hwid_limit=u.get("hwid_device_limit"), created_at=u.get("created_at"),
             online_at=sql_time(usage.get("online_at")), sub_revoked_at=sql_time(u.get("sub_revoked_at")),
-            old_paths=[f"/{u['short_uuid']}", f"/api/sub/{u['short_uuid']}", f"/sub/{u['short_uuid']}"],
+            old_paths=[f"/{folder}/{u['short_uuid']}".replace("//", "/") for folder in folders],
         )
         if str(u.get("traffic_limit_strategy")).endswith("MONTH_ROLLING"):
             out.note("rolling_month_reset", u["username"])

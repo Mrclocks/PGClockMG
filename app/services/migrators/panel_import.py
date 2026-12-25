@@ -21,13 +21,14 @@ from urllib.parse import urlsplit
 from app.config import BACKUP_DIR, PASARGUARD_DATA, PASARGUARD_ENV
 from app.services import certificates
 from app.services.detect_upload import identify_folder
-from app.services.env_migration import _parse_env_lines, _set_env_var_simple, read_env_var
+from app.services.env_migration import _parse_env_lines, _set_env_var_simple, panel_sub_path, read_env_var
 from app.services.migrators.import_base import ImportBase, detect_public_ip, host_points_to_this_server
 from app.services.panel_import import IMPORTERS, identify, live
 from app.services.panel_import.landing import Landing, as_json
 from app.services.panel_import.source_db import SourceDb, candidates, close_source, open_source
 from app.services.native_migration import schema_upgrade
 from app.services.panel_job_lock import remember_undo
+from app.services.public_ip import is_public
 from app.services.sqlite_files import copy_sqlite
 
 # What the installed PasarGuard keeps. Users, groups, cores and hosts come from the import.
@@ -64,7 +65,10 @@ class PanelImportMigrator(ImportBase):
             if hasattr(importer, "certificate_files"):
                 importer.certificate_files(source, work / "tls")
                 files["roots"].append(work / "tls")
-            files["address"] = _public_host(old) or detect_public_ip()
+            here = detect_public_ip()
+            if not is_public(here):
+                self._warn("private_address", ip=here)
+            files["address"] = _public_host(old) or here
 
             job.set_progress(20, "Preparing a new PasarGuard database...")
             land = work / "new.sqlite3"
@@ -76,8 +80,7 @@ class PanelImportMigrator(ImportBase):
             source = None
             if not summary["users"]:
                 raise RuntimeError(f"The {panel} database has no users — nothing was changed")
-            mapping = work / "subscription_url_mapping.json"
-            mapping.write_text(json.dumps(summary.pop("mapping"), ensure_ascii=False), encoding="utf-8")
+            links_map = summary.pop("mapping")
 
             job.set_progress(50, "Checking certificates...")
             certs = {} if merge else await asyncio.to_thread(self._certificates, land, files["roots"])
@@ -92,9 +95,13 @@ class PanelImportMigrator(ImportBase):
             from app.services.native_migration.cross_db import _stop_panel
 
             await _stop_panel(self)
-            redirect = bool(params.get("install_redirect", True)) and mapping.stat().st_size > 60
-            if redirect:
-                self._make_room_for_old_port(params, old)
+            redirect = bool(params.get("install_redirect", True) and links_map["mappings"])
+            if redirect and self._make_room_for_old_port(params, old) and merge:
+                # The panel's own links used the port that now belongs to pg-redirect.
+                own = panel_sub_path(env_before)
+                links_map.setdefault("passthrough", []).append({"from": own, "to": own})
+            mapping = work / "subscription_url_mapping.json"
+            mapping.write_text(json.dumps(links_map, ensure_ascii=False), encoding="utf-8")
             self._adopt_certificate(params, old, old_pair)
             env_snapshot = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
 
@@ -116,7 +123,10 @@ class PanelImportMigrator(ImportBase):
                 # It takes the old panel's port, which the old panel needs if this fails.
                 undo.insert(0, ["systemctl", "disable", "--now", "pg-redirect"])
                 remember_undo(undo)
-            links = await self._keep_old_links(redirect, mapping, old, old_pair, public["base"], work)
+            links = await self._keep_old_links(
+                redirect, mapping, old, old_pair, public["base"], work,
+                more_certs=await asyncio.to_thread(self._more_certificates, old, files["roots"]), keep_earlier=merge,
+            )
         except BaseException:
             if undo:
                 await asyncio.shield(asyncio.to_thread(live.switch_on, undo))
@@ -235,6 +245,10 @@ class PanelImportMigrator(ImportBase):
         with sqlite3.connect(land) as db:
             users = db.execute("SELECT count(*) FROM users").fetchone()[0]
             tables = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+            if "user_templates" in tables:
+                templates = [str(n) for (n,) in db.execute("SELECT name FROM user_templates")]
+                if templates:  # they belong to groups that are replaced
+                    self._warn("templates_dropped", count=len(templates), items=", ".join(templates[:5]))
             # A search index lives in side tables that triggers on the users keep right; emptying
             # those by hand breaks it, and with it every later write to the users.
             virtual = tuple(t for t, sql in tables.items() if (sql or "").upper().startswith("CREATE VIRTUAL"))
@@ -259,14 +273,18 @@ class PanelImportMigrator(ImportBase):
             if merge:
                 self._warn("inbounds_not_moved")
             elif not counts["inbounds"]:
-                raise RuntimeError("The old panel has no inbound that Xray can run (VMess, VLESS, Trojan, Shadowsocks)")
+                raise RuntimeError("The old panel has no inbound that Xray can run (VMess, VLESS, Trojan, Shadowsocks, Hysteria 2)")
             self.job.log("Converted: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
             for code, n in sorted(landing.notes.items()):
                 self.job.log(f"  note {code} × {n}: {', '.join(landing.samples.get(code) or [])}")
             return {
                 "users": landed, "total": counts["users"], "counts": counts,
                 "notes": dict(landing.notes), "samples": landing.samples,
-                "mapping": landing.link_mapping(result.get("suffixes"), result.get("query_formats")),
+                "mapping": landing.link_mapping(
+                    result.get("suffixes"), result.get("query_formats"),
+                    sub_path=panel_sub_path(PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")),
+                    tokens=result.get("tokens"), passthrough=result.get("passthrough") or (),
+                ),
             }
         finally:
             landing.close()
@@ -288,16 +306,25 @@ class PanelImportMigrator(ImportBase):
 
     def _old_link_certificate(self, old: dict, roots: list[Path]) -> tuple[Path, Path] | None:
         """The certificate clients already trust for the old subscription address."""
+        host = _public_host(old)
+        own = None
         for cert in certificates.locate(old.get("cert") or "", roots):
             for key in certificates.locate(old.get("key") or "", roots):
                 if certificates.pair_ok(cert, key):
-                    return cert, key
-        host = _public_host(old)
-        if not host:
-            return None
-        return certificates.find_pair(
-            host, [*roots, PASARGUARD_DATA / "certs", *certificates.KNOWN_ROOTS],
-        )
+                    if not host or certificates.covers(cert, host):
+                        return cert, key
+                    own = own or (cert, key)
+        # A web server in front of the panel has a certificate of its own.
+        return (host and certificates.find_pair(host, self._certificate_roots(roots))) or own
+
+    @staticmethod
+    def _certificate_roots(roots: list[Path]) -> list[Path]:
+        return [*roots, PASARGUARD_DATA / "certs", *certificates.KNOWN_ROOTS]
+
+    def _more_certificates(self, old: dict, roots: list[Path]) -> list[tuple[Path, Path]]:
+        """For the other domains the old panel handed out links with."""
+        found = (certificates.find_pair(d, self._certificate_roots(roots)) for d in old.get("more_domains") or [])
+        return list(dict.fromkeys(p for p in found if p))
 
     def _adopt_certificate(self, params: dict, old: dict, pair: tuple[Path, Path] | None) -> None:
         """Give PasarGuard the old panel's certificate when it has no working one itself."""
@@ -318,16 +345,16 @@ class PanelImportMigrator(ImportBase):
             if not params.get("redirect_domain") and host_points_to_this_server(host):
                 params["redirect_domain"], params["redirect_scheme"] = host, "https"
 
-    def _make_room_for_old_port(self, params: dict, old: dict) -> None:
+    def _make_room_for_old_port(self, params: dict, old: dict) -> bool:
         """Old links and PasarGuard may use the same port (8000): move PasarGuard."""
         env = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
         port = int(read_env_var(env, "UVICORN_PORT") or 8000)
         taken = {old["port"], *(old.get("extra_ports") or [])}
         if port not in taken:
-            return
+            return False
         new = next((p for p in range(port + 1, port + 200) if p not in taken and live.port_is_free(p)), None)
         if not new:
-            return
+            return False
         env = _set_env_var_simple(env, "UVICORN_PORT", str(new))
         prefix = read_env_var(env, "SUBSCRIPTION_URL_PREFIX") or ""
         if re.search(rf":{port}(?=/|$)", prefix):
@@ -337,26 +364,32 @@ class PanelImportMigrator(ImportBase):
             params["redirect_port"] = new
         self.job.log(f"Old links use port {port}: PasarGuard moves to port {new}")
         self._warn("panel_port_moved", old=port, new=new)
+        return True
 
     async def _keep_old_links(
         self, wanted: bool, mapping: Path, old: dict, pair: tuple[Path, Path] | None, base: str, work: Path,
+        *, more_certs: list[tuple[Path, Path]] | None = None, keep_earlier: bool = False,
     ) -> dict:
         links: dict = {"installed": False, "port": old["port"], "path": old["path"], "https": old["https"]}
         if not wanted:
             return links
         self.job.set_progress(95, "Keeping the old subscription links alive...")
-        ports = [old["port"], *(old.get("extra_ports") or [])]
-        if not await self._redirect_running():
-            busy = [p for p in ports if not await asyncio.to_thread(live.free_port, p)]
-            if old["port"] in busy:  # another program's port is never taken by force
-                self._warn("redirect_port_busy", port=old["port"], base=base)
+        from app.services.redirect_ops import _live_pg_redirect_ports
+
+        wanted_ports = [old["port"], *(old.get("extra_ports") or [])]
+        ours = set(_live_pg_redirect_ports()) if await self._redirect_running() else set()
+        ports = [p for p in wanted_ports if p in ours or await asyncio.to_thread(live.free_port, p)]
+        if old["port"] not in ports:  # another program's port is never taken by force
+            self._warn("redirect_port_busy", port=old["port"], base=base)
+            if not ports:
                 return links
-            ports = [p for p in ports if p not in busy]
+        plain = set(old.get("plain_ports") or ([] if old["https"] else ports))
+        links["port"], links["https"] = ports[0], ports[0] not in plain
         ok, error = await self._install_redirect_server(
-            mapping, listen_port=old["port"], redirect_domain=base,
+            mapping, listen_port=ports[0], redirect_domain=base,
             ssl_cert=str(pair[0]) if pair else "", ssl_key=str(pair[1]) if pair else "",
-            ssl_wanted=old["https"], work_dir=work, extra_ports=ports[1:],
-            prefer_given_certificate=True,
+            ssl_wanted=not plain.issuperset(ports), work_dir=work, extra_ports=ports[1:],
+            prefer_given_certificate=True, plain_ports=plain, more_certs=more_certs, keep_earlier=keep_earlier,
         )
         links["installed"], links["error"] = ok, error
         if not ok:
@@ -365,7 +398,7 @@ class PanelImportMigrator(ImportBase):
         if getattr(self, "_redirect_tls_src", "") == "self-signed":
             self._warn("redirect_self_signed")
         self.job.set_progress(98, "Testing the old links...")
-        links["selftest"], messages = await self._selftest_old_links(mapping, listen_port=old["port"])
+        links["selftest"], messages = await self._selftest_old_links(mapping, listen_port=links["port"])
         links["messages"] = messages
         return links
 
@@ -607,10 +640,26 @@ WARNINGS: dict[str, dict[str, str]] = {
         "Shadowsocks-2022 keys are derived differently in PasarGuard; {count} user(s) must update their subscription.",
         "کلید Shadowsocks-2022 در پاسارگارد طور دیگری ساخته می‌شود؛ {count} کاربر باید ساب را به‌روز کنند.",
         "Ключи Shadowsocks-2022 в PasarGuard иные; пользователей, которым нужно обновить подписку: {count}."),
-    "shared_sub_id": _msg(
-        "{count} client(s) share a subscription link with another client; the old link opens the first one only: {items}.",
-        "{count} کلاینت لینک ساب مشترک داشتند؛ لینک قدیمی فقط اولی را باز می‌کند: {items}.",
-        "Клиенты с общей ссылкой подписки ({count}); старая ссылка откроет только первого: {items}."),
+    "private_address": _msg(
+        "This server only knows its private address {ip}; its public one could not be found out. "
+        "Check the address of hosts that have no domain.",
+        "این سرور فقط آی‌پی داخلی خودش ({ip}) را می‌شناسد و آی‌پی عمومی پیدا نشد. "
+        "آدرس هاست‌هایی را که دامنه ندارند بررسی کنید.",
+        "Сервер знает только свой внутренний адрес {ip}; внешний определить не удалось. "
+        "Проверьте адреса хостов без домена."),
+    "templates_dropped": _msg(
+        "{count} user template(s) of PasarGuard were removed, because their groups were replaced: {items}. "
+        "They are in the safety backup.",
+        "{count} قالب کاربری (User Template) پاسارگارد حذف شد، چون گروه‌هایشان جایگزین شدند: {items}. "
+        "نسخهٔ آن‌ها در بکاپ ایمنی هست.",
+        "Удалены шаблоны пользователей PasarGuard ({count}), так как их группы заменены: {items}. "
+        "Они есть в страховочной копии."),
+    "user_without_inbound": _msg(
+        "{count} user(s) had no inbound PasarGuard supports. They were moved, but have no server until you give them "
+        "a group: {items}.",
+        "{count} کاربر روی هیچ اینباند قابل پشتیبانی نبودند. منتقل شدند، ولی تا گروه دیگری به آن‌ها ندهید سروری ندارند: {items}.",
+        "У пользователей ({count}) нет поддерживаемых inbound. Они перенесены, но без серверов, пока вы не дадите им "
+        "группу: {items}."),
     "reset_period_dropped": _msg(
         "PasarGuard resets traffic daily, weekly, monthly or yearly; other periods were dropped for {count} user(s): {items}.",
         "پاسارگارد ریست روزانه، هفتگی، ماهانه و سالانه دارد؛ دورهٔ دیگر برای {count} کاربر حذف شد: {items}.",

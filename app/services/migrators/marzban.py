@@ -60,6 +60,17 @@ from app.services.marzban_migrate_heal import (
 )
 
 
+# PasarGuard names the formats differently and answers 422 to these; the panel itself serves the port.
+LINK_ENDINGS = {
+    "en": "Normal subscription links keep working. Only links that someone ended by hand with /sing-box, /clash-meta, "
+          "/v2ray or /v2ray-json need the PasarGuard endings /sing_box, /clash_meta, /links_base64 and /xray.",
+    "fa": "لینک‌های معمولی اشتراک بدون تغییر کار می‌کنند. فقط لینک‌هایی که دستی به آخرشان ‎/sing-box‎، ‎/clash-meta‎، "
+          "‎/v2ray‎ یا ‎/v2ray-json‎ اضافه شده، در پاسارگارد باید ‎/sing_box‎، ‎/clash_meta‎، ‎/links_base64‎ و ‎/xray‎ شوند.",
+    "ru": "Обычные ссылки подписки работают без изменений. Только ссылкам, к которым вручную добавлено /sing-box, "
+          "/clash-meta, /v2ray или /v2ray-json, нужны окончания PasarGuard: /sing_box, /clash_meta, /links_base64 и /xray.",
+}
+
+
 class MarzbanDataLandingError(RuntimeError):
     """Dump had users but they did not land in the PasarGuard DB (retryable)."""
 
@@ -1525,6 +1536,8 @@ class MarzbanMigrator(BaseMigrator):
                 "ru": ["В PasarGuard flow VLESS один на весь inbound, а не у каждого пользователя. Пользователей с другим "
                        f"flow: {changed}; им нужно один раз обновить подписку."],
             }
+        for lang, text in LINK_ENDINGS.items():
+            out.setdefault("warnings", {}).setdefault(lang, []).append(text)
         for lang, lines in schema_upgrade.warnings(self.job, env_text or "").items():
             out.setdefault("warnings", {}).setdefault(lang, []).extend(lines)
         from app.services.migrators.panel_import import WARNINGS

@@ -47,23 +47,25 @@ def _bases(cfg: dict[str, str]) -> list[str]:
     return list(dict.fromkeys(p for p in paths if p)) or [""]
 
 
-def _host(src: SourceDb) -> str:
-    """The domain links were most likely made with. REALITY domains are decoys."""
+def _hosts(src: SourceDb) -> list[str]:
+    """Domains of the links, the most likely one first. REALITY domains are decoys."""
     rows = [
         r for r in src.rows("domains" if src.has("domains") else "domain")
         if r.get("domain") and "reality" not in str(r.get("mode")) and "*" not in str(r["domain"])
     ]
     order = {"sub_link_only": 0, "direct": 1}
     rows.sort(key=lambda r: 0 if r.get("sub_link_only") else order.get(str(r.get("mode")), 2))
-    return str(rows[0]["domain"]).strip().lower() if rows else ""
+    return list(dict.fromkeys(str(r["domain"]).strip().lower() for r in rows))
 
 
 def listen(src: SourceDb, _env: dict) -> dict:
     cfg = _settings(src)
     ports = [443, *(int(p) for p in re.findall(r"\d+", cfg.get("tls_ports", "")) if 0 < int(p) < 65536)]
     ports = list(dict.fromkeys(ports))
+    hosts = _hosts(src)
     return {
-        "port": ports[0], "extra_ports": ports[1:], "path": f"/{_bases(cfg)[0]}/", "domain": _host(src),
+        "port": ports[0], "extra_ports": ports[1:], "path": f"/{_bases(cfg)[0]}/", "domain": (hosts or [""])[0],
+        "more_domains": hosts[1:],
         "public": "", "cert": "", "key": "", "https": True,
     }
 
