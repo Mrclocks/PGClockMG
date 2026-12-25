@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA, UPLOAD_DIR, WORK_DIR
+from app.services import server_extras
 from app.services.archive_guard import safe_upload_name
 from app.services.command import run_command
 from app.services.detect_upload import CUT_OFF, dump_cut_off
@@ -6700,7 +6701,18 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         access["copy_report"] = copy_report
         from app.services.native_migration.schema_upgrade import warnings as upgrade_warnings
 
-        access["warnings"] = upgrade_warnings(job, _read_current_env())
+        try:
+            nodes = await asyncio.to_thread(
+                server_extras.restore_nodes, root, job.log, start=not params.get("disable_nodes_after_restore"),
+            )
+        except (OSError, ValueError) as exc:  # never fail a verified restore here
+            job.log(f"Node restore note: {exc}")
+            nodes = {}
+        extras = server_extras.messages(getattr(job, "compose_not_used", []), nodes)
+        warned = upgrade_warnings(job, _read_current_env())
+        access["warnings"] = {
+            lang: [*warned.get(lang, []), *extras.get(lang, [])] for lang in {*warned, *extras}
+        }
         access["verified_counts"] = verified
         access["transfer_summary"] = build_transfer_summary(verified or copy_stats)
         if panel_boot_warning:
@@ -8361,8 +8373,9 @@ async def _restore_data_files(job: MigrationJob, root: Path) -> None:
     # --- other top-level assets into /opt/pasarguard (not certs/templates) ---
     skip_names = {
         ".env", "db_backup.sql", "db_backup_filtered.sql", "db.sqlite3",
-        "docker-compose.yml", "pg_dump", "certs", "templates", "var", "opt",
-        "xray_config.json",
+        "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
+        "pg_dump", "certs", "templates", "var", "opt", "xray_config.json",
+        *server_extras.COMPOSE_EXTRAS, server_extras.NODES,  # each has its own restore step
         "pg-redirect",  # restored as a service, never copied into /opt/pasarguard
     }
     for item in root.iterdir():
@@ -8394,6 +8407,8 @@ async def _restore_data_files(job: MigrationJob, root: Path) -> None:
                 shutil.copy2(item, dest)
         except Exception as e:
             job.log(f"Skip copying {item.name}: {e}")
+
+    job.compose_not_used = await asyncio.to_thread(server_extras.restore_compose_extras, root, job.log)
 
     cert_count = sum(1 for p in (PASARGUARD_DATA / "certs").rglob("*") if p.is_file()) if (PASARGUARD_DATA / "certs").exists() else 0
     job.log(

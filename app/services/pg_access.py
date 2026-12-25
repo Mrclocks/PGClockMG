@@ -3,23 +3,16 @@
 from __future__ import annotations
 
 import re
-import socket
 
 from app.config import PASARGUARD_ENV
 from app.services.env_migration import read_env_var
+from app.services.public_ip import public_ip
 from app.services.prerequisites import is_pasarguard_installed, get_pasarguard_db_type, get_pasarguard_env_summary
 from app.services.env_migration import public_env_summary
 
 
 def _server_ip() -> str:
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
+    return public_ip()
 
 
 def _read_env() -> str:

@@ -115,7 +115,14 @@ def report_for_ui(report: dict) -> dict:
         {"table": t, "copied": stats[t], "source": n, "missing": n - stats[t]}
         for t, n in source.items() if stats.get(t, 0) < n
     ]
+    refused: dict[str, dict] = {}
+    for item in report.get("repairs") or []:
+        if item["fix"].startswith("row "):  # left out: rejected by the target, or its owner is gone
+            seen = refused.setdefault(item["table"], {"skipped": 0, "samples": []})
+            seen["skipped"] += item["rows"]
+            seen["samples"] += [{"id": s, "error": item["fix"]} for s in item.get("samples") or []][:3]
     return {
+        "row_skips": refused,
         "engine": "exact", "verified": True, "source_counts": source,
         "incomplete": short, "soft_incomplete": short, "critical_incomplete": [],
         "has_gaps": False, "repairs": report.get("repairs") or [],

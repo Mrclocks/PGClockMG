@@ -83,3 +83,16 @@ def test_external_database_is_refused(install):
 def test_multi_worker_is_refused(install, tmp_path):
     (tmp_path / "docker-compose.multi.yml").write_text("services: {}")
     assert install("mysql", "mysql+asyncmy://u:p@127.0.0.1/d")["reason"] == "multi_worker"
+
+
+def test_rows_the_target_refused_are_shown():
+    from app.services.native_migration.model_copy import report_for_ui
+
+    out = report_for_ui({
+        "stats": {"users": 9}, "source_counts": {"users": 10}, "repairs": [
+            {"table": "users", "fix": "row rejected by the target database: too long", "rows": 1, "samples": ["7"]},
+            {"table": "users", "fix": "duplicate username renamed", "rows": 1, "samples": ["a → a_2"]},
+        ],
+    })
+    assert out["row_skips"] == {"users": {"skipped": 1, "samples": [
+        {"id": "7", "error": "row rejected by the target database: too long"}]}}
