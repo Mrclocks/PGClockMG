@@ -522,3 +522,31 @@ def test_early_rebecca_keeps_the_protocols_of_each_user(tmp_path, target):
         "JOIN inbounds_groups_association ig ON ig.group_id=ug.groups_id JOIN inbounds i ON i.id=ig.inbound_id "
         "WHERE u.username=?", (name,))} for name in ("all", "one", "new")}
     assert tags == {"all": {"a", "b", "c"}, "one": {"a"}, "new": {"a", "b", "c"}}
+
+
+def test_xui_calendar_renewal_and_quota_cycles(tmp_path, target):
+    import datetime as dt
+    import time
+
+    later = int(time.time() * 1000) + 5 * 86_400_000
+    src = _xui(tmp_path, [
+        _client("monthly", resetDay=31, expiryTime=later), _client("weekly", resetWeekday=1, expiryTime=later),
+        _client("daily", trafficReset="daily", expiryTime=later), _client("hourly", trafficReset="hourly"),
+        _client("inbound"), _client("never", trafficReset="never", expiryTime=later),
+    ], {"network": "tcp"})
+    IMPORTERS["3x-ui"].convert(src, target, {})
+    users = _users(target)
+    assert {n: u["data_limit_reset_strategy"] for n, u in users.items()} == {
+        "monthly": "month", "weekly": "week", "daily": "day", "hourly": "no_reset", "inbound": "no_reset", "never": "no_reset"}
+    assert {n for n, u in users.items() if u["expire"]} == {"daily", "never"}  # renewals never run out of time
+    began = target.db.execute(
+        "SELECT reset_at FROM user_usage_logs l JOIN users u ON u.id=l.user_id WHERE u.username='daily'").fetchone()[0]
+    assert began[:19] == dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d 00:00:00")
+
+
+def test_xui_inbound_reset_covers_its_clients():
+    from app.services.panel_import import xui
+
+    client = {"cycle": "never", "cycle_day": 0, "inbounds": [1]}
+    assert xui._quota_cycle(client, [{"id": 2, "traffic_reset": "daily"}, {"id": 1, "traffic_reset": "monthly", "traffic_reset_day": 5}]) == ("monthly", 5)
+    assert xui._quota_cycle(client, [{"id": 1, "traffic_reset": "monthly", "preserve_client_traffic": 1}]) == ("", 0)

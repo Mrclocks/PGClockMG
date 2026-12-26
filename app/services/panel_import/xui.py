@@ -7,6 +7,8 @@ transport), and credentials are copied, never generated.
 
 from __future__ import annotations
 
+import calendar
+import datetime as dt
 import json
 
 from app.services.panel_import.landing import (
@@ -95,6 +97,34 @@ def _template(src: SourceDb, settings: dict[str, str], out: Landing) -> dict:
     return result
 
 
+_CYCLES = {"daily": "day", "weekly": "week", "monthly": "month"}
+
+
+def _quota_cycle(client: dict, inbounds: list[dict]) -> tuple[str, int]:
+    """How often the used traffic goes back to zero, by the client's own setting or an inbound's."""
+    if client["cycle"] not in ("", "never"):
+        return client["cycle"], client["cycle_day"]
+    for i in inbounds:
+        if i["id"] not in client["inbounds"] or i.get("preserve_client_traffic"):
+            continue
+        if str(i.get("traffic_reset") or "never") != "never":  # the reset of an inbound covers its clients
+            return str(i["traffic_reset"]), _int(i.get("traffic_reset_day"))
+    return "", 0
+
+
+def _cycle_began(cycle: str, day: int) -> float:
+    """The last midnight on which 3x-ui reset the traffic."""
+    now = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if cycle == "weekly":  # between Saturday and Sunday
+        now -= dt.timedelta(days=(now.weekday() + 1) % 7)
+    elif cycle == "monthly":
+        def due(month: dt.datetime) -> dt.datetime:
+            return month.replace(day=min(max(day, 1), calendar.monthrange(month.year, month.month)[1]))
+
+        now = due(now) if due(now) <= now else due(now.replace(day=1) - dt.timedelta(days=1))
+    return now.timestamp()
+
+
 def _clients(src: SourceDb, inbounds: list[dict]) -> dict[str, dict]:
     """email → one client with its inbound ids and per-protocol credentials."""
     by_email: dict[str, dict] = {}
@@ -105,6 +135,8 @@ def _clients(src: SourceDb, inbounds: list[dict]) -> dict[str, dict]:
             "email": email, "inbounds": [], "creds": {}, "flow": "",
             "enable": bool(c.get("enable", True)), "expiry": _int(c.get("expiryTime")), "total": _int(c.get("totalGB")),
             "sub": str(c.get("subId") or ""), "reset": _int(c.get("reset")), "reset_max": _int(c.get("reset_max")),
+            "monthly": _int(c.get("resetDay")), "weekly": _int(c.get("resetWeekday")),
+            "cycle": str(c.get("trafficReset") or ""), "cycle_day": _int(c.get("trafficResetDay")),
             "ip": _int(c.get("limitIp")), "hwid": _int(c.get("limitHwid")), "note": c.get("comment") or "",
             "created": _int(c.get("created_at")), "traffic": traffic.get(email) or {},
         })
@@ -129,7 +161,10 @@ def _clients(src: SourceDb, inbounds: list[dict]) -> dict[str, dict]:
                     "id": c.get("uuid"), "password": c.get("password"), "auth": c.get("auth"), "enable": c.get("enable"),
                     "flow": link.get("flow_override") or c.get("flow"), "expiryTime": c.get("expiry_time"),
                     "totalGB": c.get("total_gb"), "subId": c.get("sub_id"), "reset": c.get("reset"),
-                    "reset_max": c.get("reset_max"), "limitIp": c.get("limit_ip"), "limitHwid": c.get("limit_hwid"),
+                    "reset_max": c.get("reset_max"), "resetDay": c.get("reset_day"),
+                    "resetWeekday": c.get("reset_weekday"), "trafficReset": c.get("traffic_reset"),
+                    "trafficResetDay": c.get("traffic_reset_day"),
+                    "limitIp": c.get("limit_ip"), "limitHwid": c.get("limit_hwid"),
                     "comment": c.get("comment"), "created_at": c.get("created_at"),
                 })
     # Older layout, and anything the new tables do not know yet.
@@ -251,6 +286,10 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         expiry = _int(t.get("expiry_time")) or c["expiry"]
         limit = c["total"] or _int(t.get("total"))
         days, reset, last_reset = c["reset"] or _int(t.get("reset")), "no_reset", None
+        if c["weekly"] or _int(t.get("reset_weekday")):  # renews on a fixed day of the week or month
+            days = 7
+        elif c["monthly"] or _int(t.get("reset_day")):
+            days = 30
         if days > 0:
             reset = {1: "day", 7: "week", 365: "year"}.get(days) or ("month" if 28 <= days <= 31 else "no_reset")
             if reset == "no_reset" or c["reset_max"]:
@@ -259,6 +298,11 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             elif expiry > 0:
                 # Auto-renew = a quota that refills every period and never runs out of time.
                 last_reset, expiry = expiry / 1000 - days * DAY, 0
+        cycle, cycle_day = _quota_cycle(c, inbounds)
+        if cycle in _CYCLES:
+            reset, last_reset = _CYCLES[cycle], _cycle_began(cycle, cycle_day)
+        elif cycle:
+            out.note("reset_period_dropped", f"{email}: {cycle}")
         ended = 0 < expiry and (sql_time(expiry / 1000) or "") <= out.now
         enabled = c["enable"] and (t.get("enable") in (None, 1, True) or (limit and used >= limit) or ended)
         spent = (limit and used >= limit) or ended  # the panel itself switched it off
