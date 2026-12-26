@@ -1634,7 +1634,7 @@ function maybePromptJobChoice(jobId, pc, base = '/api/migrate') {
   overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:16px';
   const box = document.createElement('div');
   box.dir = lang === 'fa' ? 'rtl' : 'ltr';
-  box.style.cssText = 'max-width:460px;width:100%;background:#14171d;border:1px solid #2a2f3a;border-radius:14px;padding:20px;color:#e6e8ee;font-family:inherit';
+  box.style.cssText = 'max-width:460px;width:100%;background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--radius);padding:20px;color:var(--fg);box-shadow:var(--pop-shadow);font-family:inherit';
   const h = document.createElement('div');
   h.textContent = pick(pc.title);
   h.style.cssText = 'font-weight:700;margin-bottom:14px;line-height:1.7';
@@ -1643,7 +1643,7 @@ function maybePromptJobChoice(jobId, pc, base = '/api/migrate') {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = pick(o.label) || o.value;
-    b.style.cssText = 'display:block;width:100%;margin:8px 0;padding:12px;border-radius:10px;border:1px solid #2f6feb;background:#1b2a4a;color:#fff;font-size:15px;cursor:pointer';
+    b.style.cssText = 'display:block;width:100%;margin:8px 0;padding:12px;border-radius:var(--inner-radius);border:1.5px solid var(--brand-line);background:var(--brand-soft);color:var(--brand-fg);font-family:inherit;font-weight:600;font-size:15px;cursor:pointer';
     b.onclick = async () => {
       box.querySelectorAll('button').forEach((x) => { x.disabled = true; });
       try {

@@ -44,7 +44,7 @@ from app.services.auth import (
 )
 from app.config import WEB_PORT
 
-APP_VERSION = "5.1.1"
+APP_VERSION = "5.2.0"
 
 
 @asynccontextmanager
@@ -115,19 +115,24 @@ _LOGIN_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PGClockMG</title>
+<script>try{if(localStorage.getItem('pgclockmg-theme')==='light')document.documentElement.dataset.theme='light'}catch(e){}</script>
 <style>
- body{background:#0f1420;color:#e6e9ef;font-family:system-ui,-apple-system,Segoe UI,sans-serif;
+ :root{color-scheme:dark;--bg:#09090b;--card:#111114;--fg:#fafafa;--muted:#a1a1aa;--line:rgba(255,255,255,.16);
+       --box:rgba(255,255,255,.05);--brand:#fb923c;--soft:rgba(249,115,22,.14);--err:#fca5a5}
+ :root[data-theme=light]{color-scheme:light;--bg:#f5f5f7;--card:#fff;--fg:#18181b;--muted:#52525b;--line:rgba(0,0,0,.15);
+       --box:rgba(0,0,0,.04);--brand:#c2410c;--soft:rgba(249,115,22,.11);--err:#b91c1c}
+ body{background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,sans-serif;
       display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
- .card{background:#182031;padding:32px;border-radius:14px;width:min(92vw,420px);
-       box-shadow:0 18px 40px rgba(0,0,0,.45)}
+ .card{background:var(--card);border:1px solid var(--line);padding:32px;border-radius:22px;width:min(92vw,420px);
+       box-shadow:0 18px 40px rgba(0,0,0,.18)}
  h1{margin:0 0 6px;font-size:1.25rem}
- p{margin:0 0 18px;color:#95a0b5;font-size:.9rem;line-height:1.6}
- input{width:100%%;padding:11px 12px;border-radius:8px;border:1px solid #2b3650;
-       background:#0f1420;color:#e6e9ef;font-size:1rem;box-sizing:border-box}
- button{width:100%%;margin-top:12px;padding:11px;border:0;border-radius:8px;
-        background:#3d7dff;color:#fff;font-size:1rem;cursor:pointer}
- code{background:#0f1420;padding:2px 6px;border-radius:5px;font-size:.82rem}
- .err{color:#ff8080;font-size:.85rem;margin-bottom:12px}
+ p{margin:0 0 18px;color:var(--muted);font-size:.9rem;line-height:1.6}
+ input{width:100%%;padding:11px 16px;border-radius:999px;border:1px solid var(--line);
+       background:var(--box);color:var(--fg);font-size:1rem;box-sizing:border-box}
+ button{width:100%%;margin-top:12px;padding:11px;border:1.5px solid var(--brand);border-radius:999px;
+        background:var(--soft);color:var(--brand);font-weight:600;font-size:1rem;cursor:pointer}
+ code{background:var(--box);overflow-wrap:anywhere;padding:2px 6px;border-radius:5px;font-size:.82rem}
+ .err{color:var(--err);font-size:.85rem;margin-bottom:12px}
 </style></head><body>
 <form class="card" method="get" action="/login">
  <h1>PGClockMG</h1>
