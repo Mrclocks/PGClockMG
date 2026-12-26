@@ -1004,12 +1004,15 @@ def align_ssl_env_to_disk(text: str) -> str:
     """Point the SSL settings at a certificate and key that exist and belong together.
 
     Without any such pair the SSL settings are removed: the panel does not start with
-    a broken one. Ports are never changed.
+    a broken one. Ports are never changed, and a panel that had no certificate gets none:
+    one in certs/ belongs to some inbound, and https would break links and proxies that use http.
     """
     from app.services import certificates
 
     cert = read_env_var(text, "UVICORN_SSL_CERTFILE") or ""
     key = read_env_var(text, "UVICORN_SSL_KEYFILE") or ""
+    if not cert and not key:
+        return text
     pair = (_resolve_ssl_cert_path(cert), _resolve_ssl_cert_path(key))
     if not (all(pair) and certificates.pair_ok(*pair)):
         prefix = read_env_var(text, "XRAY_SUBSCRIPTION_URL_PREFIX") or ""

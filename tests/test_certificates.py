@@ -228,3 +228,21 @@ def test_a_file_name_shared_by_two_domains_is_never_guessed(data):
         make_pair(data / "certs" / name, name)
     assert _resolve_ssl_cert_path("/etc/letsencrypt/live/b.com/privkey.pem") == data / "certs/b.com/privkey.pem"
     assert not _resolve_ssl_cert_path("/etc/letsencrypt/live/c.com/privkey.pem").is_file()
+
+
+def test_restore_gives_no_certificate_to_a_panel_that_had_none(data):
+    """Else the panel turns to https while every link and proxy still uses http."""
+    from app.services.env_migration import sanitize_ssl_env
+
+    make_pair(data / "certs" / "a.com", "a.com")
+    assert "UVICORN_SSL" not in sanitize_ssl_env('UVICORN_PORT="8000"\n')
+
+
+def test_redirect_follows_the_panel_to_https():
+    from tools.pg_redirect.base_url import resolve_from_env_text
+
+    tls = 'UVICORN_SSL_CERTFILE="/c"\nUVICORN_SSL_KEYFILE="/k"\n'
+    env = 'UVICORN_PORT = 8000\nSUBSCRIPTION_URL_PREFIX="{}"\n'
+    assert resolve_from_env_text(env.format("http://1.2.3.4:8000") + tls) == "https://1.2.3.4:8000"
+    assert resolve_from_env_text(env.format("http://1.2.3.4:8000")) == "http://1.2.3.4:8000"
+    assert resolve_from_env_text(env.format("http://a.com") + tls) == "http://a.com"  # a proxy in front

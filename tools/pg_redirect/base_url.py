@@ -89,16 +89,19 @@ def resolve_from_env_text(env_text: str, fallback: str = "") -> str:
     if not text.strip():
         return ""
 
-    for key in _PREFIX_KEYS:
-        val = _normalize_base(_read_env_var(text, key))
-        if val.startswith("http://") or val.startswith("https://"):
-            return val
-
     port = _read_env_var(text, "UVICORN_PORT") or "8000"
     has_ssl = bool(
         _read_env_var(text, "UVICORN_SSL_CERTFILE")
         and _read_env_var(text, "UVICORN_SSL_KEYFILE")
     )
+    for key in _PREFIX_KEYS:
+        val = _normalize_base(_read_env_var(text, key))
+        if val.startswith("http://") and has_ssl and urlparse(val).netloc.endswith(f":{port}"):
+            # Written before the panel got its certificate; this port answers https only now.
+            return "https://" + val.removeprefix("http://")
+        if val.startswith("http://") or val.startswith("https://"):
+            return val
+
     scheme = "https" if has_ssl else "http"
     host = _guess_domain(text) or _server_ip()
     if not _usable(host) and (known := urlparse(fallback).hostname or ""):
