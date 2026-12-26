@@ -1,8 +1,11 @@
 """Extra compose files and the node of the same server, in backup and restore."""
 
+import hashlib
 import os
+import tarfile
 import zipfile
 
+import httpx
 import pytest
 
 from app.services import public_ip, server_extras as extras
@@ -117,3 +120,142 @@ def test_private_address_is_not_the_public_one(monkeypatch):
     assert public_ip.public_ip() == "10.0.0.5"
     monkeypatch.setattr(public_ip, "local_ip", lambda: "9.9.9.9")
     assert public_ip.public_ip() == "9.9.9.9"
+
+
+GEO = os.urandom(5000)
+
+
+@pytest.fixture
+def heavy(tmp_path, monkeypatch):
+    """Two nodes with their own core, geo files, logs and generated config."""
+    nodes = []
+    for name in ("node-a", "node-b"):
+        node, data = tmp_path / "opt" / name, tmp_path / "lib" / name
+        for folder in (node, data / "certs", data / "xray-core", data / "assets", data / "generated"):
+            folder.mkdir(parents=True)
+        (node / "docker-compose.yml").write_text("services: {node: {image: 'pasarguard/node:latest'}}")
+        (node / ".env").write_text(f"API_KEY=k\nXRAY_EXECUTABLE_PATH= /var/lib/{name}/xray-core/xray\n")
+        core = data / "xray-core/xray"
+        core.write_text("#!/bin/sh\necho 'Xray 26.1.2 (Xray, Penetrates Everything.)'\n")
+        core.chmod(0o755)
+        (data / "xray-core/geoip.dat").write_bytes(b"of the release")
+        (data / "assets/geosite.dat").write_bytes(GEO)
+        (data / "certs/ssl_key.pem").write_text("KEY")
+        (data / "generated/xray.json").write_text("{}")
+        for log in ("access.log", "access.log.1", "error.log-20260101.gz"):
+            (data / log).write_text("x")
+        nodes.append((node, data))
+    monkeypatch.setattr(extras, "PASARGUARD_DIR", tmp_path / "opt/pasarguard")
+    monkeypatch.setattr(extras, "node_folders", lambda opt=None: iter(nodes))
+    monkeypatch.setattr(extras, "_docker", lambda *_a, **_k: (True, ""))
+
+    def backup():
+        box = tmp_path / "backup"
+        box.mkdir()
+        extras.collect(box, print, [])
+        return box
+    return tmp_path, backup
+
+
+def _names(box, node):
+    with tarfile.open(box / f"nodes/{node}.node.tar") as tar:
+        return {m.name.replace(f"data/{node}/", "") for m in tar if m.isfile()}
+
+
+def test_node_backup_leaves_out_what_can_be_had_again(heavy):
+    _tmp, backup = heavy
+    box = backup()
+    light = {".env", "docker-compose.yml", "certs/ssl_key.pem", "pgclockmg-node.json"}
+    assert _names(box, "node-a") == light | {"assets/geosite.dat"}
+    assert _names(box, "node-b") == light  # the same geo file is stored once
+
+
+def test_node_gets_its_core_and_shared_geo_back(heavy, monkeypatch):
+    tmp, backup = heavy
+    box, asked = backup(), []
+
+    def fetch(version, target):
+        asked.append(version)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("core")
+    monkeypatch.setattr(extras, "_fetch_core", fetch)
+    out = extras.restore_nodes(box, print, opt=tmp / "opt2", data_root=tmp / "lib2")
+    assert out["started"] == ["node-a", "node-b"] and asked == ["26.1.2"] * 2 and "image_core" not in out
+    for name in out["started"]:
+        assert (tmp / f"lib2/{name}/assets/geosite.dat").read_bytes() == GEO
+        assert (tmp / f"lib2/{name}/xray-core/xray").is_file()
+        assert read_env_var((tmp / f"opt2/{name}/.env").read_text(), "XRAY_EXECUTABLE_PATH")
+        assert not (tmp / f"opt2/{name}/pgclockmg-node.json").exists()
+    # The nodes are still as they were backed up: nothing to report.
+    assert extras.restore_nodes(box, print, opt=tmp / "opt")["different"] == []
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError("blocked"), ImportError("socksio")])
+def test_node_without_download_uses_the_core_of_its_image(heavy, monkeypatch, error):
+    tmp, backup = heavy
+    box = backup()
+
+    def fail(*_a):
+        raise error
+    monkeypatch.setattr(extras, "_fetch_core", fail)
+    out = extras.restore_nodes(box, print, opt=tmp / "opt2", data_root=tmp / "lib2")
+    assert out["image_core"] == out["started"] == ["node-a", "node-b"]
+    env = (tmp / "opt2/node-a/.env").read_text()
+    assert "API_KEY=k\n# XRAY_EXECUTABLE_PATH= /var" in env and not read_env_var(env, "XRAY_EXECUTABLE_PATH")
+    assert set(extras.messages([], out)) == {"en", "fa", "ru"}
+
+
+def test_core_that_cannot_be_had_again_stays_in_the_backup(heavy):
+    tmp, backup = heavy
+    (tmp / "lib/node-a/xray-core/xray").write_text("#!/bin/sh\necho custom build\n")
+    (tmp / "opt/node-b/docker-compose.yml").write_text("services: {node: {environment: {XRAY_EXECUTABLE_PATH: /x}}}")
+    box = backup()
+    assert "xray-core/xray" in _names(box, "node-a") and "xray-core/xray" in _names(box, "node-b")
+
+
+def test_geo_files_next_to_the_core_stay_when_the_node_uses_them(heavy):
+    tmp, backup = heavy
+    with (tmp / "opt/node-a/.env").open("a") as env:
+        env.write("XRAY_ASSETS_PATH = /var/lib/node-a/xray-core\n")
+    names = _names(backup(), "node-a")
+    assert "xray-core/geoip.dat" in names and "xray-core/xray" not in names
+
+
+@pytest.mark.parametrize("good", [True, False])
+def test_downloaded_core_is_checked(tmp_path, monkeypatch, good):
+    packed = tmp_path / "x.zip"
+    with zipfile.ZipFile(packed, "w") as zf:
+        zf.writestr("xray", "#!/bin/sh\necho 'Xray 26.1.2 (x)'\n")
+    body = packed.read_bytes()
+    digest = hashlib.sha256(body).hexdigest() if good else "0" * 64
+
+    def reply(request):
+        return httpx.Response(200, content=f"SHA2-256= {digest}\n" if request.url.path.endswith(".dgst") else body)
+    client = httpx.Client
+    monkeypatch.setattr(extras.httpx, "Client", lambda **_k: client(transport=httpx.MockTransport(reply)))
+    monkeypatch.setattr(extras.platform, "machine", lambda: "x86_64")
+    target = tmp_path / "lib/xray-core/xray"
+    if good:
+        extras._fetch_core("26.1.2", target)
+        assert os.access(target, os.X_OK)
+    else:
+        with pytest.raises(ValueError, match="checksum"):
+            extras._fetch_core("26.1.2", target)
+        assert not target.exists()
+    assert [p.name for p in target.parent.iterdir()] == (["xray"] if good else [])
+
+
+def test_damaged_note_of_a_node_does_not_stop_the_restore(tmp_path):
+    note = tmp_path / "note.json"
+    for text in ("[]", "{", '{"xray": 1, "same": [1]}', '{"same": {"a": 1, "b": {"node": "x"}}}'):
+        note.write_text(text)
+        meta = extras._read_meta(note)
+        assert not meta.get("xray") and not meta.get("same")
+
+
+@pytest.mark.parametrize("name, is_log", [
+    ("access.log", True), ("access.log.1", True), ("error.log-20260101.gz", True), ("a.log.old", True),
+    ("my.log.pem", False), ("panel.log-in.example.com.pem", False), ("geosite.dat", False),
+])
+def test_only_logs_count_as_logs(name, is_log):
+    assert bool(extras._LOG_FILE.search(name)) is is_log

@@ -7,7 +7,7 @@
 <p align="center" dir="rtl">مهاجرت به پاسارگارد، تغییر دیتابیس، ریستور و بکاپ خودکار</p>
 
 <p align="center">
-  <a href="https://github.com/Mrclocks/PGClockMG/releases/latest"><img src="https://img.shields.io/badge/version-6.0.0-2f6bff?style=flat-square" alt="v6.0.0" /></a>
+  <a href="https://github.com/Mrclocks/PGClockMG/releases/latest"><img src="https://img.shields.io/badge/version-6.0.1-2f6bff?style=flat-square" alt="v6.0.1" /></a>
   <img src="https://img.shields.io/badge/PasarGuard-5.6%20%7C%206-22c3e6?style=flat-square" alt="PasarGuard 5.6 | 6" />
   <img src="https://img.shields.io/badge/Ubuntu%20%7C%20Debian-555?style=flat-square" alt="Ubuntu | Debian" />
 </p>
