@@ -53,6 +53,8 @@ class MigrationJob:
         self.rollback: dict | None = None
         # Certificates of cores that had to be moved or replaced.
         self.core_certs: dict | None = None
+        # What the panel's schema upgrade changed on the way (see schema_upgrade.py).
+        self.schema_report: dict = {}
         self._secrets: set[str] = set()
         # Interactive question for the wizard (e.g. which of two backup DBs to restore).
         self.pending_choice: dict | None = None

@@ -2873,6 +2873,9 @@ async def _run_pasarguard_alembic_once(
     attempt_timeout: int | None = None,
 ) -> tuple[bool, str]:
     """Single alembic docker-run attempt on one endpoint."""
+    from app.services.native_migration import schema_upgrade
+
+    upgrading = args[:1] == ("upgrade",)
     image = resolve_pasarguard_image()
     conn = get_target_connection(migrator.params)
     safe_host = "127.0.0.1"
@@ -2905,9 +2908,10 @@ async def _run_pasarguard_alembic_once(
     cmd.extend([
         "-e", f"SQLALCHEMY_DATABASE_URL={url}",
         "-v", f"{PASARGUARD_DATA}:/var/lib/pasarguard",
+        *(schema_upgrade.MOUNTS if upgrading else []),
         "-w", "/code",
         "--entrypoint", "python",
-        image, "-m", "alembic", *args,
+        image, *([schema_upgrade.SCRIPT, *args[1:]] if upgrading else ["-m", "alembic", *args]),
     ])
     if attempt_timeout is None:
         if url_engine == "sqlite":
@@ -2918,6 +2922,8 @@ async def _run_pasarguard_alembic_once(
         ok, out = await migrator._run_cmd(cmd, timeout=int(attempt_timeout))
     except FileNotFoundError:
         return False, "docker command not found"
+    if upgrading:
+        schema_upgrade.keep_report(migrator.job, out or "")
     if ok or _alembic_output_indicates_success(out or ""):
         return True, out or ""
     return False, out or ""

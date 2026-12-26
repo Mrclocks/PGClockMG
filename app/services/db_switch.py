@@ -92,6 +92,7 @@ def direct_database_url(env: str) -> str:
 
 async def upgrade_to_head(migrator: BaseMigrator, url: str, folder: Path, *, tries: int = 1) -> None:
     """Bring a database to the installed panel's schema, with the settings the panel has."""
+    from app.services.native_migration import schema_upgrade
     from app.services.pasarguard_ops import resolve_pasarguard_image
 
     out = ""
@@ -106,12 +107,13 @@ async def upgrade_to_head(migrator: BaseMigrator, url: str, folder: Path, *, tri
             # Old settings move from here to the database, and hosts whose inbound is not in
             # the xray file named here are deleted.
             *(["-v", f"{PASARGUARD_ENV}:/code/.env:ro"] if PASARGUARD_ENV.is_file() else []),
-            "-w", "/code", "--entrypoint", "python", image, "-m", "alembic", "upgrade", "head",
+            *schema_upgrade.MOUNTS, "-w", "/code", "--entrypoint", "python", image, schema_upgrade.SCRIPT, "head",
             env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
         raw, _ = await proc.communicate()
         out = raw.decode("utf-8", errors="replace")
         if proc.returncode == 0:
+            schema_upgrade.keep_report(migrator.job, out)
             return
     raise RuntimeError(f"The new database did not reach the panel's schema: {out[-600:]}")
 

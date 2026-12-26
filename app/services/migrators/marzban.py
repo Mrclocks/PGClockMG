@@ -14,6 +14,8 @@ from app.config import (
     PASARGUARD_ENV, BACKUP_DIR,
 )
 from app.services.migrators.base import BaseMigrator
+from app.services.migrators.import_base import detect_public_ip
+from app.services.native_migration import schema_upgrade
 from app.services.env_migration import (
     transform_compose_marzban_to_pasarguard,
     transform_xray_config,
@@ -304,6 +306,14 @@ class MarzbanMigrator(BaseMigrator):
         """VLESS flow and certificates of the core, as PasarGuard needs them."""
         self._certificates: dict[str, list[str]] = {}
         with sqlite3.connect(ready) as db:
+            # Marzban put its own address here; PasarGuard would write 127.0.0.1.
+            db.execute("UPDATE hosts SET address=replace(address, '{SERVER_IP}', ?)", (detect_public_ip(),))
+            # Hosts older than this column have no value in it, and PasarGuard does not start with one.
+            db.execute("UPDATE hosts SET is_disabled=0 WHERE is_disabled IS NULL")
+            if schema_upgrade.feature(self.job, "ss_method_on_inbound"):
+                # The upgrade counted with a sample core; the real one is in place only now.
+                others = schema_upgrade.settle_ss_methods(db)
+                self.job.schema_report["ss_changed"] = {"count": len(others), "names": others[:5]}
             for core_id, raw in db.execute("SELECT id, config FROM core_configs").fetchall():
                 config = json.loads(raw)
                 self._choose_vision(db, config)
@@ -1515,6 +1525,8 @@ class MarzbanMigrator(BaseMigrator):
                 "ru": ["В PasarGuard flow VLESS один на весь inbound, а не у каждого пользователя. Пользователей с другим "
                        f"flow: {changed}; им нужно один раз обновить подписку."],
             }
+        for lang, lines in schema_upgrade.warnings(self.job, env_text or "").items():
+            out.setdefault("warnings", {}).setdefault(lang, []).extend(lines)
         from app.services.migrators.panel_import import WARNINGS
 
         for kind in ("replaced", "self_signed", "expired"):
