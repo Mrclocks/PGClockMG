@@ -160,60 +160,6 @@ subjectAltName = @alt_names
     )
 
 
-def find_hiddify_ssl_pair(
-    domains: list[str] | None = None,
-    *,
-    hiddify_dir: Path | None = None,
-) -> tuple[str, str, str] | None:
-    """Locate Hiddify Manager TLS material for old subscription hostnames.
-
-    Hiddify stores per-domain files as::
-        /opt/hiddify-manager/ssl/{domain}.crt
-        /opt/hiddify-manager/ssl/{domain}.crt.key
-
-    Prefer exact domain matches (sub_link_only first), then any available pair.
-    Returns ``(cert_pem, key_pem, source_label)`` or ``None``.
-    """
-    from app.config import HIDDIFY_DIR
-
-    root = Path(hiddify_dir) if hiddify_dir else HIDDIFY_DIR
-    ssl_dir = root / "ssl"
-    if not ssl_dir.is_dir():
-        return None
-
-    wanted = [(d or "").strip().lower().rstrip(".") for d in (domains or []) if d]
-    candidates: list[tuple[str, Path, Path]] = []
-
-    for domain in wanted:
-        cert = ssl_dir / f"{domain}.crt"
-        key = ssl_dir / f"{domain}.crt.key"
-        if cert.is_file() and key.is_file():
-            candidates.append((f"hiddify-ssl:{domain}", cert, key))
-
-    if not candidates:
-        # Any leftover domain cert (skip generic placeholders)
-        for cert in sorted(ssl_dir.glob("*.crt")):
-            if cert.name.endswith(".crt.key"):
-                continue
-            key = Path(str(cert) + ".key")
-            if not key.is_file():
-                continue
-            name = cert.name[: -len(".crt")]
-            if not name or name in ("localhost",):
-                continue
-            candidates.append((f"hiddify-ssl:{name}", cert, key))
-
-    for label, cert, key in candidates:
-        try:
-            cert_pem = cert.read_text(encoding="utf-8", errors="ignore")
-            key_pem = key.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if "BEGIN" in cert_pem and "BEGIN" in key_pem:
-            return cert_pem, key_pem, label
-    return None
-
-
 def resolve_redirect_tls(
     *,
     cert_path: str = "",
@@ -223,7 +169,7 @@ def resolve_redirect_tls(
     work_dir: Path | None = None,
     want_ssl: bool = False,
     san_hosts: list[str] | None = None,
-    prefer_hiddify_ssl: bool = False,
+    prefer_given: bool = False,
 ) -> tuple[str, str, str]:
     """Resolve TLS material for pg-redirect.
 
@@ -231,18 +177,18 @@ def resolve_redirect_tls(
     certificate clients already see on the panel (avoids random self-signed /
     stale x-ui paths after migrate). Fallback order:
 
-    1. Hiddify ``/opt/hiddify-manager/ssl/{domain}.crt`` (when ``prefer_hiddify_ssl``)
-    2. PasarGuard ``UVICORN_SSL_*``
-    3. Files under PasarGuard ``certs/``
-    4. Legacy 3x-ui cert paths (if still on disk)
-    5. Self-signed (only when ``want_ssl``) with optional SAN hosts
+    1. PasarGuard ``UVICORN_SSL_*``
+    2. Files under PasarGuard ``certs/``
+    3. The given old-panel paths (if still on disk)
+    4. Self-signed (only when ``want_ssl``) with optional SAN hosts
 
     Returns ``(cert_pem, key_pem, source_label)``.
     """
-    if prefer_hiddify_ssl:
-        found = find_hiddify_ssl_pair(san_hosts)
-        if found:
-            return found
+    if prefer_given:
+        # The caller matched this pair to the host name in the old links.
+        pair = _load_pem_pair(cert_path, key_path)
+        if pair:
+            return pair[0], pair[1], "old-link-certificate"
 
     text = env_text or ""
     if not text and PASARGUARD_ENV.exists():
@@ -276,12 +222,6 @@ def resolve_redirect_tls(
     pair = _load_pem_pair(cert_path, key_path)
     if pair:
         return pair[0], pair[1], "x-ui-cert-files"
-
-    # Hiddify SSL only when explicitly requested — never steal TLS for 3x-ui/other panels.
-    if prefer_hiddify_ssl:
-        found = find_hiddify_ssl_pair(san_hosts)
-        if found:
-            return found
 
     if want_ssl and work_dir is not None:
         generated = generate_self_signed_pem(
@@ -485,138 +425,6 @@ echo "pg-redirect runtime user=$SVC_USER group=$SVC_GROUP"
 '''
 
 
-async def free_listen_port(
-    migrator,
-    port: int,
-    *,
-    panel: str = "",
-    stop_competing: bool = True,
-) -> None:
-    """Best-effort: stop competing panels/web proxies and free the listen port.
-
-    Hiddify usually multiplexes panel + client subscription paths on **443**.
-    pg-redirect must take that port, so we stop/disable the Hiddify web stack
-    (nginx/haproxy/panel units + compose) before killing whatever still binds it.
-
-    ``stop_competing=False`` only kills listeners on ``port`` — use after the
-    Hiddify stack was already stopped once (avoids multi-minute hangs at 92%).
-    """
-    port = int(port)
-    panel = (panel or "").strip().lower()
-
-    if stop_competing:
-        # Always stop common subscription redirect competitors (fast)
-        await migrator._run_cmd(
-            [
-                "bash", "-c",
-                "timeout 10 systemctl stop x-ui x-ui.service redirect-server "
-                "2>/dev/null || true",
-            ],
-            timeout=15,
-        )
-
-        if panel in ("hiddify", "all", "*") or port == 443:
-            await _stop_hiddify_web_stack(migrator)
-
-    # Kill whatever still holds the port — wrap fuser/lsof; they can hang forever.
-    await migrator._run_cmd(
-        [
-            "bash", "-c",
-            f"timeout 5 fuser -k {port}/tcp 2>/dev/null || true; "
-            f"if command -v lsof >/dev/null; then "
-            f"  timeout 5 bash -c 'lsof -ti tcp:{port} | xargs -r kill -9' 2>/dev/null || true; "
-            f"fi; "
-            f"sleep 0.3; "
-            f"timeout 3 ss -lntp 2>/dev/null | grep -E ':{port}\\b' || true",
-        ],
-        timeout=15,
-    )
-    migrator.job.log(f"Freed port {port} for pg-redirect (panel={panel or 'generic'})")
-
-
-async def _stop_hiddify_web_stack(migrator) -> None:
-    """Stop/disable Hiddify HTTP frontends that typically own :443.
-
-    Fast path: never wait minutes on ``docker compose down`` (was hanging the
-    wizard at 92%). Prefer systemctl + targeted container stop with hard timeouts.
-    """
-    from app.config import HIDDIFY_DIR
-
-    migrator.job.log(
-        "Stopping Hiddify web stack so pg-redirect can bind the old subscription port (usually 443)…"
-    )
-
-    # Named units first (disable so they don't race back up) — hard-capped.
-    units = (
-        "hiddify-panel",
-        "hiddify-nginx",
-        "hiddify-haproxy",
-        "hiddify-gateway",
-        "nginx",
-        "haproxy",
-        "apache2",
-        "caddy",
-    )
-    unit_list = " ".join(units)
-    await migrator._run_cmd(
-        [
-            "bash", "-c",
-            f"timeout 20 systemctl disable --now {unit_list} 2>/dev/null || true",
-        ],
-        timeout=25,
-    )
-    # Extra hiddify-* units (skip DB) — best-effort, hard timeout
-    await migrator._run_cmd(
-        [
-            "bash", "-c",
-            "timeout 20 bash -c '"
-            "systemctl list-units --type=service --all --no-legend \"hiddify*\" 2>/dev/null "
-            "| awk \"{print \\$1}\" "
-            "| grep -Eiv \"mysql|mariadb|redis|postgres\" "
-            "| while read -r u; do timeout 4 systemctl disable --now \"$u\" 2>/dev/null || true; done"
-            "' || true",
-        ],
-        timeout=25,
-    )
-
-    # Stop only web-ish compose services (avoid full `compose down` hang).
-    if HIDDIFY_DIR.is_dir():
-        for compose_file in (
-            HIDDIFY_DIR / "docker-compose.yml",
-            HIDDIFY_DIR / "docker-compose.yaml",
-        ):
-            if not compose_file.is_file():
-                continue
-            await migrator._run_cmd(
-                [
-                    "bash", "-c",
-                    f'cd "{HIDDIFY_DIR}" && '
-                    f'timeout 25 docker compose -f "{compose_file.name}" stop '
-                    f"nginx haproxy gateway panel hiddify 2>/dev/null || true",
-                ],
-                timeout=35,
-            )
-            break
-
-    # Docker containers that still publish host 443 / common Hiddify TLS ports
-    await migrator._run_cmd(
-        [
-            "bash", "-c",
-            r"""
-ids=$(timeout 5 docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null \
-  | awk '/(^|[, ])0\.0\.0\.0:443->|:443->|0\.0\.0\.0:2083->|:2083->/ {print $1}')
-if [[ -n "${ids:-}" ]]; then
-  echo "Stopping docker containers on :443/:2083: $ids"
-  # shellcheck disable=SC2086
-  timeout 20 docker stop -t 5 $ids 2>/dev/null || true
-fi
-""",
-        ],
-        timeout=30,
-    )
-    migrator.job.log("Hiddify web stop pass finished (timeouts enforced)")
-
-
 async def install_pg_redirect(
     migrator,
     mapping_file: Path,
@@ -628,13 +436,12 @@ async def install_pg_redirect(
     ssl_key: str = "",
     extra_ports: list[int] | None = None,
     config_override: dict | None = None,
-    stop_competing: bool = True,
 ) -> tuple[bool, str]:
     """Install/update native pg-redirect from bundled sources. No network required.
 
     ``config_override``: use this runtime config as-is (restore from backup).
-    ``stop_competing=False``: never stop other services or free ports — the
-    caller has verified the listen ports are free or already held by pg-redirect.
+    Never stops other services: the caller has made sure the listen ports are free or
+    already held by pg-redirect.
     """
     mapping = Path(mapping_file)
     if not mapping.is_file():
@@ -684,14 +491,7 @@ async def install_pg_redirect(
         + f" redirect_base={redirect_base} ssl={ssl_on}"
     )
 
-    # Free primary + extra listen ports (Hiddify tls_ports often include 2083 etc.).
-    # Stop competing stacks ONCE, then only kill listeners on each port.
     all_ports = [int(listen_port), *extras]
-    if stop_competing:
-        await free_listen_port(migrator, listen_port, panel=panel, stop_competing=True)
-        for ep in extras:
-            await free_listen_port(migrator, ep, panel=panel, stop_competing=False)
-
     privileged = needs_privileged_bind(all_ports)
     if privileged:
         migrator.job.log(
@@ -714,34 +514,6 @@ async def install_pg_redirect(
 
     ssl_py = "True" if ssl_on else "False"
     user_snippet = _install_user_snippet()
-    ports_kill = " ".join(str(p) for p in all_ports)
-    is_hiddify = stop_competing and (
-        (panel or "").lower() == "hiddify" or int(listen_port) == 443
-    )
-    hiddify_pre = ""
-    hiddify_post = ""
-    if is_hiddify:
-        # Fast pre-bind free only — never `docker compose down` here (hangs for minutes).
-        hiddify_pre = f'''
-# Hiddify keeps panel + client subs on :{int(listen_port)} — free it before bind.
-timeout 15 systemctl disable --now hiddify-panel hiddify-nginx hiddify-haproxy hiddify-gateway nginx haproxy apache2 caddy 2>/dev/null || true
-for _p in {ports_kill}; do
-  ids=$(timeout 5 docker ps --format '{{{{.ID}}}} {{{{.Ports}}}}' 2>/dev/null | awk -v p="$_p" 'index($0, ":" p "->") {{print $1}}')
-  if [[ -n "${{ids:-}}" ]]; then
-    echo "Stopping docker containers on :$_p: $ids"
-    # shellcheck disable=SC2086
-    timeout 15 docker stop -t 3 $ids 2>/dev/null || true
-  fi
-  timeout 3 fuser -k "${{_p}}/tcp" 2>/dev/null || true
-done
-'''
-        # Prevent Hiddify web stack from racing back onto :443 after install.
-        hiddify_post = '''
-timeout 10 systemctl mask hiddify-nginx hiddify-haproxy hiddify-gateway hiddify-panel 2>/dev/null || true
-timeout 10 systemctl disable --now nginx haproxy 2>/dev/null || true
-echo "pg-redirect: masked Hiddify web units so they cannot reclaim :443"
-'''
-
     priv_override = ""
     if privileged:
         priv_override = '''
@@ -782,11 +554,6 @@ echo "pg-redirect unit file identity:"
 grep -E '^(User|Group|AmbientCapabilities|CapabilityBoundingSet)=' "{SERVICE_FILE}" || true
 
 timeout 10 systemctl disable --now redirect-server 2>/dev/null || true
-{hiddify_pre}
-for _p in {ports_kill}; do
-  timeout 3 fuser -k "${{_p}}/tcp" 2>/dev/null || true
-done
-sleep 0.5
 systemctl daemon-reload
 systemctl enable {SERVICE_NAME}
 systemctl restart {SERVICE_NAME}
@@ -826,7 +593,6 @@ except Exception as e:
     sys.exit(1)
 PY
 
-{hiddify_post}
 echo "pg-redirect active on port {int(listen_port)} as $SVC_USER"
 '''
 
@@ -854,44 +620,6 @@ async def pg_redirect_is_active(migrator) -> bool:
         timeout=15,
     )
     return "active" in (out or "").split()
-
-
-async def pg_redirect_healthz_ok(
-    migrator,
-    *,
-    listen_port: int,
-    ssl: bool,
-) -> bool:
-    """Probe /healthz on the live redirect port (do not trust systemctl alone)."""
-    port = int(listen_port)
-    ssl_py = "True" if ssl else "False"
-    script = f'''
-python3 - <<'PY'
-import socket, ssl, sys
-port = {port}
-ssl_on = {ssl_py}
-req = b"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n"
-try:
-    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
-    sock = raw
-    if ssl_on:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        sock = ctx.wrap_socket(raw, server_hostname="127.0.0.1")
-    sock.sendall(req)
-    data = sock.recv(256).decode("iso-8859-1", "replace")
-    sock.close()
-    sys.exit(0 if "200" in data.split("\\r\\n", 1)[0] else 1)
-except Exception as e:
-    print(e, file=sys.stderr)
-    sys.exit(1)
-PY
-'''
-    ok, out = await migrator._run_cmd(["bash", "-c", script], timeout=20)
-    if not ok:
-        migrator.job.log(f"pg-redirect healthz probe failed: {(out or '')[-200:]}")
-    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -1177,7 +905,7 @@ def selftest_messages(result: dict, *, source_clients: int | None = None) -> dic
         warns["ru"].append(f"У {miss} из {source_clients} клиентов 3x-ui нет старой ссылки (нет subId).")
     failures = result.get("failures") or []
     if failures:
-        detail = "; ".join(f"{f.get('path')}: {f.get('reason')}" for f in failures[:4])
+        detail = "; ".join(list(dict.fromkeys(str(f.get("reason")) for f in failures))[:3])
         warns["en"].append(f"Old-link self-test: {len(failures)} sampled link(s) failed — {detail}")
         warns["fa"].append(f"تست خودکار: {len(failures)} لینک نمونه کار نکرد — {detail}")
         warns["ru"].append(f"Самопроверка: {len(failures)} ссылок не работают — {detail}")
@@ -1365,7 +1093,6 @@ async def restore_pg_redirect_from_backup(
             panel=str(cfg.get("panel") or ""),
             extra_ports=ports[1:],
             config_override=cfg,
-            stop_competing=False,
         )
         out["installed"] = bool(ok)
         if not ok:

@@ -16,8 +16,7 @@ from app.services.backup_cleanup import (  # noqa: E402
     CLEANUP_RULES,
     RULES_BY_ID,
     FilterStats,
-    _count_value_tuples,
-    _statement_is_complete,
+    _Statement,
     analyze_cleanup,
     apply_cleanup,
     clean_sqlite,
@@ -31,6 +30,19 @@ ENV_TEXT = (
     "SQLALCHEMY_DATABASE_URL=postgresql+asyncpg://pg:pw@127.0.0.1:5432/pasarguard\n"
     "DB_PASSWORD=pw\n"
 )
+
+
+def _complete(text):
+    st = _Statement()
+    done = [st.feed(line) for line in text.splitlines(keepends=True)]
+    return done[-1]
+
+
+def _rows(text):
+    st = _Statement()
+    assert st.feed(text)
+    return st.rows
+
 
 
 def _filter(text: str, tables: set[str]) -> tuple[str, FilterStats]:
@@ -93,27 +105,27 @@ def test_resolve_tables_ignores_unknown_ids():
 
 
 def test_statement_completion_respects_quotes():
-    assert _statement_is_complete("INSERT INTO t VALUES (1);")
-    assert not _statement_is_complete("INSERT INTO t VALUES (1)")
+    assert _complete("INSERT INTO t VALUES (1);")
+    assert not _complete("INSERT INTO t VALUES (1)")
     # ';' inside a literal does not end the statement
-    assert not _statement_is_complete("INSERT INTO t VALUES ('a;b'")
-    assert _statement_is_complete("INSERT INTO t VALUES ('a;b');")
+    assert not _complete("INSERT INTO t VALUES ('a;b'")
+    assert _complete("INSERT INTO t VALUES ('a;b');")
     # escaped quote forms
-    assert _statement_is_complete(r"INSERT INTO t VALUES ('it\'s');")
-    assert _statement_is_complete("INSERT INTO t VALUES ('it''s');")
+    assert _complete(r"INSERT INTO t VALUES ('it\'s');")
+    assert _complete("INSERT INTO t VALUES ('it''s');")
     # newline inside a literal
-    assert not _statement_is_complete("INSERT INTO t VALUES ('line1\nline2'")
-    assert _statement_is_complete("INSERT INTO t VALUES ('line1\nline2');")
+    assert not _complete("INSERT INTO t VALUES ('line1\nline2'")
+    assert _complete("INSERT INTO t VALUES ('line1\nline2');")
     print("OK: statement scanner respects quoting")
 
 
-def test_count_value_tuples():
-    assert _count_value_tuples("INSERT INTO t VALUES (1),(2),(3);") == 3
-    assert _count_value_tuples("INSERT INTO t VALUES (1);") == 1
+def test_rows():
+    assert _rows("INSERT INTO t VALUES (1),(2),(3);") == 3
+    assert _rows("INSERT INTO t VALUES (1);") == 1
     # parentheses inside literals must not inflate the count
-    assert _count_value_tuples("INSERT INTO t VALUES ('a(b)c'),('d');") == 2
+    assert _rows("INSERT INTO t VALUES ('a(b)c'),('d');") == 2
     # nested parens in a single row stay one row
-    assert _count_value_tuples("INSERT INTO t VALUES (1,POINT(2,3));") == 1
+    assert _rows("INSERT INTO t VALUES (1,POINT(2,3));") == 1
     print("OK: value tuple counting")
 
 
@@ -797,3 +809,17 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_long_multi_line_insert_is_linear_and_exact():
+    """mysqldump of MariaDB writes one row per line inside a single INSERT."""
+    import io
+    import time
+
+    row = "({0},'it''s \\'; ({0}\n x;\\\\',2)"
+    sql = "INSERT INTO `node_usages` VALUES\n" + ",\n".join(row.format(i) for i in range(60000)) + ";\nSELECT 1;\n"
+    out = io.StringIO()
+    t = time.monotonic()
+    stats = filter_sql_stream(io.StringIO(sql), out, {"node_usages"})
+    assert stats.rows == {"node_usages": 60000} and out.getvalue() == "SELECT 1;\n"
+    assert time.monotonic() - t < 10

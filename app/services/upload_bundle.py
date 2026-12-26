@@ -17,6 +17,8 @@ from app.services.archive_guard import (
     safe_upload_name,
 )
 from app.services.backup_analyzer import analyze_upload_directory, resolve_extract_root
+from app.services.backup_crypt import is_encrypted
+from app.services.panel_import import IMPORTERS
 from app.services.upload_requirements import get_upload_requirements
 
 BUNDLES_ROOT = UPLOAD_DIR / "bundles"
@@ -94,9 +96,9 @@ def _validate_slot_file(
 
     rules = {
         "bundle_zip": [".zip", ".gz", ".tgz", ".tar"],
-        "database": [".sqlite3", ".db", ".sql", ".json"] if panel_id == "hiddify" else (
-            [".sqlite3", ".db", ".sql"] if not source_db else (
-                [".sqlite3", ".db"] if source_db == "sqlite" else [".sql", ".json"]
+        "database": (
+            [".sqlite3", ".db", ".sql", ".gz", ".json"] if not source_db else (
+                [".sqlite3", ".db"] if source_db == "sqlite" else [".sql", ".gz", ".json"]
             )
         ),
         "env": [".env", ".txt"],
@@ -125,6 +127,11 @@ def save_bundle_slot(
     if err:
         return {"ok": False, "error": err}
 
+    if not isinstance(src_path, (bytes, bytearray)) and is_encrypted(Path(src_path)):
+        return {"ok": False, "error": (
+            "این فایل رمز دارد؛ آن را در صفحهٔ شروع بیندازید تا رمزش پرسیده شود — "
+            "This file has a password: drop it on the start screen, which asks for it."
+        )}
     init_bundle(bundle_id)
     cleanup_tmp = False
     cleanup_path: Path | None = None
@@ -301,29 +308,17 @@ def _database_slot_ok(
     source_db: str | None,
     panel_id: str | None,
 ) -> bool:
-    """Mark database slot complete for sqlite/sql/Hiddify JSON uploads."""
+    """Mark database slot complete for an uploaded database file."""
     if not dest.exists():
         return False
     ext = dest.suffix.lower()
     cats = analysis.get("categories") or {}
-    paths = analysis.get("paths") or {}
-    if panel_id == "hiddify" or analysis.get("panel_hint") == "hiddify":
-        return bool(
-            paths.get("hiddify_json")
-            or cats.get("database_hiddify_json", 0) > 0
-            or ext == ".json"
-            or cats.get("database_sql", 0) > 0
-            or ext == ".sql"
-        )
+    if panel_id in IMPORTERS or analysis.get("panel_hint") in IMPORTERS:
+        return bool(analysis.get("backup_ok"))
     if source_db == "sqlite":
         return cats.get("database_sqlite", 0) > 0 or ext in (".sqlite3", ".db")
     if source_db in ("mysql", "mariadb"):
-        return (
-            cats.get("database_sql", 0) > 0
-            or ext == ".sql"
-            or cats.get("database_hiddify_json", 0) > 0
-            or (ext == ".json" and analysis.get("panel_hint") == "hiddify")
-        )
+        return cats.get("database_sql", 0) > 0 or ext in (".sql", ".gz")
     return True
 
 
@@ -467,7 +462,9 @@ def prepare_bundle_workspace(bundle_id: str) -> Path:
     zip_slot = manifest["slots"].get("bundle_zip")
     if zip_slot and zip_slot.get("ok"):
         sdir = _slot_dir(bundle_id, "bundle_zip")
-        root = resolve_extract_root(sdir)
+        # Importers look for .env, configs and certificates anywhere in the archive.
+        hint = (zip_slot.get("analysis") or {}).get("panel_hint")
+        root = sdir / "extracted" if hint in IMPORTERS else resolve_extract_root(sdir)
         for p in root.rglob("*"):
             if p.is_file():
                 rel = p.relative_to(root)

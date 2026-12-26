@@ -331,110 +331,12 @@ def test_high03_restore_data_files_preserves_rewritten_xray_config(tmp_path, mon
 # HIGH-11: find_user_by_uuid O(1) lookup when uuid_index is a dict + no dupes
 # ---------------------------------------------------------------------------
 
-def test_high11_hiddify_find_user_by_uuid_no_full_scan_and_no_duplicates():
-    import asyncio
-    from uuid import UUID
-    from app.services.migrators.hiddify_pg_import import IMPORT_SCRIPT
-
-    # Extract find_user_by_uuid from IMPORT_SCRIPT
-    start = IMPORT_SCRIPT.index("async def find_user_by_uuid(")
-    end = IMPORT_SCRIPT.index("async def build_uuid_index(", start)
-    fn_src = IMPORT_SCRIPT[start:end]
-    ns = {"UUID": UUID}
-    exec(fn_src, ns)
-    find_user_by_uuid = ns["find_user_by_uuid"]
-
-    class CountingDB:
-        def __init__(self):
-            self.exec_calls = 0
-
-        async def execute(self, *args, **kwargs):
-            self.exec_calls += 1
-            raise AssertionError("DB full-table scan should not run when uuid_index dict is provided")
-
-    db = CountingDB()
-    uid1 = UUID("11111111-1111-1111-1111-111111111111")
-    uid2 = UUID("22222222-2222-2222-2222-222222222222")
-    idx = {}
-
-    # Missing user: must return None without querying DB
-    assert asyncio.run(find_user_by_uuid(db, uid1, idx)) is None
-    assert db.exec_calls == 0
-
-    # After creating user, script inserts into uuid_index; second lookup finds it (no duplicate)
-    fake_user = {"id": 42, "username": "alice"}
-    idx[str(uid1).lower()] = fake_user
-    assert asyncio.run(find_user_by_uuid(db, uid1, idx)) is fake_user
-    assert asyncio.run(find_user_by_uuid(db, uid2, idx)) is None
-    assert db.exec_calls == 0
-    assert "uuid_index[str(uid).lower()] = user" in IMPORT_SCRIPT
-
-
 # ---------------------------------------------------------------------------
 # HIGH-26 (+ HIGH-08): start_migration returns immediately; safety backup runs
 # inside background task before any migration step, with busy lock held.
 # ---------------------------------------------------------------------------
 
-def test_high26_start_migration_nonblocking_and_ordered(monkeypatch):
-    import asyncio
-    import time
-    from unittest.mock import patch
-    from app.services import orchestrator as orch
-
-    events = []
-    backup_release = None
-
-    async def _run():
-        nonlocal backup_release
-        orch._active_jobs.clear()
-        backup_started = asyncio.Event()
-        backup_release = asyncio.Event()
-
-        class FakeMigrator:
-            def __init__(self, job, params):
-                self.job = job
-                self.params = params
-
-            async def run(self, params):
-                events.append("migrator_run")
-                return {"ok": True}
-
-        async def fake_to_thread(fn, *a, **k):
-            if fn is orch.try_pre_restore_backup:
-                events.append("safety_start")
-                backup_started.set()
-                await backup_release.wait()
-                events.append("safety_end")
-                return {"backup_id": "pre1", "path": "/tmp/pre1.zip"}
-            return None
-
-        with patch.dict(orch.MIGRATORS, {"marzban": FakeMigrator}, clear=False), \
-             patch.object(orch.asyncio, "to_thread", side_effect=fake_to_thread), \
-             patch.object(orch, "acquire_panel_busy", side_effect=lambda **k: events.append("acquire_busy")), \
-             patch.object(orch, "release_panel_busy", side_effect=lambda **k: events.append("release_busy")), \
-             patch.object(orch, "write_incomplete_job_marker", side_effect=lambda **k: events.append("write_marker")), \
-             patch.object(orch, "clear_incomplete_job_marker", side_effect=lambda **k: events.append("clear_marker")):
-            # start_migration must return immediately without blocking on backup_release!
-            job = await asyncio.wait_for(
-                orch.start_migration({"source_panel": "marzban"}),
-                timeout=0.5,
-            )
-            assert job.job_id in orch._active_jobs
-            assert "acquire_busy" in events
-            await asyncio.wait_for(backup_started.wait(), timeout=1.0)
-            assert "migrator_run" not in events
-            backup_release.set()
-            for _ in range(50):
-                if job.status in ("success", "error"):
-                    break
-                await asyncio.sleep(0.02)
-            assert job.status == "success"
-            assert events.index("acquire_busy") < events.index("safety_start")
-            assert events.index("safety_end") < events.index("migrator_run")
-            assert events.index("migrator_run") < events.index("release_busy")
-            orch._active_jobs.clear()
-
-    asyncio.run(_run())
+# Covered by tests/test_safe_run.py (order, event loop, rollback).
 
 
 # ---------------------------------------------------------------------------
@@ -791,20 +693,3 @@ def test_med09_non_ascii_cookie_and_concurrent_password_set(tmp_path, monkeypatc
     )
     assert resp.status_code == 400
     assert resp.json().get("detail") == "password_already_set"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

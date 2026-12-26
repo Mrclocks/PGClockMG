@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -22,12 +24,16 @@ _LISTENERS: dict[str, dict[str, Any]] = {}
 
 LISTENER_TTL_SEC = 30 * 60
 LISTENER_READY_TTL_SEC = 6 * 60 * 60  # keep ready listeners long enough for the UI
-STREAM_CHUNK = 8 * 1024 * 1024  # 8 MiB — fewer syscalls for large zips
-PROGRESS_EVERY = 1 * 1024 * 1024  # update listener progress every 1 MiB (smoother UI)
+STREAM_CHUNK = 1024 * 1024
+WRITE_BATCH = 4 * 1024 * 1024  # receiver: written and hashed in one thread call
+STALE_WRITER_SEC = 10  # a receiver without data for this long may be taken over
+PROGRESS_EVERY = 1 * 1024 * 1024
 MAX_STREAM_BYTES = 20 * 1024 * 1024 * 1024  # 20 GiB hard cap even without expected_size
 PUSH_JOB_TTL_SEC = 60 * 60
 PUSH_JOB_MAX_FINISHED = 50
 PUSH_RETRY_BACKOFF_SEC = (2, 4, 8)
+# Once data has flowed the receiver exists: wait out a longer outage, then go on.
+PUSH_RESUME_BACKOFF_SEC = (2, 4, 8, 15, 30, 60, 120)
 
 _PUSH_JOBS: dict[str, dict[str, Any]] = {}
 _PUSH_LOCK = threading.RLock()
@@ -63,90 +69,62 @@ def get_push_job(job_id: str) -> dict | None:
         return dict(job) if job else None
 
 
-def start_push_async(
-    path: Path,
-    *,
-    dest_base_url: str,
-    token: str,
-    sha256: str | None = None,
-) -> dict:
-    """Background push so the backup UI can poll progress."""
+def _start_job(name: str, first: dict, work: Any) -> dict:
+    """Run ``work(update)`` in a thread; ``update(**fields)`` is what the UI polls."""
     job_id = secrets.token_hex(6)
-    size = path.stat().st_size if path.is_file() else 0
     job = {
-        "job_id": job_id,
-        "status": "queued",  # queued | connecting | sending | success | error
-        "bytes_sent": 0,
-        "bytes_total": size,
-        "error": None,
-        "result": None,
-        "started_at": time.time(),
+        "job_id": job_id, "status": "queued", "phase": "queued", "bytes_sent": 0, "bytes_total": 0,
+        "resumed": 0, "error": None, "result": None, "started_at": time.time(), **first,
     }
     with _PUSH_LOCK:
         _prune_push_jobs()
         _PUSH_JOBS[job_id] = job
 
+    def update(**fields: Any) -> None:
+        with _PUSH_LOCK:
+            job.update(fields)
+            _PUSH_JOBS[job_id] = job
+
     def _run() -> None:
-        def on_progress(sent: int, total: int, *, phase: str = "sending") -> None:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id)
-                if not j:
-                    return
-                j["status"] = phase
-                j["bytes_sent"] = int(sent)
-                j["bytes_total"] = int(total)
-
         try:
-            with _PUSH_LOCK:
-                if job_id in _PUSH_JOBS:
-                    _PUSH_JOBS[job_id]["status"] = "connecting"
-            result = push_backup_file(
-                path,
-                dest_base_url=dest_base_url,
-                token=token,
-                sha256=sha256,
-                progress_cb=on_progress,
-            )
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                if result.get("ok"):
-                    j["status"] = "success"
-                    j["bytes_sent"] = int(result.get("size_bytes") or j.get("bytes_total") or 0)
-                    j["result"] = result
-                    j["error"] = None
-                else:
-                    j["status"] = "error"
-                    j["error"] = result.get("error") or "stream_failed"
-                    j["result"] = result
-                _PUSH_JOBS[job_id] = j
-        except UnsafeDestinationError as exc:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                j["status"] = "error"
-                j["error"] = str(exc)
-                _PUSH_JOBS[job_id] = j
+            work(update)
         except Exception as exc:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                j["status"] = "error"
-                j["error"] = str(exc)
-                _PUSH_JOBS[job_id] = j
+            update(status="error", error=str(exc))
 
-    threading.Thread(target=_run, daemon=True, name=f"stream-push-{job_id}").start()
-    return {"job_id": job_id, "bytes_total": size, "status": "queued"}
+    threading.Thread(target=_run, daemon=True, name=f"{name}-{job_id}").start()
+    return {k: job[k] for k in ("job_id", "bytes_total", "phase")} | {"status": "queued"}
+
+
+def _push_and_report(update: Any, path: Path, *, extra: dict | None = None, **target: Any) -> None:
+    def on_progress(sent: int, total: int, *, phase: str = "sending") -> None:
+        update(status=phase, phase=phase, bytes_sent=int(sent), bytes_total=int(total))
+
+    update(status="connecting", phase="connecting")
+    result = push_backup_file(path, progress_cb=on_progress, **target)
+    shown = {**extra, "stream": result} if extra is not None else result
+    if result.get("ok"):
+        update(status="success", phase="success", bytes_sent=int(result.get("size_bytes") or 0),
+               result=shown, error=None)
+    else:
+        update(status="error", phase="sending", error=result.get("error") or "stream_failed", result=shown)
+
+
+def start_push_async(path: Path, *, dest_base_url: str, token: str, sha256: str | None = None) -> dict:
+    """Background push so the backup UI can poll progress."""
+    size = path.stat().st_size if path.is_file() else 0
+    return _start_job(
+        "stream-push", {"bytes_total": size},
+        lambda update: _push_and_report(update, path, dest_base_url=dest_base_url, token=token, sha256=sha256),
+    )
 
 
 def _purge_expired() -> None:
     now = time.time()
     dead = [k for k, v in _LISTENERS.items() if float(v.get("expires_at") or 0) < now]
     for k in dead:
-        info = _LISTENERS.pop(k, None)
-        partial = (info or {}).get("partial_path")
-        if partial:
-            try:
-                Path(partial).unlink(missing_ok=True)
-            except OSError:
-                pass
+        part = (_LISTENERS.pop(k, None) or {}).get("_partial")
+        if part:
+            part.discard()
 
 
 def create_listener(*, label: str | None = None) -> dict:
@@ -159,14 +137,14 @@ def create_listener(*, label: str | None = None) -> dict:
             "label": label or "",
             "created_at": time.time(),
             "expires_at": time.time() + LISTENER_TTL_SEC,
-            "status": "listening",  # listening | receiving | ready | error | consumed
+            "status": "listening",  # listening | receiving | interrupted | ready | error | consumed
             "bytes_received": 0,
             "expected_size": None,
             "expected_sha256": None,
             "filename": None,
             "upload_id": None,
             "error": None,
-            "partial_path": None,
+            "_partial": None,
         }
         _LISTENERS[token] = info
         return dict(info)
@@ -202,6 +180,118 @@ class ListenerBusyError(RuntimeError):
         super().__init__("listener_busy")
 
 
+class _Partial:
+    """What has arrived so far. It outlives a cut connection, so sending can go on."""
+
+    def __init__(self, sha256: str | None, size: int | None):
+        self.sha256, self.size = (sha256 or "").lower(), size
+        self.upload_id = secrets.token_hex(8)
+        self.dir = UPLOAD_DIR / self.upload_id
+        self.path = self.dir / "backup.partial"
+        self.hasher = hashlib.sha256()
+        self.received = 0
+        self.writer = object()  # the request that may write now
+        self.touched = time.time()
+
+    def open(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(self.dir).free
+        if self.size and free < (self.size - self.received) + 64 * 1024 * 1024:
+            raise RuntimeError(f"not_enough_disk:{free}")
+        self.path.touch()
+
+    def append(self, chunks: list[bytes]) -> None:
+        with self.path.open("ab") as fh:
+            for chunk in chunks:
+                fh.write(chunk)
+                self.hasher.update(chunk)
+                self.received += len(chunk)
+
+    def same_file(self, sha256: str | None, size: int | None) -> bool:
+        return bool(self.sha256) and self.sha256 == (sha256 or "").lower() and self.size == size
+
+    def discard(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def resume_offset(token: str) -> dict:
+    """How much of which file the receiver already holds."""
+    with _LOCK:
+        _purge_expired()
+        info = _LISTENERS.get(token)
+        if not info:
+            raise FileNotFoundError("listener_not_found")
+        part = info.get("_partial")
+        return {"received": part.received if part else 0, "sha256": part.sha256 if part else ""}
+
+
+def _claim_partial(token: str, *, filename, sha256, size, offset: int) -> _Partial:
+    """Make this request the only writer of the listener."""
+    with _LOCK:
+        _purge_expired()
+        info = _LISTENERS.get(token)
+        if not info:
+            raise FileNotFoundError("listener_not_found")
+        part: _Partial | None = info.get("_partial")
+        if info.get("status") == "receiving":
+            # A cut line can leave the old request waiting; the same file may take over.
+            idle = part and time.time() - part.touched > STALE_WRITER_SEC
+            if not (idle and part.same_file(sha256, size)):
+                raise ListenerBusyError()
+        elif info.get("status") not in ("listening", "interrupted", "error"):
+            raise RuntimeError(f"listener_status_{info.get('status')}")
+        if offset:
+            if not part or not part.same_file(sha256, size) or part.received != offset:
+                raise ListenerBusyError()  # the source asks again where to go on
+            part.writer, part.touched = object(), time.time()
+        else:
+            if part:
+                part.writer = None  # a request that still hangs on it has no say any more
+                part.discard()
+            part = info["_partial"] = _Partial(sha256, size)
+        info.update({
+            "status": "receiving", "error": None, "expected_sha256": sha256, "expected_size": size,
+            "filename": filename or "streamed-backup.zip", "upload_id": part.upload_id,
+            "bytes_received": part.received,
+        })
+        return part
+
+
+def _progress(token: str, part: _Partial) -> None:
+    part.touched = time.time()
+    with _LOCK:
+        info = _LISTENERS.get(token)
+        if info:
+            info["bytes_received"] = part.received
+            info["expires_at"] = time.time() + LISTENER_TTL_SEC
+
+
+def _finish(part: _Partial, filename: str) -> dict:
+    """Check the whole file and publish it as an upload. Blocking."""
+    from app.services.backup_engine import verify_backup_archive
+
+    digest = part.hasher.hexdigest()
+    if part.sha256 and digest != part.sha256:
+        raise RuntimeError("checksum_mismatch")
+    if part.size is not None and part.received != part.size:
+        raise RuntimeError(f"size_mismatch:{part.received}:{part.size}")
+    if part.received < 64:
+        raise RuntimeError("empty_stream")
+    dest = part.dir / "backup.zip"
+    os.replace(part.path, dest)
+    # A damaged archive must fail now, not when it is restored.
+    verified = verify_backup_archive(dest, expected_sha256=digest)
+    if not verified.get("ok"):
+        raise RuntimeError(f"stream_zip_invalid:{verified.get('error') or 'verify_failed'}")
+    meta = {
+        "upload_id": part.upload_id, "filename": filename, "size_bytes": part.received, "sha256": digest,
+        "source": "stream", "received_at": time.time(),
+        "integrity": {"ok": True, "crc_ok": bool(verified.get("crc_ok")), "members": verified.get("members")},
+    }
+    (part.dir / "stream_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return {"ok": True, "upload_id": part.upload_id, "size_bytes": part.received, "sha256": digest}
+
+
 async def receive_stream(
     token: str,
     request_stream,
@@ -209,149 +299,64 @@ async def receive_stream(
     filename: str | None = None,
     expected_sha256: str | None = None,
     expected_size: int | None = None,
+    offset: int = 0,
 ) -> dict:
-    """Consume an ASGI/Starlette request body stream into an upload zip."""
-    stale_partial: str | None = None
-    with _LOCK:
-        _purge_expired()
-        info = _LISTENERS.get(token)
-        if not info:
-            raise FileNotFoundError("listener_not_found")
-        if float(info["expires_at"]) < time.time():
-            raise TimeoutError("listener_expired")
-        status = info.get("status")
-        # Error must not burn the token — allow retry until expiry.
-        # Concurrent writers on a receiving listener are rejected (409).
-        if status == "receiving":
-            raise ListenerBusyError()
-        if status not in ("listening", "error"):
-            raise RuntimeError(f"listener_status_{status}")
-        stale_partial = info.get("partial_path")
-        info["status"] = "receiving"
-        info["error"] = None
-        info["expected_sha256"] = expected_sha256
-        info["expected_size"] = expected_size
-        info["filename"] = filename or "streamed-backup.zip"
-        info["partial_path"] = None
-        info["upload_id"] = None
-        info["bytes_received"] = 0
-
-    if stale_partial:
-        try:
-            Path(stale_partial).unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    upload_id = secrets.token_hex(8)
-    dest_dir = UPLOAD_DIR / upload_id
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = "backup.zip"
-    dest = dest_dir / safe_name
-    partial = dest.with_suffix(".partial")
-    hasher = hashlib.sha256()
-    received = 0
-    last_progress = 0
-
-    with _LOCK:
-        if token in _LISTENERS:
-            _LISTENERS[token]["partial_path"] = str(partial)
-            _LISTENERS[token]["upload_id"] = upload_id
-
+    """Write a request body into an upload. Disk, hash and check run outside the event loop."""
+    part = _claim_partial(token, filename=filename, sha256=expected_sha256, size=expected_size, offset=offset)
+    me = part.writer
+    complete = False
     try:
-        # Larger buffer reduces write syscalls on big archives
-        with partial.open("wb", buffering=STREAM_CHUNK) as fh:
+        await asyncio.to_thread(part.open)
+        waiting: list[bytes] = []
+        held = 0
+
+        async def flush() -> None:
+            nonlocal waiting, held
+            if part.writer is not me:
+                raise ListenerBusyError()
+            chunks, waiting, held = waiting, [], 0
+            await asyncio.shield(asyncio.to_thread(part.append, chunks))
+            if part.received > min(MAX_STREAM_BYTES, expected_size or MAX_STREAM_BYTES):
+                raise RuntimeError("stream_too_large")
+            _progress(token, part)
+
+        try:
             async for chunk in request_stream:
-                if not chunk:
-                    continue
-                fh.write(chunk)
-                hasher.update(chunk)
-                received += len(chunk)
-                if received > MAX_STREAM_BYTES:
-                    raise RuntimeError("stream_too_large")
-                if received - last_progress >= PROGRESS_EVERY or (expected_size and received >= expected_size):
-                    last_progress = received
-                    with _LOCK:
-                        if token in _LISTENERS:
-                            _LISTENERS[token]["bytes_received"] = received
-                            _LISTENERS[token]["expires_at"] = time.time() + LISTENER_TTL_SEC
-                if expected_size and received > expected_size + (1024 * 1024):
-                    raise RuntimeError("stream_too_large")
-
-        # final progress
-        with _LOCK:
-            if token in _LISTENERS:
-                _LISTENERS[token]["bytes_received"] = received
-                _LISTENERS[token]["expires_at"] = time.time() + LISTENER_TTL_SEC
-
-        digest = hasher.hexdigest()
-        if expected_sha256 and digest.lower() != expected_sha256.lower():
-            raise RuntimeError("checksum_mismatch")
-        if expected_size is not None and received != expected_size:
-            raise RuntimeError(f"size_mismatch:{received}:{expected_size}")
-        if received < 64:
-            raise RuntimeError("empty_stream")
-
-        os.replace(partial, dest)
-
-        # Fail at transfer time if the zip is corrupt / missing required members —
-        # do not mark ready and wait for restore analyze.
-        from app.services.backup_engine import verify_backup_archive
-
-        verified = verify_backup_archive(dest, expected_sha256=digest)
-        if not verified.get("ok"):
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise RuntimeError(f"stream_zip_invalid:{verified.get('error') or 'verify_failed'}")
-
-        meta = {
-            "upload_id": upload_id,
-            "filename": info.get("filename") or safe_name,
-            "size_bytes": received,
-            "sha256": digest,
-            "source": "stream",
-            "received_at": time.time(),
-            "integrity": {
-                "ok": True,
-                "crc_ok": bool(verified.get("crc_ok")),
-                "members": verified.get("members"),
-            },
-        }
-        (dest_dir / "stream_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-
+                waiting.append(chunk)
+                held += len(chunk)
+                if held >= WRITE_BATCH:
+                    await flush()
+        finally:
+            if waiting and part.writer is me:
+                await flush()
+        complete = True
+        result = await asyncio.to_thread(_finish, part, filename or "backup.zip")
         with _LOCK:
             if token in _LISTENERS:
                 _LISTENERS[token].update({
-                    "status": "ready",
-                    "bytes_received": received,
-                    "upload_id": upload_id,
-                    "error": None,
-                    "partial_path": None,
-                    "sha256": digest,
+                    "status": "ready", "bytes_received": part.received, "upload_id": part.upload_id,
+                    "error": None, "sha256": result["sha256"], "_partial": None,
                     # Ready stays discoverable longer so the UI does not show "not found".
                     "expires_at": time.time() + LISTENER_READY_TTL_SEC,
                 })
-        return {"ok": True, "upload_id": upload_id, "size_bytes": received, "sha256": digest}
-    except Exception as exc:
-        # Drop the whole receive dir (partial + any verified dest) so retries start clean.
-        try:
-            shutil.rmtree(dest_dir, ignore_errors=True)
-        except Exception:
-            try:
-                partial.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
+        return result
+    except BaseException as exc:
+        if part.writer is not me:
+            raise  # another request goes on with this file
+        # A cut line keeps what arrived; anything else starts clean.
+        keep = not complete and not isinstance(exc, RuntimeError) and bool(part.sha256) and part.received > 0
+        if not keep:
+            part.discard()
+        # The source connects again by itself after a cut line, from zero if need be.
+        broken = isinstance(exc, OSError) and not isinstance(exc, ConnectionError)
+        lost = not complete and not broken and not isinstance(exc, RuntimeError)
         with _LOCK:
-            if token in _LISTENERS:
-                _LISTENERS[token]["status"] = "error"
-                _LISTENERS[token]["error"] = str(exc)
-                _LISTENERS[token]["partial_path"] = None
-                _LISTENERS[token]["upload_id"] = None
+            info = _LISTENERS.get(token)
+            if info:
+                info.update({
+                    "status": "interrupted" if lost else "error", "error": "connection_lost" if lost else str(exc),
+                    "upload_id": None, "_partial": part if keep else None,
+                })
         raise
 
 
@@ -406,18 +411,6 @@ def _is_retryable_http_status(status_code: int) -> bool:
     return int(status_code) == 409
 
 
-def _notify_retry_progress(progress_cb: Any | None, size: int) -> None:
-    if not progress_cb:
-        return
-    try:
-        progress_cb(0, size, phase="connecting")
-    except TypeError:
-        try:
-            progress_cb(0, size)
-        except Exception:
-            pass
-
-
 def push_backup_file(
     path: Path,
     *,
@@ -446,78 +439,72 @@ def push_backup_file(
     if not sha256:
         sha256 = _file_sha256(path)
 
-    headers = {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": str(size),
-        "X-Backup-Filename": path.name,
-        "X-Backup-Sha256": sha256,
-        "X-Backup-Size": str(size),
-        "Connection": "close",
-    }
-
-    def _iter_file():
-        sent = 0
-        last_report = 0
+    def report(sent: int, phase: str) -> None:
         if progress_cb:
-            try:
-                progress_cb(0, size, phase="connecting")
-            except TypeError:
-                progress_cb(0, size)
+            progress_cb(sent, size, phase=phase)
+
+    def body(start: int):
+        sent = reported = start
         with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(STREAM_CHUNK)
-                if not chunk:
-                    break
-                sent += len(chunk)
-                if progress_cb and (sent - last_report >= PROGRESS_EVERY or sent >= size):
-                    last_report = sent
-                    try:
-                        progress_cb(sent, size, phase="sending")
-                    except TypeError:
-                        progress_cb(sent, size)
+            fh.seek(start)
+            while chunk := fh.read(STREAM_CHUNK):
                 yield chunk
-        if progress_cb:
-            try:
-                progress_cb(size, size, phase="sending")
-            except TypeError:
-                progress_cb(size, size)
+                sent += len(chunk)
+                if sent - reported >= PROGRESS_EVERY or sent >= size:
+                    reported = sent
+                    report(sent, "sending")
 
-    timeout_cfg = httpx.Timeout(timeout, connect=30.0, read=timeout, write=timeout)
-    limits = httpx.Limits(max_connections=2, max_keepalive_connections=0)
-    last_error: str | None = None
-
-    # Initial attempt + up to 3 retries with 2s / 4s / 8s backoff.
-    # Do NOT probe /api/stream/status (auth-gated on older builds / unnecessary):
-    # just re-PUT; receive answers 404/410/409 clearly.
-    for attempt in range(1 + len(PUSH_RETRY_BACKOFF_SEC)):
+    timeout_cfg = httpx.Timeout(timeout, connect=30.0)
+    best = 0  # most the receiver was ever known to hold
+    failures = 0
+    resumed = 0
+    while True:
+        report(best, "connecting")
         try:
-            with httpx.Client(timeout=timeout_cfg, follow_redirects=False, limits=limits) as client:
-                resp = client.put(url, content=_iter_file(), headers=headers)
-            if resp.status_code >= 400:
-                if (
-                    _is_retryable_http_status(resp.status_code)
-                    and attempt < len(PUSH_RETRY_BACKOFF_SEC)
-                ):
-                    last_error = _http_error_payload(resp).get("error")
-                    _notify_retry_progress(progress_cb, size)
-                    time.sleep(PUSH_RETRY_BACKOFF_SEC[attempt])
-                    continue
-                return _http_error_payload(resp)
-            try:
-                body = resp.json()
-            except Exception:
-                body = {"raw": (resp.text or "")[:400]}
-            return {"ok": True, "response": body, "sha256": sha256, "size_bytes": size, "dest": url}
+            with httpx.Client(timeout=timeout_cfg, follow_redirects=False) as client:
+                start = _receiver_offset(client, url, sha256, size) if failures else 0
+                if start > best:
+                    best, failures = start, 0
+                headers = {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(size - start),
+                    "X-Backup-Filename": path.name,
+                    "X-Backup-Sha256": sha256,
+                    "X-Backup-Size": str(size),
+                    "Connection": "close",
+                }
+                if start:
+                    headers["X-Backup-Offset"] = str(start)
+                    resumed += 1
+                resp = client.put(url, content=body(start), headers=headers)
+            if resp.status_code < 400:
+                try:
+                    answer = resp.json()
+                except ValueError:
+                    answer = {"raw": (resp.text or "")[:400]}
+                return {"ok": True, "response": answer, "sha256": sha256, "size_bytes": size,
+                        "dest": url, "resumed": resumed}
+            failed = _http_error_payload(resp)
+            again = _is_retryable_http_status(resp.status_code)
         except Exception as exc:
-            if not _is_retryable_network_error(exc):
-                return {"ok": False, "error": str(exc)}
-            last_error = str(exc)
-            if attempt >= len(PUSH_RETRY_BACKOFF_SEC):
-                break
-            _notify_retry_progress(progress_cb, size)
-            time.sleep(PUSH_RETRY_BACKOFF_SEC[attempt])
+            failed = {"ok": False, "error": str(exc) or type(exc).__name__}
+            again = _is_retryable_network_error(exc)
+        waits = PUSH_RESUME_BACKOFF_SEC if best else PUSH_RETRY_BACKOFF_SEC
+        if not again or failures >= len(waits):
+            return failed
+        time.sleep(waits[failures])
+        failures += 1
 
-    return {"ok": False, "error": last_error or "network_error"}
+
+def _receiver_offset(client: httpx.Client, url: str, sha256: str, size: int) -> int:
+    """Bytes the receiver kept from the last try; 0 for one that cannot resume."""
+    try:
+        resp = client.get(url)
+        held = resp.json() if resp.status_code == 200 else {}
+        start = int(held.get("received") or 0)
+        return start if held.get("sha256") == sha256.lower() and 0 < start < size else 0
+    except Exception:
+        return 0
 
 
 def start_create_and_stream_async(
@@ -541,128 +528,24 @@ def start_create_and_stream_async(
     if not tok:
         raise ValueError("token_missing")
 
-    job_id = secrets.token_hex(6)
-    job = {
-        "job_id": job_id,
-        "status": "queued",  # queued | creating | connecting | sending | success | error
-        "phase": "queued",
-        "bytes_sent": 0,
-        "bytes_total": 0,
-        "error": None,
-        "result": None,
-        "backup_id": None,
-        "filename": None,
-        "started_at": time.time(),
-    }
-    with _PUSH_LOCK:
-        _prune_push_jobs()
-        _PUSH_JOBS[job_id] = job
-
-    def _run() -> None:
+    def work(update: Any) -> None:
         from app.services.backup_engine import create_backup_bundle, resolve_backup_path
 
-        def on_progress(sent: int, total: int, *, phase: str = "sending") -> None:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id)
-                if not j:
-                    return
-                j["status"] = phase
-                j["phase"] = phase
-                j["bytes_sent"] = int(sent)
-                j["bytes_total"] = int(total)
+        update(status="creating", phase="creating")
+        created = create_backup_bundle(trigger="manual+stream") or {}
+        if created.get("status") != "success":
+            update(status="error", error=created.get("error") or "backup_create_failed", result={"create": created})
+            return
+        backup_id = str(created.get("backup_id") or "")
+        path = resolve_backup_path(backup_id)
+        if not path:
+            update(status="error", error="backup_file_missing_after_create", result={"create": created})
+            return
+        sha = None
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            sha = json.loads(path.with_suffix(path.suffix + ".json").read_text(encoding="utf-8")).get("sha256")
+        made = {"backup_id": backup_id, "filename": path.name, "size_bytes": created.get("size_bytes")}
+        update(backup_id=backup_id, filename=path.name, bytes_total=path.stat().st_size, result={"create": made})
+        _push_and_report(update, path, extra={"create": made}, dest_base_url=dest, token=tok, sha256=sha)
 
-        try:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                j["status"] = "creating"
-                j["phase"] = "creating"
-                _PUSH_JOBS[job_id] = j
-
-            created = create_backup_bundle(trigger="manual+stream")
-            if (created or {}).get("status") != "success":
-                with _PUSH_LOCK:
-                    j = _PUSH_JOBS.get(job_id) or job
-                    j["status"] = "error"
-                    j["phase"] = "creating"
-                    j["error"] = (created or {}).get("error") or "backup_create_failed"
-                    j["result"] = {"create": created}
-                    _PUSH_JOBS[job_id] = j
-                return
-
-            backup_id = created.get("backup_id")
-            path = resolve_backup_path(str(backup_id or ""))
-            if not path:
-                with _PUSH_LOCK:
-                    j = _PUSH_JOBS.get(job_id) or job
-                    j["status"] = "error"
-                    j["error"] = "backup_file_missing_after_create"
-                    j["result"] = {"create": created}
-                    _PUSH_JOBS[job_id] = j
-                return
-
-            sha = None
-            sidecar = path.with_suffix(path.suffix + ".json")
-            if sidecar.is_file():
-                try:
-                    meta = json.loads(sidecar.read_text(encoding="utf-8"))
-                    sha = (meta or {}).get("sha256")
-                except Exception:
-                    sha = None
-
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                j["backup_id"] = backup_id
-                j["filename"] = path.name
-                j["bytes_total"] = int(path.stat().st_size) if path.is_file() else 0
-                j["status"] = "connecting"
-                j["phase"] = "connecting"
-                j["result"] = {"create": {
-                    "backup_id": backup_id,
-                    "filename": path.name,
-                    "size_bytes": created.get("size_bytes"),
-                }}
-                _PUSH_JOBS[job_id] = j
-
-            result = push_backup_file(
-                path,
-                dest_base_url=dest,
-                token=tok,
-                sha256=sha,
-                progress_cb=on_progress,
-            )
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                if result.get("ok"):
-                    j["status"] = "success"
-                    j["phase"] = "success"
-                    j["bytes_sent"] = int(result.get("size_bytes") or j.get("bytes_total") or 0)
-                    create_meta = (j.get("result") or {}).get("create") or {}
-                    j["result"] = {"create": create_meta, "stream": result}
-                    j["error"] = None
-                else:
-                    j["status"] = "error"
-                    j["phase"] = "sending"
-                    j["error"] = result.get("error") or "stream_failed"
-                    create_meta = (j.get("result") or {}).get("create") or {}
-                    j["result"] = {"create": create_meta, "stream": result}
-                _PUSH_JOBS[job_id] = j
-        except UnsafeDestinationError as exc:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                j["status"] = "error"
-                j["error"] = str(exc)
-                _PUSH_JOBS[job_id] = j
-        except Exception as exc:
-            with _PUSH_LOCK:
-                j = _PUSH_JOBS.get(job_id) or job
-                j["status"] = "error"
-                j["error"] = str(exc)
-                _PUSH_JOBS[job_id] = j
-
-    threading.Thread(target=_run, daemon=True, name=f"create-stream-{job_id}").start()
-    return {
-        "job_id": job_id,
-        "status": "queued",
-        "phase": "queued",
-        "bytes_total": 0,
-    }
+    return _start_job("create-stream", {"backup_id": None, "filename": None}, work)

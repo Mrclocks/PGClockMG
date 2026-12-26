@@ -1,26 +1,31 @@
 """PG-Migrator FastAPI application."""
 
+import asyncio
 import re
+import time
 import shutil
 import socket
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, WebSocket, WebSocketDisconnect, Form
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Form
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app.models import BackupCleanupRequest, MigrationRequest, PasarguardRestoreRequest
+from app.models import (
+    BackupCleanupRequest, DatabaseSwitchRequest, MigrationRequest, PasarguardRestoreRequest, UnlockRequest,
+)
 from app.panels import (
     PANELS, DATABASE_TYPES, SUBSCRIPTION_LABELS, PASARGUARD_INSTALL_DBS,
     PASARGUARD_INSTALL_COMMANDS, DOCS_INSTALL_URL, DOCS_NODE_URL, PANEL_GITHUB_URL,
-    OWNER_TEMP_KEY_CMD, SSH_TUNNEL_CMD, can_convert_databases,
+    OWNER_TEMP_KEY_CMD, SSH_TUNNEL_CMD,
 )
 from app.services.prerequisites import check_prerequisites, get_recommended_target_dbs, get_system_status
 from app.services.orchestrator import start_migration, get_job, MigrationAlreadyRunning
 from app.services.panel_job_lock import PanelJobAlreadyRunning
+from app.services.db_credentials import fill_known_connections
 from app.services.validation import validate_migration
 from app.services.upload import save_upload, get_upload_path, get_upload_analysis
 from app.services.upload_bundle import (
@@ -44,14 +49,18 @@ from app.services.auth import (
 )
 from app.config import WEB_PORT
 
-APP_VERSION = "5.2.0"
+APP_VERSION = "5.3.0"
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     # Create .access_token on boot so install/login recovery always has a file.
     ensure_token()
+    from app.services.safe_run import recover_on_start
+
+    recovery = asyncio.create_task(recover_on_start())
     yield
+    recovery.cancel()
 
 
 app = FastAPI(
@@ -214,10 +223,42 @@ def _server_ip() -> str:
         return "127.0.0.1"
 
 
+def _active_job() -> dict | None:
+    """The job running now, so a reloaded page can go back to watching it."""
+    from app.services.db_switch import get_running_switch_job
+    from app.services.orchestrator import get_running_migration_job
+    from app.services.pg_restore import get_running_restore_job
+
+    for kind, find in (
+        ("migrate", get_running_migration_job), ("restore", get_running_restore_job),
+        ("database", get_running_switch_job),
+    ):
+        job = find()
+        if job:
+            return {"kind": kind, "job_id": job.job_id, "panel": getattr(job, "source_panel", None)}
+    return None
+
+
+def _installed_panels() -> list[dict]:
+    """Other panels on this server; their data can be read without an upload."""
+    from app.services.panel_import import IMPORTERS
+    from app.services.panel_import.live import is_installed, live_sqlite
+    from app.services.prerequisites import get_marzban_db_type, is_marzban_installed
+
+    found = [
+        {"id": p, "engine": "sqlite" if p != "hiddify" and live_sqlite(p) else PANELS[p].supported_source_dbs[-1]}
+        for p in IMPORTERS if is_installed(p)
+    ]
+    if is_marzban_installed():
+        found.insert(0, {"id": "marzban", "engine": get_marzban_db_type() or "sqlite"})
+    return found
+
+
 @app.get("/api/info")
-async def api_info():
+def api_info():
     from app.services.panel_job_lock import incomplete_operation_status
 
+    active = _active_job()
     return {
         "version": APP_VERSION,
         "server_ip": _server_ip(),
@@ -236,7 +277,9 @@ async def api_info():
         "subscription_labels": SUBSCRIPTION_LABELS,
         "system": get_system_status(),
         "panel_access": get_panel_access_info(),
-        "incomplete_operation": incomplete_operation_status(),
+        "incomplete_operation": None if active else incomplete_operation_status(),
+        "active_job": active,
+        "installed_panels": _installed_panels(),
         "upload_limits": {
             "max_upload_bytes": MAX_UPLOAD_BYTES,
             "max_override_upload_bytes": MAX_OVERRIDE_UPLOAD_BYTES,
@@ -251,7 +294,7 @@ async def api_info():
         },
         "convert_rules": {
             "sqlite_to_any": True,
-            "non_sqlite_to_sqlite": False,
+            "non_sqlite_to_sqlite": True,
             "cross_engine": True,
         },
     }
@@ -259,7 +302,7 @@ async def api_info():
 
 
 @app.get("/api/credentials/candidates")
-async def api_credential_candidates(scope: str):
+def api_credential_candidates(scope: str):
     """Scoped autofill: return plaintext password candidates for one vault scope.
 
     Broad endpoints (``/api/info``) stay scrubbed. This route is authenticated and
@@ -284,27 +327,12 @@ async def api_credential_candidates(scope: str):
 
 
 @app.get("/api/pasarguard/status")
-async def api_pasarguard_status():
+def api_pasarguard_status():
     return get_panel_access_info()
 
 
-@app.get("/api/convert-check")
-async def api_convert_check(source_db: str, target_db: str):
-    ok = can_convert_databases(source_db, target_db)
-    return {
-        "ok": ok,
-        "source_db": source_db,
-        "target_db": target_db,
-        "reason": None if ok else (
-            "Cannot convert non-SQLite databases to SQLite. Install PasarGuard with the target engine, then restore."
-            if target_db == "sqlite" and source_db != "sqlite"
-            else "Unsupported conversion"
-        ),
-    }
-
-
 @app.get("/api/pasarguard/restore/analyze/{upload_id}")
-async def api_pasarguard_restore_analyze(upload_id: str):
+def api_pasarguard_restore_analyze(upload_id: str):
     try:
         return analyze_pasarguard_backup(upload_id=upload_id)
     except FileNotFoundError as e:
@@ -314,7 +342,7 @@ async def api_pasarguard_restore_analyze(upload_id: str):
 
 
 @app.get("/api/pasarguard/cleanup/analyze/{upload_id}")
-async def api_backup_cleanup_analyze(upload_id: str):
+def api_backup_cleanup_analyze(upload_id: str):
     """What a cleanup would remove from this backup. Never blocks the restore."""
     from app.services.backup_cleanup import analyze_cleanup, cleanup_enabled
     from app.services.upload import get_upload_path
@@ -383,6 +411,7 @@ def _log_window(job, since: int, limit: int) -> dict:
         "logs": job.logs[start:],
         "log_start": start,
         "log_total": total,
+        "elapsed": int(time.monotonic() - job.started),
     }
 
 
@@ -397,8 +426,44 @@ async def api_pasarguard_restore_status(job_id: str, since: int = -1):
         "progress": job.progress,
         "message": job.message,
         **_log_window(job, since, 2000),
-        "result": job.result,
+        "result": job.public_result(),
         "pending_choice": _public_choice(job),
+    }
+
+
+@app.get("/api/pasarguard/database")
+async def api_database_status():
+    from app.services.db_switch import switch_status
+
+    return await asyncio.to_thread(switch_status)
+
+
+@app.post("/api/pasarguard/database")
+async def api_database_switch(req: DatabaseSwitchRequest):
+    from app.services.db_switch import SwitchRefused, start_switch
+
+    if not req.confirmed:
+        raise HTTPException(400, "Confirm the change first")
+    try:
+        job = await start_switch(req.target_db, admin_gui=req.admin_gui)
+    except SwitchRefused as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except PanelJobAlreadyRunning as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"job_id": job.job_id, "status": job.status}
+
+
+@app.get("/api/pasarguard/database/{job_id}")
+async def api_database_job(job_id: str, since: int = -1):
+    from app.services.db_switch import get_switch_job
+
+    job = get_switch_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    return {
+        "job_id": job.job_id, "status": job.status, "progress": job.progress,
+        "message": job.message, **_log_window(job, since, 2000),
+        "result": job.public_result(), "pending_choice": None,
     }
 
 
@@ -434,12 +499,12 @@ async def api_panels():
 
 
 @app.get("/api/system-check")
-async def api_system_check():
+def api_system_check():
     return get_system_status()
 
 
 @app.get("/api/redirect-defaults")
-async def api_redirect_defaults():
+def api_redirect_defaults():
     """Defaults for 3x-ui / Hiddify redirect destination form."""
     from app.services.subscription_prefix import default_redirect_fields
 
@@ -447,7 +512,7 @@ async def api_redirect_defaults():
 
 
 @app.get("/api/prerequisites/{panel_id}")
-async def api_prerequisites(
+def api_prerequisites(
     panel_id: str,
     marzban_mode: str | None = None,
     upload_id: str | None = None,
@@ -461,7 +526,7 @@ async def api_prerequisites(
 
 
 @app.get("/api/upload/{upload_id}/analysis")
-async def api_upload_analysis(upload_id: str):
+def api_upload_analysis(upload_id: str):
     from app.services.upload import get_upload_analysis
     analysis = get_upload_analysis(upload_id)
     if not analysis:
@@ -486,7 +551,7 @@ async def api_upload_requirements(
 
 
 @app.get("/api/upload-bundle/{bundle_id}")
-async def api_upload_bundle(bundle_id: str):
+def api_upload_bundle(bundle_id: str):
     status = get_bundle_status(bundle_id)
     if status is None:
         raise HTTPException(404, "Bundle not found")
@@ -577,6 +642,46 @@ async def api_upload(
             tmp_dir.rmdir()
         except Exception:
             pass
+
+
+@app.post("/api/upload/{upload_id}/unlock")
+async def api_upload_unlock(upload_id: str, req: UnlockRequest):
+    from app.services.backup_crypt import WrongPassword
+    from app.services.upload import unlock_upload
+
+    try:
+        result = await run_in_threadpool(unlock_upload, upload_id, req.password)
+    except WrongPassword:
+        raise HTTPException(400, "wrong_password") from None
+    except FileNotFoundError:
+        raise HTTPException(404, "Upload not found") from None
+    if result.get("error"):
+        raise HTTPException(400, result["error"])
+    return result
+
+
+@app.get("/api/local-backups")
+def api_local_backups():
+    """Backups the backup panel made on this server."""
+    from app.services.backup_engine import list_backup_files, server_backup_dirs
+
+    return {"items": [
+        {"id": b["id"], "filename": b["filename"], "size_bytes": b["size_bytes"], "mtime": b["mtime"],
+         "db_type": b["manifest"].get("db_type"), "users": (b["manifest"].get("counts") or {}).get("users"),
+         "tested": (b["manifest"].get("restore_test") or {}).get("ok")}
+        for b in list_backup_files(server_backup_dirs())[:10]
+    ]}
+
+
+@app.post("/api/local-backups/{backup_id}/use")
+def api_use_local_backup(backup_id: str):
+    from app.services.backup_engine import resolve_backup_path, server_backup_dirs
+    from app.services.upload import use_local_backup
+
+    path = resolve_backup_path(backup_id, server_backup_dirs())
+    if not path:
+        raise HTTPException(404, "backup_not_found")
+    return use_local_backup(path)
 
 
 @app.post("/api/upload-parts")
@@ -682,23 +787,23 @@ def _resolve_upload_params(params: dict) -> dict:
     return params
 
 
+def _migration_params(req: MigrationRequest) -> dict:
+    """The request plus everything this server can find out by itself."""
+    from app.services.secret_vault import apply_vault_passwords
+
+    params = apply_vault_passwords(_resolve_upload_params(req.model_dump()))
+    return fill_known_connections(params)
+
+
 @app.post("/api/validate-migration")
 async def api_validate_migration(req: MigrationRequest):
-    from app.services.secret_vault import apply_vault_passwords
-    params = req.model_dump()
-    params = _resolve_upload_params(params)
-    params = apply_vault_passwords(params)
-    return validate_migration(params)
+    return await run_in_threadpool(lambda: validate_migration(_migration_params(req)))
 
 
 @app.post("/api/migrate")
 async def api_migrate(req: MigrationRequest):
-    from app.services.secret_vault import apply_vault_passwords
-    params = req.model_dump()
-    params = _resolve_upload_params(params)
-    params = apply_vault_passwords(params)
-
-    validation = validate_migration(params)
+    params = await run_in_threadpool(_migration_params, req)
+    validation = await run_in_threadpool(validate_migration, params)
     if not validation["ok"]:
         raise HTTPException(400, {"errors": validation["errors"]})
 
@@ -732,7 +837,7 @@ async def api_migrate_status(job_id: str, since: int = -1):
         "progress": job.progress,
         "message": job.message,
         **_log_window(job, since, 2000),
-        "result": job.result,
+        "result": job.public_result(),
         "pending_choice": _public_choice(job),
     }
 
@@ -754,47 +859,6 @@ async def api_migrate_choice(job_id: str, body: dict):
     if not job.answer_choice(key, value):
         raise HTTPException(409, "No matching question is pending")
     return {"ok": True}
-
-
-@app.websocket("/ws/migrate/{job_id}")
-async def ws_migrate(websocket: WebSocket, job_id: str):
-    if not token_matches(
-        websocket.cookies.get(COOKIE_NAME) or websocket.query_params.get("token")
-    ):
-        await websocket.close(code=4401)
-        return
-    await websocket.accept()
-    job = get_job(job_id)
-    if not job:
-        await websocket.close(code=4004)
-        return
-
-    import asyncio
-
-    sent = 0
-    try:
-        while True:
-            while sent < len(job.logs):
-                await websocket.send_json({"type": "log", "message": job.logs[sent]})
-                sent += 1
-            await websocket.send_json({
-                "type": "status",
-                "status": job.status,
-                "progress": job.progress,
-                "message": job.message,
-                "result": job.result,
-                "pending_choice": _public_choice(job),
-            })
-            if job.status in ("success", "error"):
-                await websocket.send_json({
-                    "type": "done",
-                    "status": job.status,
-                    "result": job.result,
-                })
-                break
-            await asyncio.sleep(1)
-    except WebSocketDisconnect:
-        pass
 
 
 @app.post("/api/stream/listen")
@@ -835,6 +899,17 @@ async def api_stream_status(token: str):
     }
 
 
+@app.get("/api/stream/receive/{token}")
+async def api_stream_resume_point(token: str):
+    """After a cut connection the source asks here where to go on."""
+    from app.services.backup_stream import resume_offset
+
+    try:
+        return resume_offset(token)
+    except FileNotFoundError:
+        raise HTTPException(404, "listener_not_found")
+
+
 @app.put("/api/stream/receive/{token}")
 @app.post("/api/stream/receive/{token}")
 async def api_stream_receive(token: str, request: Request):
@@ -844,6 +919,7 @@ async def api_stream_receive(token: str, request: Request):
     filename = request.headers.get("X-Backup-Filename")
     sha = request.headers.get("X-Backup-Sha256")
     size_raw = request.headers.get("X-Backup-Size")
+    offset = request.headers.get("X-Backup-Offset") or ""
     expected_size = int(size_raw) if size_raw and size_raw.isdigit() else None
     try:
         result = await receive_stream(
@@ -852,6 +928,7 @@ async def api_stream_receive(token: str, request: Request):
             filename=filename,
             expected_sha256=sha,
             expected_size=expected_size,
+            offset=int(offset) if offset.isdigit() else 0,
         )
         return result
     except FileNotFoundError:

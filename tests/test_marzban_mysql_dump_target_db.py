@@ -7,7 +7,7 @@ only core config arrived — no users/hosts. The dump's ``CREATE DATABASE``/
 
 from __future__ import annotations
 
-import asyncio
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -18,7 +18,6 @@ sys.path.insert(0, str(ROOT))
 
 from app.services.env_migration import (  # noqa: E402
     pick_marzban_db_from_mysql_dump,
-    rewrite_marzban_mysql_dump_for_target_db,
 )
 from app.services.migrators.base import MigrationJob  # noqa: E402
 from app.services.migrators.marzban import MarzbanMigrator  # noqa: E402
@@ -54,51 +53,6 @@ CREATE TABLE `sys_config` (`variable` varchar(128));
 """
 
 
-def _exec_lines(text: str) -> list[str]:
-    return [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("--")]
-
-
-def test_strips_db_switch_statements(tmp_path):
-    src = tmp_path / "marzban.sql"
-    dest = tmp_path / "fixed_import.sql"
-    src.write_text(MARZBAN_DUMP, encoding="utf-8")
-    stats = rewrite_marzban_mysql_dump_for_target_db(src, dest)
-    out = dest.read_text(encoding="utf-8")
-    for ln in _exec_lines(out):
-        up = ln.upper()
-        assert not up.lstrip().startswith("USE "), ln
-        assert "CREATE DATABASE" not in up, ln
-        assert "DROP DATABASE" not in up, ln
-        assert "GTID_PURGED" not in up, ln
-    assert "INSERT INTO `users` VALUES (1,'a'),(2,'b'),(3,'c');" in out
-    assert stats["db_statements_stripped"] == 3
-    assert stats["kept_db"] == "marzban"
-
-
-def test_multi_db_dump_keeps_only_marzban_section(tmp_path):
-    src = tmp_path / "all.sql"
-    dest = tmp_path / "fixed_import.sql"
-    src.write_text(ALL_DBS_DUMP, encoding="utf-8")
-    keep, seen = pick_marzban_db_from_mysql_dump(src)
-    assert keep == "marzban_db"
-    assert seen == ["mysql", "marzban_db", "sys"]
-    stats = rewrite_marzban_mysql_dump_for_target_db(src, dest)
-    out = dest.read_text(encoding="utf-8")
-    assert "INSERT INTO `users` VALUES (1),(2);" in out
-    assert "`user`" not in out
-    assert "sys_config" not in out
-    assert stats["skipped_lines"] >= 3
-
-
-def test_plain_dump_without_use_is_kept_whole(tmp_path):
-    src = tmp_path / "marzban.sql"
-    dest = tmp_path / "out.sql"
-    src.write_text("CREATE TABLE `users` (`id` int);\nINSERT INTO `users` VALUES (1);\n")
-    stats = rewrite_marzban_mysql_dump_for_target_db(src, dest)
-    assert stats["kept_db"] is None
-    assert "INSERT INTO `users` VALUES (1);" in dest.read_text()
-
-
 def test_pick_marzban_sql_prefers_file_with_users(tmp_path):
     (tmp_path / "a_mysql.sql").write_text(
         "CREATE TABLE `user` (`Host` char(255));\nINSERT INTO `user` VALUES ('x');\n"
@@ -121,127 +75,6 @@ def test_post_boot_refuses_core_only_result():
         )
 
 
-def test_verify_import_counts_raises_on_zero_users(monkeypatch):
-    m = MarzbanMigrator(MigrationJob(job_id="verify"), {"target_db": "mysql"})
-
-    class _Proc:
-        returncode = 0
-
-        async def communicate(self):
-            return b"0\t1\n", None
-
-    async def fake_exec(*_a, **_k):
-        return _Proc()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    with pytest.raises(RuntimeError, match="0 landed"):
-        asyncio.run(m._verify_mysql_import_counts(
-            "mysql", "mysql", "root", "pw", "127.0.0.1", "pasarguard", {"users": 5},
-        ))
-
-    class _Ok(_Proc):
-        async def communicate(self):
-            return b"5\t1\n", None
-
-    async def ok_exec(*_a, **_k):
-        return _Ok()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", ok_exec)
-    asyncio.run(m._verify_mysql_import_counts(
-        "mysql", "mysql", "root", "pw", "127.0.0.1", "pasarguard", {"users": 5},
-    ))
-
-
-def test_usernames_and_hosts_containing_marzban_are_preserved():
-    """PasarGuard still resolves legacy Marzban sub links by exact username."""
-    from app.services.env_migration import fix_mysql_dump_for_pasarguard
-
-    sql = (
-        "USE `marzban`;\n"
-        "INSERT INTO `users` VALUES (1,'marzban_ali'),(2,'Marzban.vip');\n"
-        "INSERT INTO `admins` VALUES (1,'marzban');\n"
-        "INSERT INTO `hosts` VALUES (1,'marzban.example.com','/var/lib/marzban/certs/a.pem');\n"
-    )
-    out = fix_mysql_dump_for_pasarguard(sql)
-    assert "USE `pasarguard`;" in out
-    assert "'marzban_ali'" in out and "'Marzban.vip'" in out
-    assert "(1,'marzban')" in out
-    assert "'marzban.example.com'" in out
-    assert "/var/lib/pasarguard/certs/a.pem" in out
-
-
-def test_relocates_users_from_side_schema(monkeypatch):
-    """0 users in target but rows found in a side schema → auto RENAME TABLE."""
-    from app.services.migrators.marzban import MarzbanMigrator as M
-
-    m = M(MigrationJob(job_id="reloc"), {"target_db": "mysql"})
-    executed: list[str] = []
-    state = {"moved": False}
-
-    async def fake_exec(self, svc, client, user, pwd, host, db, sql):
-        executed.append(sql)
-        if sql.startswith("SELECT (SELECT COUNT(*) FROM users)"):
-            return 0, "0\t0\n"
-        if "table_name='users'" in sql:
-            return 0, "pasarguard\nmarzban\n"
-        if sql.startswith("SELECT COUNT(*) FROM `marzban`"):
-            return 0, "7\n"
-        if "table_type='BASE TABLE'" in sql:
-            return 0, "marzban\tusers\nmarzban\tadmins\npasarguard\tusers\n"
-        if sql.startswith("SET FOREIGN_KEY_CHECKS=0;"):
-            state["moved"] = True
-            return 0, ""
-        if sql == "SELECT COUNT(*) FROM users;":
-            return 0, ("7\n" if state["moved"] else "0\n")
-        return 1, "unexpected"
-
-    monkeypatch.setattr(M, "_mysql_exec", fake_exec)
-
-    async def first_query(*_a, **_k):
-        class P:
-            returncode = 0
-
-            async def communicate(self):
-                return b"0\t0\n", None
-
-        return P()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", first_query)
-    asyncio.run(m._verify_mysql_import_counts(
-        "mysql", "mysql", "root", "pw", "127.0.0.1", "pasarguard", {"users": 7},
-    ))
-    rename = [q for q in executed if "RENAME TABLE" in q][0]
-    assert "`marzban`.`users` TO `pasarguard`.`users`" in rename
-    assert "DROP TABLE IF EXISTS `pasarguard`.`users`" in rename
-
-
-def test_same_family_retries_once_on_landing_error(monkeypatch):
-    from app.services.migrators import marzban as mz
-
-    m = mz.MarzbanMigrator(MigrationJob(job_id="retry"), {"target_db": "mysql"})
-    calls = {"n": 0, "stop": 0}
-
-    async def flaky(*_a, **_k):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise mz.MarzbanDataLandingError("0 users landed")
-
-    async def noop(*_a, **_k):
-        return None
-
-    async def stop():
-        calls["stop"] += 1
-
-    monkeypatch.setattr(m, "_same_family_import_and_boot", flaky)
-    monkeypatch.setattr(m, "_update_env_paths", noop)
-    monkeypatch.setattr(m, "_ensure_target_database_stack", noop)
-    monkeypatch.setattr(m, "_stop_panel", stop)
-    asyncio.run(m._migrate_mysql_like_restore(
-        Path("/x.sql"), "mysql", "mysql", None, "",
-    ))
-    assert calls == {"n": 2, "stop": 1}
-
-
 def _mk_sqlite(path, users):
     import sqlite3
 
@@ -250,6 +83,19 @@ def _mk_sqlite(path, users):
     c.executemany("INSERT INTO users (username) VALUES (?)", [(f"u{i}",) for i in range(users)])
     c.commit()
     c.close()
+
+
+def test_other_databases_in_the_dump_stay_out_of_staging(tmp_path):
+    from app.services.native_migration.sql_staging import write_mysql_dump_for_staging
+
+    dump = tmp_path / "all.sql"
+    dump.write_text(
+        "CREATE DATABASE `shop`;\nUSE `shop`;\nCREATE TABLE `orders` (`id` int);\nINSERT INTO `orders` VALUES (1);\n"
+        "CREATE DATABASE `marzban`;\nUSE `marzban`;\nCREATE TABLE `users` (`id` int);\n"
+        "INSERT INTO `users` VALUES (1,'marzban_ali');\nCREATE TABLE `admins` (`id` int);\n"
+    )
+    text = write_mysql_dump_for_staging(dump, "pgmig_x")[0].read_text()
+    assert "marzban_ali" in text and "orders" not in text and "USE" not in text
 
 
 def test_auto_pick_prefers_sql_over_stale_sqlite(tmp_path):
@@ -285,3 +131,43 @@ def test_sqlite_path_refuses_core_only_when_source_had_users():
             tables_present={"users", "admins", "inbounds", "core_configs"},
             engine="sqlite",
         )
+
+
+def _ready_db(path, flows, hosts=1):
+    import json
+
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            "CREATE TABLE users (id INTEGER, proxy_settings TEXT); CREATE TABLE inbounds (id INTEGER, tag TEXT);"
+            "CREATE TABLE hosts (inbound_tag TEXT); CREATE TABLE users_groups_association (user_id INT, groups_id INT);"
+            "CREATE TABLE inbounds_groups_association (inbound_id INT, group_id INT);"
+            "INSERT INTO inbounds VALUES (1,'R'); INSERT INTO inbounds_groups_association VALUES (1,1);")
+        for n, flow in enumerate(flows):
+            db.execute("INSERT INTO users VALUES (?,?)", (n, json.dumps({"vless": {"flow": flow}})))
+            db.execute("INSERT INTO users_groups_association VALUES (?,1)", (n,))
+        db.executemany("INSERT INTO hosts VALUES (?)", [("R",)] * hosts)
+
+
+@pytest.mark.parametrize("flows, expected, changed", [
+    (["", "", "xtls-rprx-vision"], None, 1), (["xtls-rprx-vision"] * 2 + [""], "xtls-rprx-vision", 1), (["", ""], None, 0),
+])
+def test_flow_most_users_have_wins(tmp_path, flows, expected, changed):
+    path = tmp_path / "r.sqlite3"
+    _ready_db(path, flows)
+    m = MarzbanMigrator(MigrationJob())
+    config = {"inbounds": [{"tag": "R", "protocol": "vless", "settings": {},
+                            "streamSettings": {"network": "tcp", "security": "reality"}}]}
+    with sqlite3.connect(path) as db:
+        m._choose_vision(db, config)
+    assert config["inbounds"][0]["settings"].get("flow") == expected and m._flow_changed == changed
+
+
+def test_lost_hosts_stop_the_migration(tmp_path):
+    from app.services.migrators.marzban import MarzbanDataLandingError
+
+    path = tmp_path / "r.sqlite3"
+    _ready_db(path, [""], hosts=0)
+    m = MarzbanMigrator(MigrationJob())
+    m._source_hosts = 5
+    with pytest.raises(MarzbanDataLandingError):
+        m._assert_hosts_survived(path)

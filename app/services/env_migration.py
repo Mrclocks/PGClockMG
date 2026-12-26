@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from app.config import PASARGUARD_DATA, PASARGUARD_ENV
 
@@ -676,7 +676,10 @@ def get_pasarguard_admin_connection(
             or "3306"
         )
     elif target_db in ("postgresql", "timescaledb"):
-        conn["user"] = read_env_var(text or "", "POSTGRES_USER") or "postgres"
+        # PasarGuard's compose gives DB_USER to the image as POSTGRES_USER: the superuser.
+        conn["user"] = (
+            read_env_var(text or "", "POSTGRES_USER") or read_env_var(text or "", "DB_USER") or "postgres"
+        )
         conn["password"] = (
             password_override
             or read_env_var(text or "", "POSTGRES_PASSWORD")
@@ -921,16 +924,6 @@ def _unset_env_var(text: str, key: str) -> str:
     return re.sub(pattern, "", text)
 
 
-def _compose_has_pgadmin() -> bool:
-    from app.config import PASARGUARD_DIR
-
-    compose = PASARGUARD_DIR / "docker-compose.yml"
-    if not compose.exists():
-        return False
-    body = compose.read_text(encoding="utf-8", errors="ignore")
-    return bool(re.search(r"^\s*pgadmin\s*:", body, re.MULTILINE))
-
-
 def _resolve_ssl_cert_path(path_str: str | None) -> Path | None:
     """Map container SSL paths to host paths under PasarGuard install."""
     from app.config import PASARGUARD_DIR
@@ -958,12 +951,12 @@ def _resolve_ssl_cert_path(path_str: str | None) -> Path | None:
         candidate = base / path_str.lstrip("/")
         if candidate.is_file():
             return candidate
-        # basename search under certs/
-        name = Path(normalized).name
-        if name:
-            hit = next((PASARGUARD_DATA / "certs").rglob(name), None) if (PASARGUARD_DATA / "certs").exists() else None
-            if hit and hit.is_file():
-                return hit
+    # Same name below certs/: only when it is the one, or lies in a folder of the same domain.
+    name = Path(normalized).name
+    hits = sorted(h for h in (PASARGUARD_DATA / "certs").rglob(name) if h.is_file()) if name else []
+    same_folder = [h for h in hits if h.parent.name == Path(normalized).parent.name]
+    if len(same_folder or hits) == 1:
+        return (same_folder or hits)[0]
     return p if p.is_absolute() else PASARGUARD_DIR / path_str
 
 
@@ -984,101 +977,54 @@ def ssl_cert_files_exist(cert: str | None, key: str | None) -> bool:
     return bool(cp and kp and cp.is_file() and kp.is_file())
 
 
-def _find_ssl_pair_under_certs() -> tuple[Path, Path] | None:
-    """Locate fullchain+privkey (or common aliases) under restored certs/."""
-    root = PASARGUARD_DATA / "certs"
-    if not root.is_dir():
-        return None
+def _find_ssl_pair_under_certs(cert: str = "", key: str = "", host: str = "") -> tuple[Path, Path] | None:
+    """A certificate and the key that belongs to it, from the panel's certs folder.
 
-    def pick(names: tuple[str, ...]) -> Path | None:
-        for name in names:
-            hits = sorted(root.rglob(name))
-            for h in hits:
-                if h.is_file() and h.stat().st_size > 0:
-                    return h
-        return None
+    The named files come first (wherever they are now), then the pair issued for the
+    host, then the one that is valid longest.
+    """
+    from app.services import certificates
 
-    cert = pick(("fullchain.pem", "fullchain.crt", "cert.pem", "certificate.pem", "cert.crt"))
-    key = pick(("privkey.pem", "privkey.key", "private.key", "key.pem", "private.pem"))
-    if cert and key:
-        return cert, key
-    # Domain-folder layout: certs/<domain>/fullchain.pem
-    for domain_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        c = None
-        for name in ("fullchain.pem", "cert.pem"):
-            p = domain_dir / name
-            if p.is_file() and p.stat().st_size > 0:
-                c = p
-                break
-        k = None
-        for name in ("privkey.pem", "key.pem", "privkey.key"):
-            p = domain_dir / name
-            if p.is_file() and p.stat().st_size > 0:
-                k = p
-                break
-        if c and k:
-            return c, k
-    return None
+    roots = [PASARGUARD_DATA / "certs"]
+    for c in certificates.locate(cert, roots):
+        for k in certificates.locate(key, roots):
+            if certificates.pair_ok(c, k):
+                return c, k
+    folder = Path((cert or "").replace("\\", "/")).parent.name
+    for name in (host, folder):
+        pair = certificates.find_pair(name.lower(), roots) if "." in name else None
+        if pair:
+            return pair
+    # A self-signed one belongs to some inbound; browsers would reject the panel with it.
+    pairs = [p for p in certificates.iter_pairs(roots) if not certificates.cert_info(p[0])["self_signed"]]
+    return max(pairs, key=lambda p: certificates.cert_info(p[0])["expires"], default=None)
 
 
 def align_ssl_env_to_disk(text: str) -> str:
-    """
-    Keep backup SSL paths when files exist; otherwise remap to restored certs/.
-    Only strip SSL vars when no cert files can be found (never rewrite ports).
-    """
-    cert = read_env_var(text, "UVICORN_SSL_CERTFILE")
-    key = read_env_var(text, "UVICORN_SSL_KEYFILE")
+    """Point the SSL settings at a certificate and key that exist and belong together.
 
-    if ssl_cert_files_exist(cert, key):
-        # Normalize to container paths under /var/lib/pasarguard when possible
-        cp = _resolve_ssl_cert_path(cert)
-        kp = _resolve_ssl_cert_path(key)
-        if cp and kp:
-            c_cont = host_path_to_container_data(cp) or cert
-            k_cont = host_path_to_container_data(kp) or key
-            text = _set_env_var_simple(text, "UVICORN_SSL_CERTFILE", c_cont)
-            text = _set_env_var_simple(text, "UVICORN_SSL_KEYFILE", k_cont)
-            if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
-                text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
+    Without any such pair the SSL settings are removed: the panel does not start with
+    a broken one. Ports are never changed.
+    """
+    from app.services import certificates
+
+    cert = read_env_var(text, "UVICORN_SSL_CERTFILE") or ""
+    key = read_env_var(text, "UVICORN_SSL_KEYFILE") or ""
+    pair = (_resolve_ssl_cert_path(cert), _resolve_ssl_cert_path(key))
+    if not (all(pair) and certificates.pair_ok(*pair)):
+        prefix = read_env_var(text, "XRAY_SUBSCRIPTION_URL_PREFIX") or ""
+        pair = _find_ssl_pair_under_certs(cert, key, urlparse(prefix).hostname or "")
+    if not pair:
+        for name in ("UVICORN_SSL_CERTFILE", "UVICORN_SSL_KEYFILE", "UVICORN_SSL_CA_TYPE"):
+            text = _unset_env_var(text, name)
         return text
-
-    # Remap using basenames from env under certs/
-    if cert or key:
-        for raw, env_key in ((cert, "UVICORN_SSL_CERTFILE"), (key, "UVICORN_SSL_KEYFILE")):
-            if not raw:
-                continue
-            name = Path(raw.replace("\\", "/")).name
-            if not name:
-                continue
-            certs = PASARGUARD_DATA / "certs"
-            if certs.is_dir():
-                hit = next((p for p in certs.rglob(name) if p.is_file() and p.stat().st_size > 0), None)
-                if hit:
-                    cont = host_path_to_container_data(hit)
-                    if cont:
-                        text = _set_env_var_simple(text, env_key, cont)
-        if ssl_cert_files_exist(
-            read_env_var(text, "UVICORN_SSL_CERTFILE"),
-            read_env_var(text, "UVICORN_SSL_KEYFILE"),
-        ):
-            if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
-                text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
-            return text
-
-    pair = _find_ssl_pair_under_certs()
-    if pair:
-        c_cont = host_path_to_container_data(pair[0])
-        k_cont = host_path_to_container_data(pair[1])
-        if c_cont and k_cont:
-            text = _set_env_var_simple(text, "UVICORN_SSL_CERTFILE", c_cont)
-            text = _set_env_var_simple(text, "UVICORN_SSL_KEYFILE", k_cont)
-            if not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
-                text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
-            return text
-
-    # No usable certs — strip SSL only (keep ports/telegram/etc.)
-    for key_name in ("UVICORN_SSL_CERTFILE", "UVICORN_SSL_KEYFILE", "UVICORN_SSL_CA_TYPE"):
-        text = _unset_env_var(text, key_name)
+    for name, path, old in (("UVICORN_SSL_CERTFILE", pair[0], cert), ("UVICORN_SSL_KEYFILE", pair[1], key)):
+        text = _set_env_var_simple(text, name, host_path_to_container_data(path) or old or str(path))
+    # The panel refuses to start with a self-signed certificate that is declared public.
+    if certificates.cert_info(pair[0])["self_signed"]:
+        text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "private")
+    elif not read_env_var(text, "UVICORN_SSL_CA_TYPE"):
+        text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", "public")
     return text
 
 
@@ -1394,16 +1340,6 @@ def fix_mysql_dump_line_for_pasarguard(line: str) -> str:
 _MARZBAN_PATH_RE = re.compile(r"(/var/lib/|/opt/)marzban(?=[/'\"\\\s,;)]|$)")
 
 
-def fix_mysql_dump_for_pasarguard(sql_text: str) -> str:
-    """Rewrite Marzban MySQL dump text for PasarGuard (line-oriented)."""
-    if not sql_text:
-        return sql_text
-    return "".join(
-        fix_mysql_dump_line_for_pasarguard(line)
-        for line in sql_text.splitlines(keepends=True)
-    )
-
-
 def rewrite_mysql_dump_file_for_import(src: Path, dest: Path) -> int:
     """Stream-sanitize mysqldump GTID/SQL_LOG_BIN preamble for safe import.
 
@@ -1541,67 +1477,6 @@ def pick_marzban_db_from_mysql_dump(src: Path) -> tuple[str | None, list[str]]:
     return best, seen
 
 
-def rewrite_marzban_mysql_dump_for_target_db(src: Path, dest: Path) -> dict:
-    """Rewrite a Marzban mysqldump so *all* rows land in the client-selected DB.
-
-    The import client already connects to the PasarGuard target database. A
-    dump made with ``mysqldump --databases marzban`` (the Marzban default) carries
-    ``CREATE DATABASE``/``USE`` lines that switch the session to another schema;
-    if that name differs from the PasarGuard database, users/hosts/admins land
-    in a side database while the panel boots on an empty one and only re-seeds
-    core config from ``xray_config.json`` — a "successful" migration with no users.
-
-    Strips database create/drop/switch statements, keeps only the Marzban DB
-    section of multi-database dumps, then applies the usual GTID sanitize +
-    marzban→pasarguard rename. Returns stats for logging.
-    """
-    src = Path(src)
-    dest = Path(dest)
-    if not src.exists():
-        raise RuntimeError(f"MySQL dump not found: {src}")
-    keep_db, all_dbs = pick_marzban_db_from_mysql_dump(src)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    stats = {
-        "changed": 0,
-        "db_statements_stripped": 0,
-        "skipped_lines": 0,
-        "kept_db": keep_db,
-        "databases": all_dbs,
-    }
-    tmp = dest if dest.resolve() != src.resolve() else dest.with_suffix(dest.suffix + ".rewriting")
-    current: str | None = None
-    try:
-        with src.open("r", encoding="utf-8", errors="ignore") as fin, tmp.open(
-            "w", encoding="utf-8", newline=""
-        ) as fout:
-            for line in fin:
-                head = line[:512]
-                db = _dump_use_db(head)
-                if db is not None:
-                    current = db
-                    stats["db_statements_stripped"] += 1
-                    continue
-                if _DUMP_CREATE_DB_RE.match(head) or _DUMP_DROP_DB_RE.match(head):
-                    stats["db_statements_stripped"] += 1
-                    continue
-                if keep_db is not None and current is not None and current != keep_db:
-                    stats["skipped_lines"] += 1
-                    continue
-                new_line = fix_mysql_dump_line_for_pasarguard(line)
-                if new_line != line:
-                    stats["changed"] += 1
-                fout.write(new_line)
-        if tmp != dest:
-            tmp.replace(dest)
-    finally:
-        if tmp != dest and tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-    return stats
-
-
 MIGRATE_ENV_KEYS = {
     "XRAY_SUBSCRIPTION_TEMPLATE",
     "V2RAY_SUBSCRIPTION_TEMPLATE",
@@ -1675,4 +1550,3 @@ def merge_marzban_env_into_pasarguard(
             result.append(f"{key} = {val}")
 
     return "\n".join(result) + "\n"
-

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
-import tempfile
 from pathlib import Path
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA
@@ -304,6 +303,30 @@ def _compose_text() -> str:
     return "\n".join(parts)
 
 
+def compose_text_has_service(text: str, name: str) -> bool:
+    """Is ``name`` a service, not a network, volume or setting of the same name?
+
+    ``text`` may be several compose files joined together.
+    """
+    if not re.search(r"^services\s*:", text, re.MULTILINE):
+        return bool(re.search(rf"^\s*{re.escape(name)}\s*:", text, re.MULTILINE))
+    inside, indent = False, None
+    for line in text.splitlines():
+        body = line.strip()
+        if not body or body.startswith("#"):
+            continue
+        depth = len(line) - len(line.lstrip())
+        if depth == 0:
+            inside, indent = bool(re.match(r"services\s*:", body)), None
+            continue
+        if not inside:
+            continue
+        indent = depth if indent is None else indent
+        if depth == indent and re.match(rf"""["']?{re.escape(name)}["']?\s*:""", body):
+            return True
+    return False
+
+
 def _multi_overlay_services(text: str) -> bool:
     return bool(
         re.search(
@@ -406,12 +429,6 @@ def _is_node_control_noise_line(line: str) -> bool:
 def _is_panel_ops_noise_line(line: str) -> bool:
     """Operational spam that must not fail restore health (Telegram / node session)."""
     return _is_telegram_noise_line(line) or _is_node_control_noise_line(line)
-
-
-def _strip_telegram_noise(output: str) -> str:
-    return "\n".join(
-        ln for ln in (output or "").splitlines() if not _is_panel_ops_noise_line(ln)
-    )
 
 
 def _logs_dominated_by_telegram_noise(output: str) -> bool:
@@ -1193,7 +1210,11 @@ _ALEMBIC_BOOTSTRAP_WINDOW = 180.0
 
 def _alembic_hard_fail(output: str) -> bool:
     text = output or ""
-    return any(h in text for h in _ALEMBIC_HARD_FAIL_MARKERS)
+    if any(h in text for h in _ALEMBIC_HARD_FAIL_MARKERS):
+        return True
+    # Docker restarts a crashed panel, so "Context impl" keeps coming back: a settings
+    # error after it (a refused certificate, say) is a crash, not a running upgrade.
+    return "Traceback (most recent call last)" in text and is_panel_config_boot_failure(text)
 
 
 def _alembic_still_running(output: str) -> bool:
@@ -1399,6 +1420,26 @@ def _alembic_wait_active(
     return False
 
 
+async def _panel_answers_cleanly(migrator, boot_since: str) -> bool:
+    """/health answers twice and the log of this boot shows no failure.
+
+    The panel image upgrades the schema before it opens the port, so an answer also
+    means that alembic is done.
+    """
+    from app.services.rollback_point import panel_http_healthy
+
+    if not await asyncio.to_thread(panel_http_healthy):
+        return False
+    await asyncio.sleep(2)
+    if not await asyncio.to_thread(panel_http_healthy):
+        return False
+    logs = await fetch_pasarguard_logs(migrator, tail=200, timeout=25, since=boot_since)
+    if _check_logs_for_failure(logs):
+        return False
+    migrator.job.log("PasarGuard healthy — /health answers and the log is clean")
+    return True
+
+
 async def verify_pasarguard_healthy(migrator, max_wait: int = 180) -> None:
     """Fail unless PasarGuard logs show a clean startup (no migration errors).
 
@@ -1443,7 +1484,10 @@ async def verify_pasarguard_healthy(migrator, max_wait: int = 180) -> None:
         f"Verifying PasarGuard started without errors "
         f"(budget {soft_budget}s, alembic cap {absolute_cap}s)..."
     )
-    await asyncio.sleep(8)
+    for _ in range(8):
+        if await _panel_answers_cleanly(migrator, boot_since):
+            return
+        await asyncio.sleep(1)
 
     stable_ready = 0
     marker_no_port_streak = 0
@@ -1536,6 +1580,8 @@ async def verify_pasarguard_healthy(migrator, max_wait: int = 180) -> None:
         out = await fetch_pasarguard_logs(
             migrator, tail=log_tail, timeout=log_timeout, since=boot_since,
         )
+        if await _panel_answers_cleanly(migrator, boot_since):
+            return
         # Only surface real failures into the job log (not 200× docker log spam).
         _log_failures_from_output(migrator, out)
 
@@ -2067,16 +2113,6 @@ def read_sqlite_alembic_version(sqlite_path: str | Path) -> str | None:
         return None
 
 
-def read_source_alembic_version(
-    source_db: str,
-    source_path: str | Path | None,
-    password: str | None = None,
-) -> str | None:
-    if source_db == "sqlite" and source_path:
-        return read_sqlite_alembic_version(source_path)
-    return None
-
-
 async def docker_compose_up(migrator, services: list[str] | None = None) -> bool:
     cwd = str(PASARGUARD_DIR)
     cmd = ["docker", "compose", *compose_file_prefix(), "up", "-d"]
@@ -2086,66 +2122,18 @@ async def docker_compose_up(migrator, services: list[str] | None = None) -> bool
     return ok
 
 
-async def wait_pasarguard_ready(migrator, max_wait: int = 90, strict: bool = False) -> bool:
-    from app.services.multiworker_stack import detect_multiworker_stack
-
-    cwd = str(PASARGUARD_DIR)
-    stack = detect_multiworker_stack()
-    migrator.job.log("Waiting for PasarGuard to become ready...")
-
-    for attempt in range(max(1, max_wait // 3)):
-        out = await fetch_pasarguard_logs(migrator, tail=100)
-        hit = _check_logs_for_failure(out)
-        if hit:
-            if strict:
-                raise RuntimeError(
-                    "PasarGuard startup error:\n" + _extract_failure_snippet(out)
-                )
-            migrator.job.log(f"Detected PasarGuard log error: {hit}")
-
-        if _logs_show_panel_startup(out, stack):
-            migrator.job.log("PasarGuard ready")
-            return True
-
-        ok_run, running = await migrator._run_cmd(
-            [
-                "docker", "compose", *compose_file_prefix(),
-                "ps", "--status", "running", "-q", panel_compose_service(),
-            ],
-            cwd=cwd,
-            timeout=15,
-        )
-        if ok_run and running.strip() and attempt >= 4:
-            migrator.job.log("PasarGuard container running — waiting for application startup...")
-            # Do not return True here — caller must use verify_pasarguard_healthy
-
-        await asyncio.sleep(3)
-
-    if strict:
-        out = await fetch_pasarguard_logs(migrator, tail=120)
-        raise RuntimeError(
-            "PasarGuard readiness timeout.\n" + _extract_failure_snippet(out)
-        )
-    migrator.job.log("PasarGuard readiness timeout — continuing")
-    return False
-
-
-async def _wait_db_service(migrator, target_db: str, service: str, attempts: int = 20) -> None:
+async def _wait_db_service(migrator, target_db: str, service: str, attempts: int = 60) -> None:
     cwd = str(PASARGUARD_DIR)
     conn = _target_conn(migrator)
-    user = conn.get("user") or ("postgres" if service in ("postgresql", "timescaledb") else "root")
+    user = conn.get("user") or "root"
     pwd = conn.get("password") or "password"
-    db = conn.get("database") or "pasarguard"
     host = conn.get("host") or "127.0.0.1"
 
     for _ in range(attempts):
         cmds: list[list[str]] = []
         if service in ("postgresql", "timescaledb"):
-            cmds = [[
-                "docker", "compose", "exec", "-T",
-                "-e", f"PGPASSWORD={pwd}",
-                service, "psql", "-U", user, "-d", db, "-c", "SELECT 1",
-            ]]
+            # Needs no login; over TCP it stays "no" while the image still initialises.
+            cmds = [["docker", "compose", "exec", "-T", service, "pg_isready", "-q", "-h", "127.0.0.1"]]
         elif service in ("mysql", "mariadb"):
             for admin_bin in mysql_admin_bins(target_db, service):
                 cmds.append([
@@ -2167,9 +2155,9 @@ async def _wait_db_service(migrator, target_db: str, service: str, attempts: int
                 ready = True
                 break
         if ready:
-            migrator.job.log(f"Database service {service} ready (db={db}, user={user})")
+            migrator.job.log(f"Database service {service} ready")
             return
-        await asyncio.sleep(3)
+        await asyncio.sleep(1)
 
     migrator.job.log(f"Warning: {service} readiness check timed out — continuing")
 
@@ -2255,7 +2243,7 @@ def resolve_pasarguard_service() -> str:
         except OSError:
             continue
         for name in PASARGUARD_SERVICE_CANDIDATES:
-            if re.search(rf"^\s*{re.escape(name)}\s*:", text, re.MULTILINE):
+            if compose_text_has_service(text, name):
                 per_file.append(name)
                 break
 
@@ -2874,19 +2862,6 @@ def sanitize_env_text_for_docker(text: str) -> str:
             value = value[1:-1]
         lines.append(f"{key}={value}")
     return "\n".join(lines) + ("\n" if lines else "")
-
-
-def write_docker_env_file(src: Path) -> Path:
-    """Write a temp env file safe for `docker run --env-file`."""
-    text = src.read_text(encoding="utf-8", errors="ignore")
-    fd, path = tempfile.mkstemp(prefix="pgmig-env-", suffix=".env")
-    try:
-        with open(fd, "w", encoding="utf-8") as fh:
-            fh.write(sanitize_env_text_for_docker(text))
-    except Exception:
-        Path(path).unlink(missing_ok=True)
-        raise
-    return Path(path)
 
 
 async def _run_pasarguard_alembic_once(
@@ -3767,6 +3742,9 @@ async def safe_start_pasarguard(migrator, *, health_max_wait: int | None = None)
             )
             await asyncio.sleep(3)
 
+    from app.services.core_certs import repair_core_certs
+
+    await repair_core_certs(migrator)
     migrator.job.log("Starting PasarGuard panel...")
     from app.services.multiworker_stack import start_panel_stack
 
@@ -3904,5 +3882,3 @@ async def set_target_alembic_version(
         migrator.job.log(f"Target alembic_version set to {version} (db={db}, user={user})")
         return True
     return False
-
-

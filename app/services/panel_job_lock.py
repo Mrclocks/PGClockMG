@@ -22,7 +22,7 @@ from app.config import (
 )
 from app.services.migrators.base import MigrationJob
 
-JobKind = Literal["migrate", "restore"]
+JobKind = Literal["migrate", "restore", "change_db"]
 
 PANEL_BUSY_FILE = BACKUP_HOME / ".panel_busy"
 INCOMPLETE_JOB_FILE = BACKUP_HOME / ".panel_job_incomplete"
@@ -65,12 +65,22 @@ def get_running_panel_job() -> RunningPanelJob | None:
     from app.services.orchestrator import get_running_migration_job
     from app.services.pg_restore import get_running_restore_job
 
+    from app.services.safe_run import get_running_recovery_job
+
+    recovery = get_running_recovery_job()
+    if recovery:
+        return RunningPanelJob(kind="restore", job=recovery)
     mig = get_running_migration_job()
     if mig:
         return RunningPanelJob(kind="migrate", job=mig)
     rest = get_running_restore_job()
     if rest:
         return RunningPanelJob(kind="restore", job=rest)
+    from app.services.db_switch import get_running_switch_job
+
+    switch = get_running_switch_job()
+    if switch:
+        return RunningPanelJob(kind="change_db", job=switch)
     return None
 
 
@@ -94,6 +104,23 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _process_identity(pid: int) -> str:
+    """Boot and start time of a process: after a reboot another program can get its number."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        # The name in parentheses may hold spaces; the start time is field 22.
+        fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()
+        # Killed, but its parent has not noticed yet: it does no work any more.
+        return "dead" if fields[0] in "ZX" else f"{boot}:{fields[19]}"
+    except (OSError, IndexError):
+        return ""
+
+
+def _owner_alive(info: dict[str, Any], pid: int) -> bool:
+    known = info.get("process")
+    return _pid_alive(pid) and (not known or _process_identity(pid) in ("", known))
 
 
 def _read_json_file(path: Path) -> dict[str, Any] | None:
@@ -144,7 +171,7 @@ def read_panel_busy() -> dict[str, Any] | None:
             _clear_file(path)
             continue
         age = time.time() - started if started else BUSY_MAX_AGE_SEC + 1
-        if age > BUSY_MAX_AGE_SEC or not _pid_alive(pid):
+        if age > BUSY_MAX_AGE_SEC or not _owner_alive(info, pid):
             _clear_file(path)
             continue
         return info
@@ -159,6 +186,7 @@ def acquire_panel_busy(*, kind: JobKind, job_id: str) -> None:
     """Write the on-disk busy lock (caller already passed ensure_panel_idle)."""
     payload = {
         "pid": os.getpid(),
+        "process": _process_identity(os.getpid()),
         "kind": kind,
         "job_id": job_id,
         "started_at": time.time(),
@@ -174,7 +202,7 @@ def release_panel_busy(*, job_id: str | None = None) -> None:
     if job_id and info.get("job_id") and info.get("job_id") != job_id:
         return
     owner_pid = int(info.get("pid") or 0)
-    if owner_pid not in (0, os.getpid()) and _pid_alive(owner_pid):
+    if owner_pid not in (0, os.getpid()) and _owner_alive(info, owner_pid):
         # Another live process owns the lock — leave it alone.
         return
     _clear_file(PANEL_BUSY_FILE)
@@ -186,16 +214,36 @@ def write_incomplete_job_marker(
     job_id: str,
     pre_restore_backup_id: str | None = None,
     pre_restore_path: str | None = None,
+    rollback: bool = False,
+    snapshot: bool = False,
 ) -> None:
+    """``snapshot``: the panel is only stopped for its copy, nothing has been changed yet."""
     payload = {
         "kind": kind,
         "job_id": job_id,
         "started_at": time.time(),
         "pre_restore_backup_id": pre_restore_backup_id,
         "pre_restore_path": pre_restore_path,
+        "rollback": rollback,
+        "snapshot": snapshot,
         "message": "Last panel operation did not finish cleanly.",
     }
     _write_json_file(INCOMPLETE_JOB_FILE, payload)
+
+
+def put_marker_back(marker: dict[str, Any] | None, *, job_id: str) -> None:
+    """This job never began: an earlier unfinished one is still what the next start must repair."""
+    if marker:
+        _write_json_file(INCOMPLETE_JOB_FILE, marker)
+    else:
+        clear_incomplete_job_marker(job_id=job_id)
+
+
+def remember_undo(commands: list[list[str]]) -> None:
+    """Commands that bring a switched-off old panel back, should the wizard die before it can."""
+    marker = _read_json_file(INCOMPLETE_JOB_FILE)
+    if marker:
+        _write_json_file(INCOMPLETE_JOB_FILE, {**marker, "undo": commands})
 
 
 def clear_incomplete_job_marker(*, job_id: str | None = None) -> None:
@@ -215,10 +263,14 @@ def read_incomplete_job_marker() -> dict[str, Any] | None:
 
 def incomplete_operation_status() -> dict[str, Any] | None:
     """Shape suitable for /api/info — None when no leftover marker."""
+    from app.services.safe_run import get_running_recovery_job
+
     info = read_incomplete_job_marker()
     if not info:
         return None
     return {
+        "recovering": bool(get_running_recovery_job()),
+        "rollback": bool(info.get("rollback")),
         "kind": info.get("kind"),
         "job_id": info.get("job_id"),
         "started_at": info.get("started_at"),

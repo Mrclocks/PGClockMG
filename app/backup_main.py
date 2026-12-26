@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.config import BACKUP_DIR, BACKUP_PORT, WEB_PORT
+from app.config import BACKUP_DIR, BACKUP_PORT, installed_wizard_port
 from app.services import backup_auth
 from app.services.backup_engine import (
     apply_retention,
@@ -46,7 +47,7 @@ from app.services.backup_telegram import (
 )
 from app.services.prerequisites import get_system_status, is_pasarguard_installed
 
-APP_VERSION = "5.2.0"
+APP_VERSION = "5.3.0"
 
 
 def _dashboard_update_info() -> dict:
@@ -248,7 +249,7 @@ async def setup_status():
     return {
         "password_set": backup_auth.password_is_set(),
         "backup_port": BACKUP_PORT,
-        "wizard_port": WEB_PORT,
+        "wizard_port": installed_wizard_port(),
         "version": APP_VERSION,
         "min_password_length": backup_auth.MIN_PASSWORD_LEN,
         "setup_token_required": backup_auth.setup_token_is_required(),
@@ -312,7 +313,7 @@ async def logout():
 
 @app.get("/api/dashboard")
 async def dashboard():
-    from app.config import BACKUP_PORT, WEB_PORT
+    from app.config import BACKUP_PORT
     from app.services.pg_access import get_panel_access_info
     from app.services.backup_engine import (
         _merge_counts,
@@ -351,7 +352,7 @@ async def dashboard():
     return {
         "version": APP_VERSION,
         "pasarguard_installed": is_pasarguard_installed(),
-        "ports": {"wizard": WEB_PORT, "backup": BACKUP_PORT},
+        "ports": {"wizard": installed_wizard_port(), "backup": BACKUP_PORT},
         "system": {
             "pasarguard": system.get("pasarguard"),
             "pasarguard_db": system.get("pasarguard_db"),
@@ -401,9 +402,6 @@ async def dashboard():
         "notify": {
             "webhook_enabled": bool((cfg.get("notify") or {}).get("webhook_enabled")),
         },
-        "integrity": {
-            "verify_after_create": bool((cfg.get("integrity") or {}).get("verify_after_create", True)),
-        },
         "health": {
             "backup_disk_free_bytes": backup_disk.get("free_bytes"),
             "backup_disk_total_bytes": backup_disk.get("total_bytes"),
@@ -423,8 +421,8 @@ async def api_session():
 
 
 @app.get("/api/backups")
-async def api_list_backups():
-    return {"items": list_backup_files(), "backups_path": str(BACKUP_DIR)}
+def api_list_backups():
+    return {"items": list_backup_files(), "backups_path": str(BACKUP_DIR), "wizard_port": installed_wizard_port()}
 
 
 @app.post("/api/backups/create")
@@ -451,6 +449,28 @@ async def api_download_backup(backup_id: str):
         filename=path.name,
         media_type="application/zip",
     )
+
+
+@app.post("/api/backups/{backup_id}/test")
+def api_test_backup(backup_id: str):
+    """Restore the backup into a throwaway database; the panel is not touched."""
+    from app.services.backup_engine import test_backup_file
+
+    result = test_backup_file(backup_id)
+    if result is None:
+        raise HTTPException(404, "backup_not_found")
+    return result
+
+
+@app.post("/api/backups/upload")
+def api_upload_backup(file: UploadFile = File(...)):
+    """Add a backup from elsewhere to the list."""
+    from app.services.backup_engine import add_backup_file
+
+    try:
+        return add_backup_file(file.file)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.delete("/api/backups/{backup_id}")
@@ -608,6 +628,9 @@ async def api_put_settings(body: SettingsPatch):
                 tg["proxy_password"] = ""
             else:
                 tg["proxy_password"] = current.get("proxy_password") or ""
+        if not tg.get("encrypt_password"):
+            tg["encrypt_password"] = "" if tg.pop("encrypt_password_clear", None) else current.get("encrypt_password") or ""
+        tg.pop("encrypt_password_set", None)
         if "caption_template" in tg and not (tg.get("caption_template") or "").strip():
             tg["caption_template"] = DEFAULT_TELEGRAM_CAPTION
         patch["telegram"] = tg
@@ -622,7 +645,6 @@ async def api_put_settings(body: SettingsPatch):
 
 @app.get("/api/telegram/status")
 async def api_telegram_status():
-    import asyncio
 
     cfg = load_settings()
     from app.services.backup_telegram import resolve_destinations, telegram_config
@@ -666,14 +688,13 @@ async def api_clear_last_error():
 async def api_update_status(force: bool = False):
     from app.services.backup_updater import check_for_update, get_update_job
 
-    info = check_for_update(current=APP_VERSION, force=force)
+    info = await asyncio.to_thread(check_for_update, current=APP_VERSION, force=force)
     job = get_update_job()
     return {**info, "job": job}
 
 
 @app.post("/api/update/apply")
 async def api_update_apply():
-    import asyncio
     from app.services.backup_updater import apply_update, get_update_job
 
     # Do not block the event loop on GitHub I/O — apply_update returns a running
@@ -689,10 +710,8 @@ async def api_update_apply():
 async def api_update_job():
     from app.services.backup_updater import get_update_job
 
-    job = get_update_job()
-    if not job:
-        raise HTTPException(404, "no_update_job")
-    return job
+    # After its restart the service has no job left; the version tells how it went.
+    return {"version": APP_VERSION, **(get_update_job() or {"status": "idle"})}
 
 
 @app.post("/api/password/change")

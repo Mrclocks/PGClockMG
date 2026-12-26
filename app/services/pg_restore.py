@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import gzip
 import json
@@ -12,12 +13,13 @@ import shutil
 import sqlite3
 import tempfile
 import traceback
-import zipfile
 from pathlib import Path
 from typing import Callable
 
 from app.config import PASARGUARD_DIR, PASARGUARD_ENV, PASARGUARD_DATA, UPLOAD_DIR, WORK_DIR
-from app.services.archive_guard import safe_extract as _guarded_zip_extract, safe_upload_name
+from app.services.archive_guard import safe_upload_name
+from app.services.command import run_command
+from app.services.detect_upload import CUT_OFF, dump_cut_off
 from app.services.env_migration import (
     detect_db_type_from_env,
     env_points_to_db,
@@ -29,6 +31,9 @@ from app.services.env_migration import (
 )
 from app.services.migrators.base import MigrationJob
 from app.services.pg_access import get_panel_access_info
+from app.services.rollback_point import clear_folder
+from app.services.safe_run import run_with_rollback
+from app.services.sqlite_files import copy_sqlite
 from app.services.prerequisites import is_pasarguard_installed, get_pasarguard_db_type
 from app.services.upload import get_upload_path
 
@@ -1838,8 +1843,19 @@ def _zip_allow_large(zip_path: Path) -> bool:
     return False
 
 
-def _safe_extract(zf: zipfile.ZipFile, dest: Path, *, allow_large: bool = False) -> None:
-    _guarded_zip_extract(zf, dest, allow_large=allow_large)
+def _unpack_backup(path: Path, dest: Path) -> None:
+    """A zip or tar.gz, or the database file alone (also gzipped), laid out like a backup."""
+    from app.services.archive_guard import is_tar_or_zip, safe_extract_archive
+
+    if not is_tar_or_zip(path):
+        plain = dest / "database"
+        with path.open("rb") as raw:
+            packed = raw.read(2) == b"\x1f\x8b"
+        with (gzip.open if packed else open)(path, "rb") as src, plain.open("wb") as out:
+            shutil.copyfileobj(src, out, 1 << 20)
+        plain.rename(dest / ("db.sqlite3" if _is_sqlite_file(plain) else "db_backup.sql"))
+        return
+    safe_extract_archive(path, dest, allow_large=_zip_allow_large(path))
 
 
 def _find_env(root: Path) -> Path | None:
@@ -2184,15 +2200,14 @@ def resolve_backup_sqlite(root: Path, *, env_db: str | None = None) -> Path | No
 
 
 def _parse_manifest_ts_versions(root: Path) -> list[str]:
-    manifest = root / "pg_dump" / "manifest.tsv"
-    if not manifest.exists():
-        return []
     versions = []
-    for line in manifest.read_text(encoding="utf-8", errors="ignore").splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 5 and parts[4].strip():
-            versions.append(parts[4].strip())
-    return versions
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        ours = json.loads((root / "pgclockmg-manifest.json").read_text(encoding="utf-8"))
+        versions.append(ours.get("versions", {}).get("timescaledb"))
+    with contextlib.suppress(OSError):
+        for line in (root / "pg_dump" / "manifest.tsv").read_text(encoding="utf-8", errors="ignore").splitlines():
+            versions.append((line.split("\t") + [""] * 5)[4].strip())
+    return [v for v in versions if v]
 
 
 def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | None = None) -> dict:
@@ -2218,8 +2233,7 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
 
     tmp = Path(tempfile.mkdtemp(prefix="pg-backup-analyze-", dir=str(WORK_DIR)))
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            _safe_extract(zf, tmp, allow_large=_zip_allow_large(zip_path))
+        _unpack_backup(zip_path, tmp)
         # Search the whole extract. Third-party bots nest .env under opt/pasarguard
         # and the dump at the zip root (or the reverse).
         env_path = _find_env(tmp)
@@ -2297,6 +2311,9 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
                 "fa": "PasarGuard روی این سرور نصب نیست",
                 "ru": "PasarGuard не установлен",
             })
+        if artifacts.get("dump_path") and dump_cut_off(Path(artifacts["dump_path"])):
+            ok = False
+            warnings.append(CUT_OFF)
         experimental_db_change = False
         convert_blocked = False
         if db_type and installed_db and db_type != installed_db:
@@ -2311,18 +2328,11 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
             elif not can_convert_databases(db_type, installed_db):
                 convert_blocked = True
                 ok = False
-                if installed_db == "sqlite" and db_type != "sqlite":
-                    warnings.append({
-                        "en": f"Cannot convert {db_type} → SQLite. Install PasarGuard with MySQL/MariaDB/PostgreSQL/TimescaleDB yourself, then restore.",
-                        "fa": f"نمی‌شود {db_type} را به SQLite تبدیل کرد. خودتان PasarGuard را با دیتابیس سروری نصب کنید، بعد ریستور کنید.",
-                        "ru": f"Нельзя конвертировать {db_type} → SQLite. Установите PasarGuard с серверной БД сами, затем восстановите.",
-                    })
-                else:
-                    warnings.append({
-                        "en": f"Conversion {db_type} → {installed_db} is not supported.",
-                        "fa": f"تبدیل {db_type} به {installed_db} پشتیبانی نمی‌شود.",
-                        "ru": f"Конвертация {db_type} → {installed_db} не поддерживается.",
-                    })
+                warnings.append({
+                    "en": f"Conversion {db_type} → {installed_db} is not supported.",
+                    "fa": f"تبدیل {db_type} به {installed_db} پشتیبانی نمی‌شود.",
+                    "ru": f"Конвертация {db_type} → {installed_db} не поддерживается.",
+                })
             else:
                 experimental_db_change = True
                 warnings.append({
@@ -2429,11 +2439,8 @@ def analyze_pasarguard_backup(upload_id: str | None = None, path: str | Path | N
 async def start_pasarguard_restore(params: dict) -> MigrationJob:
     from app.services.panel_job_lock import (
         acquire_panel_busy,
-        clear_incomplete_job_marker,
         ensure_panel_idle,
         release_panel_busy,
-        try_pre_restore_backup,
-        write_incomplete_job_marker,
     )
 
     if not is_pasarguard_installed():
@@ -2477,18 +2484,7 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
     async def _guarded_restore() -> None:
         try:
             job.status = "running"
-            job.set_progress(0, "Creating safety backup...")
-            job.log("Creating safety backup...")
-            # Best-effort safety backup off the event loop — never aborts restore on failure.
-            safety = await asyncio.to_thread(try_pre_restore_backup, job.log)
-            run_params = {**params, "_pre_restore_backup": safety} if safety else params
-            write_incomplete_job_marker(
-                kind="restore",
-                job_id=job.job_id,
-                pre_restore_backup_id=(safety or {}).get("backup_id"),
-                pre_restore_path=(safety or {}).get("path"),
-            )
-            await _run_restore(job, run_params, analysis)
+            await _run_restore(job, params, analysis)
         except Exception as exc:
             if job.status not in ("success", "error"):
                 job.status = "error"
@@ -2496,7 +2492,6 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
                 job.log(f"ERROR: {exc}")
                 job.result = {"error": str(exc)}
         finally:
-            clear_incomplete_job_marker(job_id=job.job_id)
             release_panel_busy(job_id=job.job_id)
 
     task = asyncio.create_task(_guarded_restore())
@@ -2508,11 +2503,14 @@ async def start_pasarguard_restore(params: dict) -> MigrationJob:
 async def _run_restore(job: MigrationJob, params: dict, analysis: dict) -> None:
     job.status = "running"
     try:
-        result = await _restore_backup(job, params, analysis)
-        result = dict(result or {})
-        if params.get("_pre_restore_backup"):
-            result["pre_restore_backup"] = params["_pre_restore_backup"]
-        job.result = result
+        async def _attempt(stronger: bool) -> dict:
+            run_params = {**params, "stronger_heal": True, "skip_bad_user_rows": True} if stronger else dict(params)
+            return await _restore_backup(job, run_params, dict(analysis))
+
+        job.result = await run_with_rollback(
+            job, kind="restore", attempt=_attempt,
+            allow_without_rollback=bool(params.get("allow_without_rollback")),
+        )
         job.status = "success"
         job.set_progress(100, "Restore completed")
     except Exception as e:
@@ -2527,7 +2525,10 @@ async def _run_restore(job: MigrationJob, params: dict, analysis: dict) -> None:
         job.message = explain.get("fa") or explain.get("en") or str(e)
         job.log(f"ERROR: {explain.get('detail') or e}")
         job.log(traceback.format_exc())
-        job.result = {"error": str(e), "error_explain": explain}
+        job.result = {
+            "error": str(e), "error_explain": explain,
+            "rollback": getattr(job, "rollback", None),
+        }
 
 
 # Large mysqldump / pg_dump imports can run for hours on busy panels.
@@ -2595,88 +2596,20 @@ async def _run(
     *,
     quiet: bool = False,
 ) -> tuple[bool, str]:
-    """Run argv; stream logs; kill process group on timeout (never leave orphans)."""
-    import os
-    import signal
-
-    if not quiet:
-        job.log(f"$ {' '.join(cmd)}")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except FileNotFoundError:
-        return False, "command not found"
-
-    output_lines: list[str] = []
-
-    async def _drain() -> None:
-        if proc.stdout is None:
+    """Run argv for a job; long alembic revisions also move the progress text."""
+    def on_line(text: str) -> None:
+        low = text.lower()
+        if quiet or not ("running upgrade" in low or "running stamp" in low):
             return
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").rstrip()
-            output_lines.append(text)
-            if not quiet and text.strip():
-                job.log(text)
-                # Heartbeat progress while a long alembic revision runs (no new %).
-                if "running upgrade" in text.lower() or "running stamp" in text.lower():
-                    try:
-                        short = text.strip()
-                        if len(short) > 120:
-                            short = short[:117] + "…"
-                        job.set_progress(
-                            max(getattr(job, "progress", 0) or 0, 93),
-                            short,
-                        )
-                    except Exception:
-                        pass
+        short = text.strip()
+        job.set_progress(
+            max(getattr(job, "progress", 0) or 0, 93),
+            short if len(short) <= 120 else short[:117] + "…",
+        )
 
-    def _kill_tree() -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-
-    try:
-        await asyncio.wait_for(_drain(), timeout=timeout)
-    except (TimeoutError, asyncio.TimeoutError):
-        _kill_tree()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except Exception:
-            pass
-        if not quiet:
-            job.log(f"command timed out after {timeout}s — killed")
-        # Keep streamed lines so callers can tell connect-hang vs mid-DDL kill.
-        body = "\n".join(output_lines).rstrip()
-        if body:
-            return False, body + f"\ncommand timed out after {timeout}s — killed"
-        return False, "Timeout"
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=5)
-    except (TimeoutError, asyncio.TimeoutError):
-        _kill_tree()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3)
-        except Exception:
-            pass
-        if not quiet:
-            job.log("command hung after stdout closed — killed")
-        body = "\n".join(output_lines).rstrip()
-        if body:
-            return False, body + "\ncommand hung after stdout closed — killed"
-        return False, "Timeout"
-    return proc.returncode == 0, "\n".join(output_lines)
+    return await run_command(
+        cmd, log=job.log, cwd=cwd, timeout=timeout, quiet=quiet, on_line=on_line,
+    )
 
 
 class _RestoreMini:
@@ -2820,6 +2753,67 @@ async def _wait_for_postgres_ready(
     return False
 
 
+async def _return_to_own_timescale(job: MigrationJob, user: str, password: str, database: str) -> None:
+    """After a restore with the backup's TimescaleDB: update to the version the server had.
+
+    Only upward, with TimescaleDB's own update script. When anything fails the restored
+    version stays; the data is complete in both.
+    """
+    tag, job.timescale_own_tag = getattr(job, "timescale_own_tag", None), None
+    compose = PASARGUARD_DIR / "docker-compose.yml"
+    text = compose.read_text(encoding="utf-8", errors="ignore")
+    now = re.search(r"image:\s*timescale/timescaledb:([^\s\"']+)", text)
+    if not tag or not now or now.group(1) == tag:
+        return
+    mini = _RestoreMini(job, {})
+
+    async def sql(query: str, timeout: int = 60) -> tuple[bool, str]:
+        # A session of its own per statement: the update must be its first command.
+        ok, out = await mini._run_cmd(
+            ["docker", "compose", "exec", "-T", "-e", f"PGPASSWORD={password}", "timescaledb", "psql", "-X",
+             "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database, "-tAc", query],
+            cwd=str(PASARGUARD_DIR), timeout=timeout, quiet=True)
+        return ok, (out or "").strip()
+
+    async def start(new_text: str) -> bool:
+        atomic_write_text(compose, new_text)
+        ok, _ = await _compose_up_services(job, "timescaledb", timeout=300)
+        for _ in range(60):
+            if ok and (await sql("SELECT 1"))[0]:
+                return True
+            await asyncio.sleep(1)
+        return False
+
+    version_sql = "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'"
+    ok, restored = await sql(version_sql)
+    if not ok or not re.fullmatch(r"[\d.]+", restored):
+        return
+    folder = "/usr/local/share/postgresql/extension"
+    ok, out = await mini._run_cmd(
+        ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", f"timescale/timescaledb:{tag}", "-c",
+         f"v=$(sed -n \"s/^default_version *= *'\\(.*\\)'/\\1/p\" {folder}/timescaledb.control); "
+         f"[ -f {folder}/timescaledb--{restored}--$v.sql ] && echo update:$v"], timeout=300, quiet=True)
+    found = re.search(r"update:([\d.]+)", out or "")
+    if not found or _version_tuple(found.group(1)) <= _version_tuple(restored):
+        job.log(f"TimescaleDB stays at {restored}: {tag} cannot update it")
+        return
+    job.log(f"Updating the restored TimescaleDB {restored} → {found.group(1)} (image {tag})")
+    own_text = text.replace(now.group(0), now.group(0).replace(now.group(1), tag), 1)
+    try:
+        if await start(own_text):
+            ok, out = await sql("ALTER EXTENSION timescaledb UPDATE", timeout=600)
+            after = (await sql(version_sql))[1]
+            if ok and after == found.group(1):
+                job.log(f"TimescaleDB is at {after} again, the version this server had")
+                return
+            job.log(f"TimescaleDB update did not pass: {out[-300:]}")
+    except Exception as exc:
+        job.log(f"TimescaleDB update did not pass: {exc}")
+    if not await start(text):
+        raise RuntimeError("TimescaleDB did not come back after the version update")
+    job.log(f"TimescaleDB stays at {restored}")
+
+
 async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data: bool = True) -> None:
     """Pin compose timescaledb image to backup version and optionally recreate volume.
 
@@ -2876,6 +2870,8 @@ async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data:
         )
 
     job.log(f"Aligning TimescaleDB image: {current_tag} → {new_tag}")
+    if wipe_data and not getattr(job, "timescale_own_tag", None):
+        job.timescale_own_tag = current_tag  # the restore goes back to it
     new_text = re.sub(
         r"(image:\s*timescale/timescaledb:)[^\s\"']+",
         rf"\g<1>{new_tag}",
@@ -2930,35 +2926,8 @@ async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data:
     await _compose(job, "stop", *stop_svcs, timeout=120)
     data_dir = Path("/var/lib/postgresql/pasarguard")
     if wipe_data and data_dir.exists():
-        # Best-effort logical snapshot before irreversible volume wipe so a
-        # failed restore after align can still point operators at a dump.
-        try:
-            from app.config import BACKUP_DIR
-            from datetime import datetime, timezone
-
-            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            snap = BACKUP_DIR / f"ts-prewipe-{getattr(job, 'job_id', 'job')}-{stamp}.tgz"
-            # Tar the data dir while container is stopped (files consistent enough).
-            proc = await asyncio.create_subprocess_exec(
-                "tar", "-czf", str(snap), "-C", str(data_dir.parent), data_dir.name,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            out_b, _ = await proc.communicate()
-            if proc.returncode == 0 and snap.exists() and snap.stat().st_size > 64:
-                job.log(f"Pre-wipe Timescale volume snapshot → {snap}")
-                job._ts_prewipe_snapshot = str(snap)
-            else:
-                job.log(
-                    "Pre-wipe Timescale snapshot skipped: "
-                    + ((out_b or b"")[-200:]).decode("utf-8", errors="ignore")
-                )
-        except Exception as snap_exc:
-            job.log(f"Pre-wipe Timescale snapshot note: {snap_exc}")
         job.log(f"Resetting DB data directory {data_dir} for version alignment")
-        shutil.rmtree(data_dir, ignore_errors=True)
-        data_dir.mkdir(parents=True, exist_ok=True)
+        clear_folder(data_dir)
     elif not wipe_data:
         job.log("Timescale image tag updated without wiping data volume")
     ok, out = await _compose_up_services(job, "timescaledb", "pgbouncer", timeout=300)
@@ -3598,7 +3567,7 @@ async def _sync_pg_role_passwords(
     failed_roles: list[str] = []
     for role in roles:
         sql = f'ALTER ROLE "{role}" WITH PASSWORD {lit};'
-        synced = False
+        synced = absent = False
         for auth_user, auth_pwd in auth_attempts:
             for admin_db in admin_dbs:
                 ok, out = await _psql_in_db_container(
@@ -3614,12 +3583,16 @@ async def _sync_pg_role_passwords(
                     synced = True
                     synced_any = True
                     break
+                # Logged in, but there is no such role (PasarGuard only makes DB_USER).
+                absent = bool(re.search(rf'ERROR:\s+role "{re.escape(role)}" does not exist', out or ""))
+                if absent:
+                    break
                 err = extract_psql_errors(out or "")[:240] or (out or "")[-240:]
                 if err:
                     sync_errors.append((auth_user, err))
-            if synced:
+            if synced or absent:
                 break
-        if not synced:
+        if not synced and not absent:
             failed_roles.append(role)
             job.log(
                 f"Could not sync password for role {role}: "
@@ -4657,7 +4630,33 @@ def explain_restore_error(exc: Exception, backup_db: str | None = None, target_d
     tgt = (target_db or "").lower()
     bak = (backup_db or "").lower()
 
-    if "missing 1 required positional argument" in low or (
+    if low.startswith("nothing was changed: a rollback point"):
+        room = re.search(r"need (\d+) MB, free (\d+) MB", raw)
+        fa = "کاری شروع نشد و پنل دست‌نخورده است: نقطهٔ بازگشت ساخته نشد."
+        en = "Nothing was started and the panel is untouched: no return point could be made."
+        ru = "Ничего не начато, панель не тронута: не удалось создать точку возврата."
+        if room:
+            fa = f"فضای دیسک کم است؛ کاری شروع نشد و پنل دست‌نخورده است. {room[1]} مگابایت لازم است، {room[2]} مگابایت خالی است."
+            en = f"Not enough disk space; nothing was started and the panel is untouched. {room[1]} MB are needed, {room[2]} MB are free."
+            ru = f"Мало места на диске; ничего не начато, панель не тронута. Нужно {room[1]} МБ, свободно {room[2]} МБ."
+            _causes(
+                ["بکاپ‌های قدیمی را حذف کنید یا با دستور docker image prune ایمیج‌های بی‌استفاده را پاک کنید و دوباره شروع کنید."],
+                ["Delete old backups, or remove unused images with docker image prune, then start again."],
+            )
+        else:
+            _causes([raw.split("undone.", 1)[-1].strip()])
+    elif "error in your sql syntax" in low or "invalid input syntax for type" in low or "unterminated" in low:
+        fa = "فایل بکاپ خراب یا ناقص است و دیتابیس آن را قبول نکرد."
+        en = "The backup file is damaged or incomplete; the database refused it."
+        ru = "Файл бэкапа повреждён или неполный; база его не приняла."
+        where = next((x.strip()[:240] for x in raw.splitlines() if "ERROR" in x), sig.snippet)
+        _causes(
+            [f"محل خرابی: {where}",
+             "یک بکاپ دیگر را امتحان کنید، یا از پنل قبلی دوباره بکاپ بگیرید."],
+            [f"Where it broke: {where}",
+             "Try another backup, or make a new one on the old panel."],
+        )
+    elif "missing 1 required positional argument" in low or (
         "source_path" in low and "required" in low
     ):
         fa = "خطای داخلی تبدیل دیتابیس (پارامتر مسیر منبع)."
@@ -5842,8 +5841,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
     )
     work = Path(tempfile.mkdtemp(prefix="pg-restore-work-", dir=str(UPLOAD_DIR)))
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            _safe_extract(zf, work, allow_large=_zip_allow_large(zip_path))
+        _unpack_backup(zip_path, work)
         root = work
         current_env = _read_current_env()
         # Failed sqlite→server converts can leave PASARGUARD_DB_ENGINE=sqlite while
@@ -5998,8 +5996,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
             and not can_convert_databases(backup_db, target_db)
         ):
             raise RuntimeError(
-                f"Unsupported cross-DB conversion: {backup_db} → {target_db}. "
-                "Non-SQLite backups cannot restore into SQLite — PasarGuard must already use a server DB."
+                f"Unsupported cross-DB conversion: {backup_db} → {target_db}."
             )
         needs_convert = bool(
             backup_db and target_db
@@ -6019,9 +6016,9 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         job.add_secret(bak_db_pass, bak_mysql_root, bak_pg_pass)
 
         job.set_progress(40, "Restoring database...")
-        from app.services.multiworker_stack import stop_panel_stack
+        from app.services.multiworker_stack import require_panel_stopped
 
-        await stop_panel_stack(job)
+        await require_panel_stopped(job)
 
         restore_engine = backup_db
         if backup_db == "sqlite" or analysis.get("layout") == "sqlite_file":
@@ -6315,7 +6312,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         if needs_convert:
             landed = final_db or ""
             want = installed_db or target_db or ""
-            if not landed or landed == "sqlite" or (
+            if not landed or (landed == "sqlite" and want != "sqlite") or (
                 want
                 and landed != want
                 and not soft_db_family(landed, want)
@@ -6470,6 +6467,8 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 "db_type": final_engine,
             }
         mini = _RestoreMini(job, mini_params)
+        if final_engine == "timescaledb":
+            await _return_to_own_timescale(job, verify_user, verify_pass, verify_db)
 
         verify_pass, verify_user, verify_db = await _prepare_panel_boot_after_finalize(
             job,
@@ -6528,6 +6527,9 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
             is_panel_config_boot_failure,
         )
 
+        from app.services.core_certs import repair_core_certs
+
+        await repair_core_certs(mini)
         panel_boot_warning: dict | None = None
         ok, out = await start_panel_stack(job, force_recreate=True)
         if not ok:
@@ -6863,9 +6865,7 @@ async def _restore_sqlite(job: MigrationJob, root: Path) -> None:
         raise RuntimeError("SQLite database not found in backup")
     PASARGUARD_DATA.mkdir(parents=True, exist_ok=True)
     dest = PASARGUARD_DATA / "db.sqlite3"
-    if dest.exists():
-        shutil.copy2(dest, dest.with_suffix(".sqlite3.bak-before-restore"))
-    shutil.copy2(src, dest)
+    copy_sqlite(src, dest)
     job.log(f"SQLite restored from {src.name} → {dest}")
 
 
@@ -8260,8 +8260,10 @@ async def _restore_data_files(job: MigrationJob, root: Path) -> None:
         if pems:
             dest = PASARGUARD_DATA / "certs" / "imported"
             dest.mkdir(parents=True, exist_ok=True)
-            for p in pems:
-                shutil.copy2(p, dest / p.name)
+            for p in pems:  # keep folders: every domain has its own fullchain.pem
+                target = dest / p.relative_to(root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, target)
             job.log(f"Restored {len(pems)} loose .pem files → certs/imported/")
             restored.append(f"pem:{len(pems)}")
         else:

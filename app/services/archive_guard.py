@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import re
 import shutil
@@ -340,6 +341,18 @@ def sniff_archive_kind(path: str | Path) -> str | None:
     if len(head) >= 262 and head[257:262] == b"ustar":
         return "tar"
     return None
+
+
+def is_tar_or_zip(path: str | Path) -> bool:
+    """An archive with files inside; a single gzipped dump is not one."""
+    kind = sniff_archive_kind(path)
+    if kind != "gzip":
+        return kind is not None
+    try:
+        with gzip.open(path, "rb") as fh:
+            return fh.read(512)[257:262] == b"ustar"
+    except (OSError, EOFError):
+        return False
 
 
 def is_archive_filename(name: str) -> bool:

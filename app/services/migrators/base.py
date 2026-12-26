@@ -1,13 +1,14 @@
 """Base migration runner with logging."""
 
 import asyncio
-import os
 import re
-import signal
+import time
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Callable
+from typing import Any, Callable
+
+from app.services.command import run_command
 
 
 REDACTED = "***"
@@ -41,12 +42,17 @@ def redact_secrets(text: str, extra: set[str] | None = None) -> str:
 class MigrationJob:
     def __init__(self, job_id: str | None = None):
         self.job_id = job_id or str(uuid.uuid4())[:8]
+        self.started = time.monotonic()
         self.status = "pending"
         self.progress = 0
         self.message = ""
         self.logs: list[str] = []
         self.result: dict | None = None
         self._callbacks: list[Callable] = []
+        # Outcome of the automatic rollback after a failed attempt.
+        self.rollback: dict | None = None
+        # Certificates of cores that had to be moved or replaced.
+        self.core_certs: dict | None = None
         self._secrets: set[str] = set()
         # Interactive question for the wizard (e.g. which of two backup DBs to restore).
         self.pending_choice: dict | None = None
@@ -107,6 +113,20 @@ class MigrationJob:
     def redact(self, text: str) -> str:
         return redact_secrets(text, self._secrets)
 
+    def public_result(self) -> Any:
+        """``result`` for the API: no live credentials, secrets blanked in every string."""
+        def clean(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {
+                    k: clean(v) for k, v in value.items()
+                    if not str(k).startswith("_") and k not in ("live_admin", "password")
+                }
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            return self.redact(value) if isinstance(value, str) else value
+
+        return clean(self.result)
+
     def log(self, msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {self.redact(str(msg))}"
@@ -163,78 +183,9 @@ class BaseMigrator(ABC):
         quiet=True: capture stdout without echoing every line / ``$ cmd`` into the
         job log (required for health-check polls during heavy MySQL DDL).
         """
-        if isinstance(cmd, str):
-            if not quiet:
-                self.job.log(f"$ {cmd}")
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=cwd,
-                start_new_session=True,
-            )
-        else:
-            if not quiet:
-                self.job.log(f"$ {' '.join(cmd)}")
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=cwd,
-                start_new_session=True,
-            )
-        output_lines = []
-
-        async def _drain_stdout() -> None:
-            if proc.stdout is None:
-                return
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    break
-                text = line.decode("utf-8", errors="replace").rstrip()
-                output_lines.append(text)
-                if not quiet:
-                    self.job.log(text)
-
-        def _kill_tree() -> None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-        try:
-            # wait_for works on Python 3.9+; asyncio.timeout needs 3.11+
-            await asyncio.wait_for(_drain_stdout(), timeout=timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            _kill_tree()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:
-                pass
-            body = "\n".join(output_lines).rstrip()
-            if body:
-                return False, body + f"\ncommand timed out after {timeout}s — killed"
-            return False, "Timeout"
-        # stdout EOF does not always mean the process exited (e.g. hung fuser).
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except (TimeoutError, asyncio.TimeoutError):
-            _kill_tree()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3)
-            except Exception:
-                pass
-            if not quiet:
-                self.job.log("command hung after stdout closed — killed")
-            body = "\n".join(output_lines).rstrip()
-            if body:
-                return False, body + "\ncommand hung after stdout closed — killed"
-            return False, "Timeout"
-        return proc.returncode == 0, "\n".join(output_lines)
+        return await run_command(
+            cmd, log=self.job.log, cwd=cwd, timeout=timeout, quiet=quiet,
+        )
 
     def _backup_file(self, path, backup_dir) -> str | None:
         from pathlib import Path

@@ -50,7 +50,6 @@ class MigrationRequest(BaseModel):
     # Optional second hostname for Certbot SAN (panel domain ≠ sub domain).
     panel_domain: Optional[str] = None
     enable_certbot: bool = False
-    relocate_inbound_certs: bool = False
     skip_bad_user_rows: bool = True
     disable_nodes_after_migrate: bool = True
     marzban_mode: Optional[Literal["fresh"]] = "fresh"
@@ -59,6 +58,12 @@ class MigrationRequest(BaseModel):
 class BackupCleanupRequest(BaseModel):
     upload_id: str
     rule_ids: List[str] = []
+
+
+class DatabaseSwitchRequest(BaseModel):
+    target_db: Literal["sqlite", "mysql", "mariadb", "postgresql", "timescaledb"]
+    confirmed: bool = False
+    admin_gui: bool = True
 
 
 class PasarguardRestoreRequest(BaseModel):
@@ -71,3 +76,9 @@ class PasarguardRestoreRequest(BaseModel):
     skip_bad_user_rows: bool = True
     # Retry path: force skip-bad + more aggressive usage-table shrink before alembic.
     stronger_heal: bool = False
+    # Operator accepted running without a way back (e.g. no disk space for a copy).
+    allow_without_rollback: bool = False
+
+
+class UnlockRequest(BaseModel):
+    password: str

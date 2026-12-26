@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -192,7 +192,7 @@ def test_live_mysql_sets_extra_data_dir_and_merges_env():
             async def fake_dump(work_dir):
                 return dump
 
-            async def fake_mysql_restore(source_sql, source_db, target_db, extra_data_dir, install_env_snapshot):
+            async def fake_transfer(source, source_db, target_db, extra_data_dir, install_env_snapshot, work_dir):
                 captured["extra_data_dir"] = extra_data_dir
                 captured["env"] = Path(pg_dir / ".env").read_text(encoding="utf-8")
 
@@ -204,67 +204,17 @@ def test_live_mysql_sets_extra_data_dir_and_merges_env():
                 patch("app.services.migrators.marzban.PASARGUARD_DATA", td_path / "pgdata"),
                 patch("app.services.migrators.marzban.BACKUP_DIR", td_path / "bak"),
                 patch.object(m, "_dump_marzban_mysql", fake_dump),
-                patch.object(m, "_migrate_mysql_like_restore", fake_mysql_restore),
+                patch.object(m, "_transfer", fake_transfer),
             ):
                 (td_path / "bak").mkdir()
-                await m._migrate("mysql", "mysql", None, True, None)
+                with patch.object(m, "_result", lambda *a: {}):
+                    await m._migrate("mysql", "mysql", None, True, None)
 
             assert captured["extra_data_dir"] == mz_data
             assert "XRAY_JSON" in captured["env"]
 
     _run(_case())
     print("OK: live mysql sets extra_data_dir + merges env")
-
-
-def test_mysql_same_family_calls_post_boot_assert():
-    async def _case():
-        from app.services.migrators.base import MigrationJob
-        from app.services.migrators.marzban import MarzbanMigrator
-
-        with tempfile.TemporaryDirectory() as td:
-            dump = Path(td) / "marzban.sql"
-            dump.write_text("SELECT 1;\n", encoding="utf-8")
-            m = MarzbanMigrator(
-                MigrationJob(job_id="same-fam"),
-                {"source_db": "mysql", "target_db": "mysql", "target_db_password": "x"},
-            )
-            calls = {"assert": 0}
-
-            async def fake_assert(db):
-                calls["assert"] += 1
-                assert db == "mysql"
-
-            with (
-                patch("app.services.migrators.marzban.PASARGUARD_DIR", Path(td) / "pg"),
-                patch("app.services.migrators.marzban.PASARGUARD_DATA", Path(td) / "pgdata"),
-                patch("app.services.migrators.marzban.PASARGUARD_ENV", Path(td) / "pg" / ".env"),
-                patch("app.services.migrators.marzban.BACKUP_DIR", Path(td) / "bak"),
-                patch("app.services.migrators.marzban.safe_start_pasarguard", AsyncMock()),
-                patch(
-                    "app.services.marzban_preboot_heal.heal_marzban_preboot",
-                    AsyncMock(return_value={}),
-                ),
-                patch.object(m, "_update_env_paths", AsyncMock()),
-                patch.object(m, "_ensure_target_database_stack", AsyncMock()),
-                patch.object(m, "_import_mysql_dump", AsyncMock()),
-                patch.object(m, "_assert_target_pasarguard_ready", fake_assert),
-                patch.object(m, "_prepare_xray_for_panel_boot", MagicMock()),
-                patch(
-                    "app.services.native_migration.cross_db._heal_staging_alembic_if_unknown",
-                    AsyncMock(),
-                ),
-                patch(
-                    "app.services.migrators.marzban.get_target_connection",
-                    return_value={"user": "root", "password": "x", "database": "pasarguard"},
-                ),
-            ):
-                (Path(td) / "pg").mkdir(parents=True, exist_ok=True)
-                await m._migrate_mysql_like_restore(dump, "mysql", "mysql", None, "")
-
-            assert calls["assert"] == 1
-
-    _run(_case())
-    print("OK: mysql same-family calls post-boot assert")
 
 
 def test_copy_assets_pins_xray_json_and_skips_empty_certs():
@@ -326,26 +276,3 @@ def test_assert_shape_ready_unit():
         raise AssertionError("expected failure")
     except RuntimeError as e:
         assert "inbounds empty" in str(e)
-
-
-if __name__ == "__main__":
-    test_assert_sqlite_rejects_users_without_inbounds()
-    print("OK: rejects users without inbounds")
-    test_assert_sqlite_rejects_users_without_core_configs()
-    print("OK: rejects users without core_configs")
-    test_assert_sqlite_accepts_users_with_inbounds_and_core()
-    print("OK: accepts healthy shape")
-    test_assert_sqlite_still_rejects_totally_empty()
-    print("OK: rejects totally empty")
-    test_abort_if_empty_convert_rejects_users_without_inbounds()
-    print("OK: convert abort")
-    test_abort_if_inbounds_missing_from_stats()
-    print("OK: stats abort")
-    test_abort_if_core_configs_missing_from_stats()
-    print("OK: core_configs stats abort")
-    test_live_mysql_sets_extra_data_dir_and_merges_env()
-    test_mysql_same_family_calls_post_boot_assert()
-    test_copy_assets_pins_xray_json_and_skips_empty_certs()
-    test_assert_shape_ready_unit()
-    print("OK: shape ready unit")
-    print("All inbound-guard tests passed")

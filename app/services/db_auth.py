@@ -324,6 +324,7 @@ async def read_db_container_init_env(migrator, service: str) -> dict[str, str]:
             ["docker", "compose", "exec", "-T", service, "printenv", key],
             cwd=str(PASARGUARD_DIR),
             timeout=15,
+            quiet=True,  # the values are passwords
         )
         if not ok:
             continue
@@ -2539,6 +2540,11 @@ async def refresh_pgbouncer_if_stale(
         migrator.job.log("PgBouncer credentials already match finalized .env")
         return False
 
+    if force and not stale and await _probe_pgbouncer_via_db_container(
+        migrator, prefix, resolve_db_service(db_type), user, password, database,
+    ):
+        migrator.job.log("PgBouncer already accepts the current password")
+        return False
     if force and not stale:
         migrator.job.log(
             "Forcing PgBouncer recreate after password recovery "
@@ -2688,7 +2694,12 @@ async def sync_postgres_roles_to_app_password(
     prefix = compose_file_prefix()
     any_ok = False
     failed_roles: list[str] = []
+    changed = False
+    provable = not await _pg_eth0_is_trust(migrator, service, admin_user, "postgres")
     for role in roles:
+        if provable and await _probe_pg_scram_inside(migrator, service, role, app_pwd, "postgres"):
+            any_ok = True  # already right: no new secret, so PgBouncer can keep running
+            continue
         sql = f'ALTER ROLE "{role}" WITH PASSWORD {lit};'
         cmd = [
             "docker", "compose", *prefix, "exec", "-T",
@@ -2698,8 +2709,10 @@ async def sync_postgres_roles_to_app_password(
         ]
         ok, out = await migrator._run_cmd(cmd, cwd=cwd, timeout=30)
         if ok:
-            any_ok = True
+            any_ok = changed = True
             continue
+        if f'role "{role}" does not exist' in (out or "") and role != admin_user:
+            continue  # nothing to align: PasarGuard names its only role after DB_USER
         # Password auth failed — try local socket trust (omit PGPASSWORD).
         if await _pg_alter_role_via_trust(
             migrator,
@@ -2710,7 +2723,7 @@ async def sync_postgres_roles_to_app_password(
             database="postgres",
         ):
             migrator.job.log(f"Synced PostgreSQL role {role} via local trust")
-            any_ok = True
+            any_ok = changed = True
             continue
         migrator.job.log(
             f"PostgreSQL ALTER ROLE {role} note: {(out or '')[-200:]}"
@@ -2735,6 +2748,6 @@ async def sync_postgres_roles_to_app_password(
         db_type,
         env_text=text,
         password=app_pwd,
-        force=bool(any_ok),
+        force=changed,
     )
     return any_ok

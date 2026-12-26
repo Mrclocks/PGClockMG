@@ -76,7 +76,7 @@ def test_safe_start_soft_warns_on_ssl_without_failing_job():
     print("OK: safe_start_pasarguard soft-warns on SSL mismatch")
 
 
-def test_orchestrator_merges_panel_boot_warning_into_success():
+def test_orchestrator_merges_panel_boot_warning_into_success(unguarded_jobs):
     import asyncio
     from unittest.mock import patch
 
@@ -124,4 +124,3 @@ if __name__ == "__main__":
     test_is_panel_config_boot_failure_ssl_key_mismatch()
     test_build_panel_boot_warning_key_mismatch()
     test_safe_start_soft_warns_on_ssl_without_failing_job()
-    test_orchestrator_merges_panel_boot_warning_into_success()

@@ -1,0 +1,164 @@
+import subprocess
+
+import pytest
+
+from app.services import certificates as C
+
+
+def make_pair(folder, cn, cert="fullchain.pem", key="privkey.pem", days="30"):
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+         "-keyout", str(folder / key), "-out", str(folder / cert), "-days", days,
+         "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{cn}"],
+        check=True, capture_output=True,
+    )
+    return folder / cert, folder / key
+
+
+def config(cert, key, name=""):
+    return {"inbounds": [{"streamSettings": {"tlsSettings": {
+        "serverName": name, "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}]}}}]}
+
+
+def entry(cfg):
+    return next(C.certificate_entries(cfg))[0]
+
+
+@pytest.fixture
+def data(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "PASARGUARD_DATA", tmp_path / "pg")
+    monkeypatch.setattr("app.services.env_migration.PASARGUARD_DATA", tmp_path / "pg")
+    return tmp_path / "pg"
+
+
+def run(cfg, tmp_path, uploads=()):
+    return C.transfer(cfg, upload_roots=uploads, known_roots=[tmp_path / "known"])
+
+
+def test_pair_outside_the_container_is_copied(tmp_path, data):
+    cert, key = make_pair(tmp_path / "etc" / "a.com", "a.com")
+    cfg = config(cert, key)
+    assert run(cfg, tmp_path)["copied"] == ["a.com"]
+    assert entry(cfg)["certificateFile"] == "/var/lib/pasarguard/certs/a.com/fullchain.pem"
+    assert C.pair_ok(data / "certs/a.com/fullchain.pem", data / "certs/a.com/privkey.pem")
+    assert (data / "certs/a.com/privkey.pem").stat().st_mode & 0o777 == 0o600
+
+
+def test_valid_pair_in_place_is_left_alone(tmp_path, data):
+    make_pair(data / "certs" / "x", "a.com", "c.pem", "k.pem")
+    cfg = config("/var/lib/pasarguard/certs/x/c.pem", "/var/lib/pasarguard/certs/x/k.pem")
+    assert run(cfg, tmp_path)["ok"] == ["a.com"]
+    assert entry(cfg)["certificateFile"].endswith("/x/c.pem")
+
+
+def test_file_from_the_upload_wins_by_longest_path(tmp_path, data):
+    up = tmp_path / "up"
+    make_pair(up / "certs" / "b.com", "b.com")
+    make_pair(up / "certs" / "a.com", "a.com")
+    cfg = config("/var/lib/other/certs/b.com/fullchain.pem", "/var/lib/other/certs/b.com/privkey.pem")
+    assert run(cfg, tmp_path, [up])["copied"] == ["b.com"]
+
+
+def test_two_certificates_of_one_domain_do_not_overwrite_each_other(tmp_path, data):
+    a = make_pair(tmp_path / "1", "a.com")
+    b = make_pair(tmp_path / "2", "a.com")
+    cfg = {"inbounds": [config(*a), config(*b)]}
+    run(cfg, tmp_path)
+    paths = [e["certificateFile"] for e, _ in C.certificate_entries(cfg)]
+    assert len(set(paths)) == 2
+
+
+def test_mismatched_key_falls_back_to_the_right_pair_of_that_domain(tmp_path, data):
+    cert, _ = make_pair(tmp_path / "etc", "a.com")
+    _, wrong = make_pair(tmp_path / "other", "z.com")
+    make_pair(tmp_path / "known" / "a.com", "a.com")
+    cfg = config(cert, wrong, "a.com")
+    assert run(cfg, tmp_path)["replaced"] == ["a.com"]
+
+
+def test_missing_certificate_gets_a_stand_in_and_is_reported(tmp_path, data):
+    cfg = config("/etc/letsencrypt/live/gone.com/fullchain.pem", "/etc/letsencrypt/live/gone.com/privkey.pem")
+    assert run(cfg, tmp_path)["self_signed"] == ["gone.com"]
+    assert C.pair_ok(data / "certs/gone.com/fullchain.pem", data / "certs/gone.com/privkey.pem")
+
+
+def test_non_certificate_files_are_never_copied(tmp_path, data):
+    secret = tmp_path / "shadow"
+    secret.write_text("root:x")
+    cfg = config(secret, secret, "a.com")
+    run(cfg, tmp_path)
+    assert all(b"root:x" not in p.read_bytes() for p in data.rglob("*") if p.is_file())
+
+
+def test_wildcard_covers_subdomain(tmp_path, data):
+    make_pair(tmp_path / "known" / "w", "*.a.com")
+    cfg = config("/gone/c.pem", "/gone/k.pem", "vpn.a.com")
+    assert run(cfg, tmp_path)["replaced"] == ["vpn.a.com"]
+
+
+def test_env_never_mixes_files_of_two_certificates(data):
+    """certs/ of several domains: the key must belong to the chosen certificate."""
+    from app.services.env_migration import align_ssl_env_to_disk, read_env_var
+
+    make_pair(data / "certs" / "a.com", "a.com", days="10", key="a.key")
+    make_pair(data / "certs" / "b.com", "b.com", days="90")
+    text = (
+        'UVICORN_SSL_CERTFILE="/etc/letsencrypt/live/a.com/fullchain.pem"\n'
+        'UVICORN_SSL_KEYFILE="/etc/letsencrypt/live/a.com/privkey.pem"\n'
+    )
+    out = align_ssl_env_to_disk(text)
+    assert read_env_var(out, "UVICORN_SSL_CERTFILE") == "/var/lib/pasarguard/certs/a.com/fullchain.pem"
+    assert read_env_var(out, "UVICORN_SSL_KEYFILE") == "/var/lib/pasarguard/certs/a.com/a.key"
+
+
+def test_env_loses_ssl_when_the_key_is_wrong(data):
+    from app.services.env_migration import align_ssl_env_to_disk
+
+    make_pair(data / "certs" / "a.com", "a.com")
+    make_pair(data / "x", "b.com")
+    (data / "x" / "privkey.pem").replace(data / "certs" / "a.com" / "privkey.pem")
+    base = "/var/lib/pasarguard/certs/a.com"
+    out = align_ssl_env_to_disk(f'UVICORN_SSL_CERTFILE="{base}/fullchain.pem"\nUVICORN_SSL_KEYFILE="{base}/privkey.pem"\n')
+    assert "UVICORN_SSL" not in out
+
+
+def _self_signed(folder, name):
+    import subprocess
+
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-subj", f"/CN={name}",
+                    "-keyout", str(folder / "privkey.pem"), "-out", str(folder / "fullchain.pem")],
+                   check=True, capture_output=True)
+
+
+def test_self_signed_inbound_certificate_never_becomes_the_panels(tmp_path, monkeypatch):
+    from app.services import env_migration as em
+
+    monkeypatch.setattr(em, "PASARGUARD_DATA", tmp_path)
+    _self_signed(tmp_path / "certs/inbound", "inbound")
+    assert "UVICORN_SSL_CERTFILE=" not in em.align_ssl_env_to_disk('UVICORN_PORT="8000"\n')
+    # The panel's own self-signed one stays, declared the way the panel accepts it.
+    own = "/var/lib/pasarguard/certs/inbound"
+    text = em.align_ssl_env_to_disk(
+        f'UVICORN_SSL_CERTFILE="{own}/fullchain.pem"\nUVICORN_SSL_KEYFILE="{own}/privkey.pem"\nUVICORN_SSL_CA_TYPE="public"\n')
+    assert em.read_env_var(text, "UVICORN_SSL_CA_TYPE") == "private"
+
+
+def test_crash_loop_on_certificate_is_not_a_running_upgrade():
+    from app.services.pasarguard_ops import _alembic_bootstrap_active
+
+    log = ("INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\n"
+           "Traceback (most recent call last):\n  in validate_cert_and_key\n"
+           "ValueError: The certificate is self-signed and not issued by a trusted CA.\n"
+           "INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\n")
+    assert not _alembic_bootstrap_active(log, started_at=0, now=5)
+
+
+def test_a_file_name_shared_by_two_domains_is_never_guessed(data):
+    from app.services.env_migration import _resolve_ssl_cert_path
+
+    for name in ("a.com", "b.com"):
+        make_pair(data / "certs" / name, name)
+    assert _resolve_ssl_cert_path("/etc/letsencrypt/live/b.com/privkey.pem") == data / "certs/b.com/privkey.pem"
+    assert not _resolve_ssl_cert_path("/etc/letsencrypt/live/c.com/privkey.pem").is_file()

@@ -19,6 +19,7 @@ from app.services.env_migration import (
 )
 import app.services.env_migration as em
 import app.services.pg_restore as restore_mod
+from tests.test_certificates import make_pair  # noqa: E402
 
 
 class _Job:
@@ -74,8 +75,7 @@ def test_align_ssl_remaps_to_restored_certs():
         data = Path(td)
         domain = data / "certs" / "panel.example.com"
         domain.mkdir(parents=True)
-        (domain / "fullchain.pem").write_text("c", encoding="utf-8")
-        (domain / "privkey.pem").write_text("k", encoding="utf-8")
+        make_pair(domain, "panel.example.com")
 
         old = em.PASARGUARD_DATA
         em.PASARGUARD_DATA = data
@@ -102,8 +102,7 @@ def test_finalize_keeps_backup_port_and_ssl_when_certs_exist():
         data = Path(td)
         certs = data / "certs" / "d"
         certs.mkdir(parents=True)
-        (certs / "fullchain.pem").write_text("c", encoding="utf-8")
-        (certs / "privkey.pem").write_text("k", encoding="utf-8")
+        make_pair(certs, "d.com")
 
         old = em.PASARGUARD_DATA
         em.PASARGUARD_DATA = data

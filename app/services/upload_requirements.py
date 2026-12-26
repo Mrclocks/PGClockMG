@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from app.config import MARZBAN_DATA
+from app.panels import PANELS
+from app.services.panel_import import IMPORTERS
+from app.services.panel_import.live import is_installed
 from app.services.prerequisites import (
-    find_xui_db,
-    is_hiddify_installed,
     is_marzban_installed,
 )
 
@@ -44,9 +45,9 @@ SLOT_DEFS: dict[str, dict] = {
             "ru": "Файл .env",
         },
         "hint": {
-            "en": "Marzban .env — subscription URL, SSL, DB password",
-            "fa": ".env مرزبان — لینک اشتراک، SSL، رمز DB",
-            "ru": ".env Marzban — подписка, SSL, пароль БД",
+            "en": "The panel's .env — subscription URL, SSL, DB password",
+            "fa": "‎.env پنل — لینک اشتراک، SSL، رمز DB",
+            "ru": ".env панели — подписка, SSL, пароль БД",
         },
     },
     "xray_config": {
@@ -57,9 +58,9 @@ SLOT_DEFS: dict[str, dict] = {
             "ru": "Конфиг Xray",
         },
         "hint": {
-            "en": "xray_config.json from /var/lib/marzban/",
-            "fa": "xray_config.json از /var/lib/marzban/",
-            "ru": "xray_config.json из /var/lib/marzban/",
+            "en": "xray_config.json from the panel's data folder",
+            "fa": "xray_config.json از پوشهٔ دادهٔ پنل",
+            "ru": "xray_config.json из папки данных панели",
         },
     },
     "certs": {
@@ -104,8 +105,6 @@ def get_upload_requirements(
 ) -> dict:
     """Return upload policy and slot list for the wizard."""
     marzban_live = is_marzban_installed()
-    xui_live = find_xui_db() is not None
-    hiddify_live = is_hiddify_installed()
 
     upload_mode = "none"
     slots: list[dict] = []
@@ -129,74 +128,34 @@ def get_upload_requirements(
             }
         slots = _marzban_slots(source_db)
 
-    elif panel_id == "3x-ui":
-        # Database file only — no ZIP bundle UI for 3X-UI
+    elif panel_id in IMPORTERS:
+        here = is_installed(panel_id)
+        upload_mode = "optional" if here else "required"
+        reason = {
+            "en": "This panel was found on this server — upload only to use another backup",
+            "fa": "این پنل روی همین سرور پیدا شد — فقط برای بکاپ دیگر آپلود کنید",
+            "ru": "Панель найдена на этом сервере — загрузка только для другой копии",
+        } if here else {
+            "en": "Upload the panel's database or its full backup",
+            "fa": "دیتابیس پنل یا بکاپ کاملش را آپلود کنید",
+            "ru": "Загрузите базу панели или её полную копию",
+        }
+        engines = PANELS[panel_id].supported_source_dbs
+        accept = [".db", ".sqlite3"] if "sqlite" in engines else []
+        accept += [".sql", ".gz", ".dump"] if engines != ["sqlite"] else []
+        if panel_id == "hiddify":
+            accept.append(".json")
         slots = [
-            _slot(
-                "database",
-                True,
-                accept=[".db", ".sqlite3"],
-                db_types=["sqlite"],
-                label={
-                    "en": "3X-UI database (x-ui.db)",
-                    "fa": "دیتابیس 3X-UI (x-ui.db)",
-                    "ru": "База 3X-UI (x-ui.db)",
-                },
-                hint={
-                    "en": "Upload the SQLite file only (.db / .sqlite3)",
-                    "fa": "فقط فایل SQLite را آپلود کنید (.db / .sqlite3)",
-                    "ru": "Загрузите только файл SQLite (.db / .sqlite3)",
-                },
-            ),
+            _slot("bundle_zip", False, exclusive=True),
+            _slot("database", True, accept=accept, db_types=engines, hint={
+                lang: f"{note}: {' / '.join(accept)}"
+                for lang, note in (("en", "Database file"), ("fa", "فایل دیتابیس"), ("ru", "Файл базы"))
+            }),
+            _slot("env", False),
+            _slot("certs", False),
         ]
-        if xui_live:
-            upload_mode = "optional"
-            reason = {
-                "en": "Live x-ui.db found — upload optional if migrating another backup",
-                "fa": "x-ui.db روی سرور یافت شد — آپلود بکاپ دیگر اختیاری است",
-                "ru": "x-ui.db на сервере найден — загрузка копии опциональна",
-            }
-        else:
-            upload_mode = "required"
-            reason = {
-                "en": "Upload x-ui.db from your 3X-UI server",
-                "fa": "فایل x-ui.db را از سرور 3X-UI آپلود کنید",
-                "ru": "Загрузите x-ui.db с сервера 3X-UI",
-            }
-
-    elif panel_id == "hiddify":
-        hiddify_json_slot = _slot(
-            "database",
-            not hiddify_live,
-            accept=[".json"],
-            db_types=["mysql", "mariadb"],
-            label={
-                "en": "Hiddify JSON backup",
-                "fa": "بکاپ JSON هیدیفای",
-                "ru": "JSON бэкап Hiddify",
-            },
-            hint={
-                "en": "Upload the panel JSON Export file only",
-                "fa": "فقط فایل JSON Export پنل را آپلود کنید",
-                "ru": "Загрузите только JSON Export панели",
-            },
-        )
-        if hiddify_live:
-            upload_mode = "optional"
-            reason = {
-                "en": "Live Hiddify found — JSON Export upload optional if migrating another backup",
-                "fa": "هیدیفای روی سرور یافت شد — آپلود بکاپ JSON اختیاری است",
-                "ru": "Hiddify на сервере найден — загрузка JSON опциональна",
-            }
-            slots = [hiddify_json_slot]
-        else:
-            upload_mode = "required"
-            reason = {
-                "en": "Upload Hiddify JSON Export backup",
-                "fa": "بکاپ JSON Export هیدیفای را آپلود کنید",
-                "ru": "Загрузите JSON Export Hiddify",
-            }
-            slots = [hiddify_json_slot]
+        if panel_id in ("marzneshin", "rebecca"):
+            slots.insert(3, _slot("xray_config", False))
 
     elif panel_id == "pasarguard":
         upload_mode = "optional"
@@ -210,12 +169,10 @@ def get_upload_requirements(
             _slot("database", False, accept=[".sqlite3", ".sql"], db_types=["sqlite", "mysql", "mariadb", "postgresql"]),
         ]
 
-    allow_zip = panel_id not in ("3x-ui", "hiddify")
-    allow_separate = panel_id not in ("3x-ui", "hiddify")
     return {
         "upload_mode": upload_mode,
-        "allow_zip": allow_zip,
-        "allow_separate": allow_separate,
+        "allow_zip": True,
+        "allow_separate": True,
         "reason": reason,
         "slots": slots,
     }
@@ -227,7 +184,7 @@ def _marzban_slots(source_db: str | None) -> list[dict]:
     if db == "sqlite":
         slots.append(_slot("database", True, accept=[".sqlite3", ".db"], db_types=["sqlite"]))
     else:
-        slots.append(_slot("database", True, accept=[".sql"], db_types=["mysql", "mariadb"]))
+        slots.append(_slot("database", True, accept=[".sql", ".gz"], db_types=["mysql", "mariadb"]))
     slots.extend([
         _slot("env", False),
         _slot("xray_config", False),

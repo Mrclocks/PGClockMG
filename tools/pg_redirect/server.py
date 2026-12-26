@@ -8,10 +8,11 @@ import signal
 import ssl
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 from .base_url import resolve_live_base
 from .config import ServerConfig, load_config
-from .mapping import build_redirect_url, load_path_index, path_only
+from .mapping import PathIndex, build_redirect_url, load_path_index, path_only
 
 log = logging.getLogger("pg_redirect")
 
@@ -36,7 +37,7 @@ async def _read_request(
     limit: int = 65536,
     timeout: float = READ_TIMEOUT,
 ) -> tuple[str, str]:
-    """Return (method, path) from the first request line; path excludes query."""
+    """Return (method, target) from the first request line; target keeps its query."""
     try:
         line = await asyncio.wait_for(reader.readline(), timeout)
     except (asyncio.TimeoutError, ValueError, OSError):
@@ -49,8 +50,8 @@ async def _read_request(
     if len(parts) < 2:
         return "", ""
     method, target = parts[0], parts[1]
-    # Strip query; also accept absolute-form targets (http://host/path)
-    path = target.split("?", 1)[0] or "/"
+    # Also accept absolute-form targets (http://host/path)
+    path = target or "/"
     if path.startswith("http://") or path.startswith("https://"):
         # authority + path — keep only the path portion
         rest = path.split("://", 1)[1]
@@ -81,7 +82,9 @@ class RedirectApp:
         self.config = config
         self.path_index = path_index
 
-    def lookup(self, path: str) -> str | None:
+    def lookup(self, path: str, query: str = "") -> str | None:
+        if isinstance(self.path_index, PathIndex):
+            return self.path_index.find(path, dict(parse_qsl(query)))
         if path in self.path_index:
             return self.path_index[path]
         if path != "/" and path.endswith("/"):
@@ -110,7 +113,8 @@ class RedirectApp:
     ) -> None:
         peer = writer.get_extra_info("peername")
         try:
-            method, path = await _read_request(reader)
+            method, target_path = await _read_request(reader)
+            path, _, query = target_path.partition("?")
             if not method:
                 writer.close()
                 await writer.wait_closed()
@@ -137,7 +141,7 @@ class RedirectApp:
                 await writer.drain()
                 return
 
-            mapped = self.lookup(path)
+            mapped = self.lookup(path, query)
             if not mapped:
                 log.info("404 %s %s peer=%s", method, path, peer)
                 resp = _http_response(

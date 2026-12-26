@@ -470,10 +470,9 @@ function copyEnvCmd(role) {
 function updateSourceCredentialsVisibility() {
   const box = document.getElementById('sourceDbCredentials');
   if (!box) return;
-  // Hiddify JSON migrate does not read source MySQL — no password UI
-  // SQLite never has a DB password — hide and clear any stale confirm state.
-  const needs = dbNeedsPassword(state.sourceDb)
-    && state.selectedPanel?.id !== 'hiddify';
+  // Only a live Marzban database needs a login; an upload is read in a temporary server.
+  const needs = dbNeedsPassword(state.sourceDb) && !state.uploadBundleId && !usesRedirect()
+    && !!state.detected?.marzban;
   box.classList.toggle('hidden', !needs);
   if (needs) {
     const portEl = document.getElementById('sourceDbPort');
@@ -497,8 +496,7 @@ function updateTargetCredentialsVisibility() {
   // Hiddify imports via panel container — no target DB password needed from user
   const needs = db
     && dbNeedsPassword(db)
-    && !needsPasarguardInstall()
-    && state.selectedPanel?.id !== 'hiddify';
+    && !needsPasarguardInstall();
   box.classList.toggle('hidden', !needs);
   if (needs) {
     applyTargetEnvDefaults();
@@ -643,6 +641,7 @@ function renderResourceCardInto(card, kind) {
       </div>
       <span class="upload-resource-badge tone-${tone}">${resourceProfileLabel(profile)}</span>
     </div>
+    <details class="upload-resource-more"${state._resourceOpen ? ' open' : ''}><summary>${t('step2.resourceDetails')}</summary>
     <div class="upload-resource-grid">
       <div class="upload-resource-item">
         <span class="upload-resource-label">${t('step2.resourceRam')}</span>
@@ -687,7 +686,9 @@ function renderResourceCardInto(card, kind) {
         <span class="toggle-label">${t('step2.resourceOverrideTitle')}</span>
         <span class="toggle-hint">${fmtMsg(t('step2.resourceOverrideHint'), { size: overrideLimit })}</span>
       </div>
-    </div>`;
+    </div>
+    </details>`;
+  card.querySelector('details').addEventListener('toggle', (e) => { state._resourceOpen = e.target.open; });
   const checkbox = card.querySelector(`#${checkboxId}`);
   if (checkbox) {
     checkbox.addEventListener('change', () => {
@@ -736,8 +737,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Paint UI text immediately — never wait on /api/* before i18n (mobile often
   // looks "empty" until a refresh when the first system-check is slow).
   setLang(state.lang);
-  if (typeof bindFinishModal === 'function') bindFinishModal();
-  if (typeof bindAppModal === 'function') bindAppModal();
+  bindAppModal();
+  bindHomeDrop();
   const drag = document.getElementById('uploadDragText');
   const sel = document.getElementById('uploadSelectText');
   if (drag) drag.textContent = t('step2.uploadDrag');
@@ -750,14 +751,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupUpload();
   setupCredentialListeners();
   updateStepButtons();
-  if (typeof showPhase === 'function') showPhase('welcome');
+  showPhase('welcome');
 
   await loadInfo();
   if (!state.systemCheck) await loadSystemCheck();
   // Re-apply after API data arrives (IP, version, checks)
   setLang(state.lang);
   updateStepButtons();
-  if (typeof showPhase === 'function' && state.phase) showPhase(state.phase);
+  if (state.phase !== 'migrate') showPhase(state.phase);
+  if (!openLinkedBackup()) resumeLastJob();
 });
 
 async function fetchJson(url, opts = {}, { retries = 2, timeoutMs = 20000 } = {}) {
@@ -814,22 +816,6 @@ function applySystemCheck(sys) {
   renderUploadResourceCard();
 }
 
-function renderIncompleteOperation(info) {
-  const el = document.getElementById('welcomeIncompleteOp');
-  if (!el) return;
-  if (!info) {
-    el.textContent = '';
-    el.classList.add('hidden');
-    return;
-  }
-  const path = info.pre_restore_path || info.pre_restore_backup_id || '';
-  const pathBit = path
-    ? String(t('welcome.incompleteOpPath') || '').replace('{path}', String(path))
-    : '';
-  el.textContent = String(t('welcome.incompleteOp') || '').replace('{path}', pathBit);
-  el.classList.remove('hidden');
-}
-
 async function loadInfo() {
   try {
     const data = await fetchJson('/api/info');
@@ -844,7 +830,10 @@ async function loadInfo() {
     if (data.pasarguard_install_guide) state.installGuide = data.pasarguard_install_guide;
     if (data.system) applySystemCheck(data.system);
     if (data.panel_access) state.panelAccess = data.panel_access;
-    renderIncompleteOperation(data.incomplete_operation || null);
+    state.installedPanels = data.installed_panels || [];
+    state.activeJob = data.active_job || null;
+    state.incompleteOperation = data.incomplete_operation || null;
+    refreshHome();
     renderUploadResourceCard();
   } catch (e) {
     console.error(e);
@@ -889,12 +878,6 @@ function canProceedStep2() {
     const db = detectMarzbanSourceDb();
     if (!db) return t('block.detectSourceDb');
     state.sourceDb = db;
-  } else if (panel?.id === 'hiddify') {
-    // JSON export — source engine is implicit; no manual DB/password
-    const detected = state.bundleStatus?.analysis?.detected_source_db
-      || state.uploadInfo?.analysis?.detected_source_db
-      || 'mysql';
-    state.sourceDb = detected;
   } else if (!state.sourceDb) {
     return t('block.noSourceDb');
   }
@@ -906,34 +889,23 @@ function canProceedStep2() {
   } else if (analysis?.detected_source_db === 'sqlite') {
     state.sourceDb = 'sqlite';
   }
-  const needsPwd = dbNeedsPassword(state.sourceDb);
+  const needsPwd = dbNeedsPassword(state.sourceDb) && !state.uploadBundleId && !usesRedirect();
   if (!needsPwd) {
     // SQLite / no-password engines: drop any leftover confirm gate state.
     clearSourcePasswordState();
   }
-  if (
-    needsPwd
-    && panel?.id !== 'hiddify'
-    && !hasDbCredentials('source')
-  ) {
+  if (needsPwd && !hasDbCredentials('source')) {
     if (!passwordCandidatesConfirmed('source')) {
       return t('block.passwordNotConfirmed');
     }
     return t('block.sourceCredsIncomplete');
   }
   if (!uploadSatisfied()) {
-    if (panel?.id === '3x-ui') return t('block.xuiDb');
     const zp = bundleZipProblem();
     if (zp && state.uploadMode !== 'separate') return zp;
     return t('block.uploadsIncomplete');
   }
-  if (
-    panel?.id !== 'hiddify'
-    && analysis?.detected_source_db
-    && state.sourceDb !== analysis.detected_source_db
-  ) {
-    return t('block.dbMismatch');
-  }
+  if (analysis?.detected_source_db) state.sourceDb = analysis.detected_source_db;
   return null;
 }
 
@@ -954,11 +926,7 @@ function canProceedStep3() {
   if (!db) return t('block.noTargetDbDetected');
   state.targetDb = db;
   if (needsPasarguardInstall()) return t('block.pasarguardMissing');
-  if (
-    state.selectedPanel?.id !== 'hiddify'
-    && dbNeedsPassword(db)
-    && !hasDbCredentials('target')
-  ) {
+  if (dbNeedsPassword(db) && !hasDbCredentials('target')) {
     if (!passwordCandidatesConfirmed('target')) {
       return t('block.passwordNotConfirmed');
     }
@@ -1096,6 +1064,11 @@ async function validateMigrationRequest() {
   }
 }
 
+/** Old links of this panel are kept through pg-redirect (Marzban links work as they are). */
+function usesRedirect() {
+  return state.selectedPanel?.subscription_mode === 'redirect';
+}
+
 function buildMigrationBody() {
   const src = readDbCredentials('source');
   const tgt = readDbCredentials('target');
@@ -1109,19 +1082,22 @@ function buildMigrationBody() {
     upload_id: state.uploadId,
     upload_bundle_id: state.uploadBundleId,
     install_redirect: installRedirect,
-    relocate_inbound_certs: document.getElementById('chkRelocateInboundCerts')?.checked ?? false,
     skip_bad_user_rows: document.getElementById('chkSkipBadUserRows')?.checked ?? true,
     disable_nodes_after_migrate: document.getElementById('chkMigrateDisableNodes')?.checked ?? true,
     marzban_mode: 'fresh',
   };
-  if (installRedirect && (state.selectedPanel?.id === '3x-ui' || state.selectedPanel?.id === 'hiddify')) {
-    const domain = document.getElementById('redirectDomain')?.value?.trim() || '';
-    const portRaw = document.getElementById('redirectPort')?.value?.trim();
+  if (installRedirect && usesRedirect()) {
+    // Only what the person typed: the server knows the panel's own address, port and scheme better.
+    const typed = (id) => {
+      const el = document.getElementById(id);
+      return el?.dataset.userEdited === '1' ? el.value.trim() : '';
+    };
+    const portRaw = typed('redirectPort');
+    const domain = typed('redirectDomain') || (portRaw && document.getElementById('redirectDomain').value.trim()) || '';
     const panelDomain = document.getElementById('panelDomain')?.value?.trim() || '';
     const port = portRaw ? parseInt(portRaw, 10) : null;
     body.redirect_domain = domain || null;
     body.redirect_port = Number.isFinite(port) ? port : null;
-    body.redirect_scheme = 'https';
     body.panel_domain = panelDomain || null;
     body.enable_certbot = document.getElementById('enableCertbot')?.checked ?? false;
   }
@@ -1132,7 +1108,7 @@ function syncRedirectFormUi() {
   const box = document.getElementById('redirectOption');
   const adv = document.getElementById('redirectAdvanced');
   const on = document.getElementById('installRedirect')?.checked ?? true;
-  const panelOk = state.selectedPanel?.id === '3x-ui' || state.selectedPanel?.id === 'hiddify';
+  const panelOk = usesRedirect();
   if (box) box.classList.toggle('hidden', !panelOk);
   if (adv) adv.classList.toggle('hidden', !on || !panelOk);
   const warn = document.getElementById('certbotPrereqWarn');
@@ -1326,23 +1302,6 @@ function renderSourceDbs() {
     return;
   }
 
-  if (panel.id === 'hiddify') {
-    const h2 = document.querySelector('#step2 h2');
-    const desc = document.querySelector('#step2 .desc');
-    if (h2) h2.textContent = t('step2.hiddifyH2') || t('step2.h2');
-    if (desc) desc.textContent = t('step2.hiddifyDesc') || t('step2.uploadDesc');
-    document.getElementById('marzbanSourceSection')?.classList.add('hidden');
-    const grid = document.getElementById('sourceDbGrid');
-    grid?.classList.add('hidden');
-    grid && (grid.innerHTML = '');
-    // Implicit source — Hiddify JSON export (no engine picker / password)
-    state.sourceDb = state.bundleStatus?.analysis?.detected_source_db || 'mysql';
-    updateSourceCredentialsVisibility();
-    renderUploadSection();
-    updateStepButtons();
-    return;
-  }
-
   document.getElementById('marzbanSourceSection')?.classList.add('hidden');
   const grid = document.getElementById('sourceDbGrid');
   grid.classList.remove('hidden');
@@ -1441,51 +1400,46 @@ function renderSummary() {
   const s = t('step4.summary');
   const names = { sqlite: 'SQLite', mysql: 'MySQL', mariadb: 'MariaDB', postgresql: 'PostgreSQL', timescaledb: 'TimescaleDB' };
 
-  const linkLabel = t(`sub.${panel.subscription_mode}`);
   const analysis = state.bundleStatus?.analysis || state.uploadInfo?.analysis;
-  let xuiSchemaRow = '';
-  if (panel.id === '3x-ui' && analysis?.xui_schema) {
-    const modern = !!(analysis.xui_schema_modern || analysis.xui_schema.modern);
-    const schemaLabel = modern ? t('step6.xuiSchemaModern') : t('step6.xuiSchemaLegacy');
-    xuiSchemaRow = `<div class="summary-row"><span class="summary-label">${s.xuiVersion || '3X-UI'}</span><span>${schemaLabel}</span></div>`;
-  }
+  const users = analysis?.database?.users;
+  const file = state.uploadInfo?.filename;
+  const origin = state.uploadId || state.uploadBundleId
+    ? (file || (state.bundleStatus?.mode === 'separate' ? t('upload.separateFiles') : t('upload.fullZip')))
+    : s.server;
+  const badge = panel.support_level === 'experimental'
+    ? ` <span class="support-badge support-experimental">${t('support.experimental')}</span>` : '';
+  const rows = [
+    [s.source, `${panelLatinName(panel)}${badge}`],
+    [s.sourceDb, names[state.sourceDb] || (state.sourceDb === 'json' ? 'JSON' : '—')],
+    [s.users, users != null ? Number(users).toLocaleString() : ''],
+    [s.targetDb, `PasarGuard · ${names[state.targetDb] || '—'}`],
+    [s.links, t(`sub.${panel.subscription_mode}`)],
+    [s.backup, `<span dir="auto">${escapeHtmlApp(origin)}</span>`],
+  ];
+  document.getElementById('migrationSummary').innerHTML = rows
+    .filter(([, value]) => value)
+    .map(([label, value]) => `<div class="summary-row"><span class="summary-label">${label}</span><span>${value}</span></div>`)
+    .join('');
 
-  document.getElementById('migrationSummary').innerHTML = `
-    <div class="summary-row"><span class="summary-label">${s.source}</span><span>${panelLatinName(panel)}</span></div>
-    <div class="summary-row"><span class="summary-label">${s.sourceDb}</span><span>${names[state.sourceDb] || '—'}</span></div>
-    ${xuiSchemaRow}
-    <div class="summary-row"><span class="summary-label">${panel.id === 'marzban' ? s.pgInstallDb : s.targetDb}</span><span>${names[state.targetDb] || '—'}</span></div>
-    <div class="summary-row"><span class="summary-label">${s.links}</span><span>${linkLabel}</span></div>
-    <div class="summary-row"><span class="summary-label">${s.backup}</span><span>${state.uploadInfo?.filename || state.bundleStatus?.mode === 'zip' ? t('upload.fullZip') : state.bundleStatus?.mode === 'separate' ? t('upload.separateFiles') : s.server}</span></div>`;
-
-  document.getElementById('redirectOption').classList.toggle(
-    'hidden',
-    panel.id !== '3x-ui' && panel.id !== 'hiddify',
-  );
+  document.getElementById('btnStep4Manual')?.classList.toggle('hidden', !state.smart);
   bindRedirectFormOnce();
   loadRedirectDefaults();
 
   const optBox = document.getElementById('migrateOptimizeOptions');
   const isMarzban = panel.id === 'marzban';
-  // Soft-skip is global for every migrate panel; cert relocate + disable nodes stay Marzban-only.
+  // Skipping broken rows is for every panel; only Marzban brings nodes along.
   if (optBox) optBox.classList.remove('hidden');
-  const relocateRow = document.getElementById('migrateRelocateCertsRow');
-  if (relocateRow) relocateRow.classList.toggle('hidden', !isMarzban);
   const disableNodesRow = document.getElementById('migrateDisableNodesRow');
   if (disableNodesRow) disableNodesRow.classList.toggle('hidden', !isMarzban);
   {
     const lang = state.lang;
     const s4 = (I18N[lang] || I18N.fa).step4 || {};
     const title = document.getElementById('migrateOptimizeTitle');
-    const lbl = document.getElementById('chkRelocateInboundCertsLabel');
-    const hint = document.getElementById('chkRelocateInboundCertsHint');
     const skipLbl = document.getElementById('chkSkipBadUserRowsLabel');
     const skipHint = document.getElementById('chkSkipBadUserRowsHint');
     const disLbl = document.getElementById('chkMigrateDisableNodesLabel');
     const disHint = document.getElementById('chkMigrateDisableNodesHint');
     if (title) title.textContent = s4.optimizeTitle || '';
-    if (lbl) lbl.textContent = s4.relocateInboundCerts || '';
-    if (hint) hint.textContent = s4.relocateInboundCertsHint || '';
     if (skipLbl) skipLbl.textContent = s4.skipBadUserRows || '';
     if (skipHint) skipHint.textContent = s4.skipBadUserRowsHint || '';
     if (disLbl) disLbl.textContent = s4.disableNodes || '';
@@ -1498,8 +1452,9 @@ function renderSummary() {
   }
 
   const warnEl = document.getElementById('finalWarnings');
-  const warnings = tr(panel.warnings, lang);
-  if (Array.isArray(warnings) && warnings.length) {
+  // The first two ask to install PasarGuard and to upload; here both are done.
+  const warnings = (tr(panel.warnings, lang) || []).slice(2);
+  if (warnings.length) {
     warnEl.innerHTML = warnings.map(w => `<p class="warn-line">${statusIcon('warn')}<span>${w}</span></p>`).join('');
     warnEl.classList.remove('hidden');
   } else warnEl.classList.add('hidden');
@@ -1518,14 +1473,9 @@ async function startMigration() {
       return;
     }
 
-    await goStep(5);
+    await goStep(5, { force: true });
     const terminal = document.getElementById('logTerminal');
     terminal.textContent = '';
-    if (typeof resetUiProgress === 'function') resetUiProgress('_migrateUiProgress');
-    const fill = document.getElementById('progressFill');
-    const text = document.getElementById('progressText');
-    if (fill) fill.style.width = '0%';
-    if (text) text.textContent = '0%';
 
     const body = buildMigrationBody();
 
@@ -1552,8 +1502,7 @@ async function startMigration() {
       showError(typeof msg === 'string' ? msg : JSON.stringify(msg));
       return;
     }
-    state.jobId = data.job_id;
-    connectWebSocket(data.job_id);
+    watchMigration(data.job_id);
   } catch (e) {
     showError(e.message);
   } finally {
@@ -1563,65 +1512,10 @@ async function startMigration() {
   }
 }
 
-function connectWebSocket(jobId) {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws/migrate/${jobId}`);
-  state._migrateWs = ws;
-  let finished = false;
-  const terminal = document.getElementById('logTerminal');
-
-  const finishOnce = (ok, payload, errMsg) => {
-    if (finished) return;
-    finished = true;
-    state._migrateWs = null;
-    try {
-      if (ok) void showSuccess(payload);
-      else void showError(errMsg || payload?.error || 'Error', terminal?.textContent || '');
-    } catch (e) {
-      console.error('migrate finish handler failed:', e);
-      void showError(e.message || 'Error', terminal?.textContent || '');
-    }
-  };
-
-  ws.onmessage = (ev) => {
-    let msg;
-    try {
-      msg = JSON.parse(ev.data);
-    } catch (e) {
-      console.error('migrate ws bad json:', e);
-      return;
-    }
-    if (msg.type === 'log') {
-      terminal.textContent += msg.message + '\n';
-      terminal.scrollTop = terminal.scrollHeight;
-    }
-    if (msg.type === 'status') {
-      if (typeof applyUiProgress === 'function') {
-        applyUiProgress(
-          document.getElementById('progressFill'),
-          document.getElementById('progressText'),
-          msg.progress,
-          '_migrateUiProgress',
-        );
-      } else {
-        document.getElementById('progressFill').style.width = msg.progress + '%';
-        document.getElementById('progressText').textContent = msg.progress + '%';
-      }
-      if (msg.message) document.getElementById('statusMsg').textContent = msg.message;
-      maybePromptJobChoice(jobId, msg.pending_choice);
-      // Safety net: terminal status without a following `done` frame.
-      if (msg.status === 'success' && !msg.result?.error) finishOnce(true, msg.result);
-      else if (msg.status === 'error' || msg.result?.error) {
-        finishOnce(false, msg.result, msg.result?.error || msg.message || 'Error');
-      }
-    }
-    if (msg.type === 'done') {
-      if (msg.status === 'success' && !msg.result?.error) finishOnce(true, msg.result);
-      else finishOnce(false, msg.result, msg.result?.error || msg.message || 'Error');
-    }
-  };
-  ws.onerror = () => { if (!finished) pollStatus(jobId); };
-  ws.onclose = () => { if (!finished) pollStatus(jobId); };
+/** Same data, same choices: only the confirmation is shown again. */
+function retryMigration() {
+  if (state.selectedPanel && state.sourceDb && state.targetDb) goStep(4, { force: true });
+  else showPhase('welcome');
 }
 
 // Interactive question from the running job (e.g. which backup DB to restore).
@@ -1661,89 +1555,6 @@ function maybePromptJobChoice(jobId, pc, base = '/api/migrate') {
   document.body.appendChild(overlay);
 }
 
-function stopMigrationPoll() {
-  try { state._migrateWs?.close(); } catch (e) { /* ignore */ }
-  state._migrateWs = null;
-  if (state._migratePollInterval) {
-    clearInterval(state._migratePollInterval);
-    state._migratePollInterval = null;
-  }
-}
-window.stopMigrationPoll = stopMigrationPoll;
-
-async function pollStatus(jobId) {
-  const terminal = document.getElementById('logTerminal');
-  const cursor = { lastLen: 0 };
-  if (terminal) terminal.textContent = '';
-  if (state._migratePollInterval) clearInterval(state._migratePollInterval);
-  const interval = setInterval(async () => {
-    try {
-      const res = await fetch(`/api/migrate/${jobId}?since=${cursor.lastLen}`);
-      const data = await res.json();
-      if (typeof applyUiProgress === 'function') {
-        applyUiProgress(
-          document.getElementById('progressFill'),
-          document.getElementById('progressText'),
-          data.progress,
-          '_migrateUiProgress',
-        );
-      } else {
-        document.getElementById('progressFill').style.width = data.progress + '%';
-        document.getElementById('progressText').textContent = data.progress + '%';
-      }
-      if (data.message) document.getElementById('statusMsg').textContent = data.message;
-      maybePromptJobChoice(jobId, data.pending_choice);
-      appendMigrateLogs(terminal, data.logs, cursor, data);
-      if (data.status === 'success' && !data.result?.error) {
-        clearInterval(interval);
-        state._migratePollInterval = null;
-        void showSuccess(data.result);
-      }
-      if (data.status === 'error' || data.result?.error) {
-        clearInterval(interval);
-        state._migratePollInterval = null;
-        const explain = data.result?.error_explain;
-        const lang = state.lang || 'fa';
-        const msg = explain
-          ? ((lang === 'fa' ? explain.fa : lang === 'ru' ? explain.ru : explain.en)
-            || explain.fa || explain.en || data.message)
-          : (data.result?.error || data.message);
-        const causes = explain
-          ? (lang === 'fa' ? explain.causes_fa : lang === 'ru' ? (explain.causes_ru || explain.causes_en) : explain.causes_en)
-            || explain.causes_fa || []
-          : [];
-        const causeText = causes.length
-          ? `\n\n${causes.map((c) => `• ${c}`).join('\n')}`
-          : '';
-        const tech = explain?.detail || '';
-        const errLogs = (data.logs || [])
-          .filter((l) => /error|fail|denied|fatal|panic/i.test(String(l)))
-          .slice(-40)
-          .join('\n');
-        void showError(`${msg}${causeText}`, tech || errLogs);
-      }
-    } catch (e) { /* retry */ }
-  }, 1500);
-  state._migratePollInterval = interval;
-}
-
-function appendMigrateLogs(terminal, logs, cursor, data) {
-  if (!terminal || !Array.isArray(logs) || !logs.length) return;
-  const start = Number.isInteger(data?.log_start) ? data.log_start : 0;
-  const total = Number.isInteger(data?.log_total) ? data.log_total : start + logs.length;
-  if (total <= cursor.lastLen) return;
-  const skip = Math.max(0, cursor.lastLen - start);
-  if (skip >= logs.length) {
-    cursor.lastLen = total;
-    return;
-  }
-  const chunk = logs.slice(skip).join('\n');
-  const prefix = terminal.textContent ? '\n' : '';
-  terminal.appendChild(document.createTextNode(prefix + chunk));
-  cursor.lastLen = total;
-  terminal.scrollTop = terminal.scrollHeight;
-}
-
 function transferTableLabel(tableId) {
   const key = `step6.transferTables.${tableId}`;
   const lbl = t(key);
@@ -1766,7 +1577,8 @@ function renderPostMigrateSection(result) {
   if (!section || !tipEl || !grid) return;
 
   const panelId = state.selectedPanel?.id;
-  const showGroupTip = panelId === 'marzban' || panelId === 'pasarguard';
+  const groups = (result?.transfer_summary || []).find((row) => row.table === 'groups');
+  const showGroupTip = (panelId === 'marzban' || panelId === 'pasarguard') && !(Number(groups?.count) > 0);
   const report = result?.copy_report;
   const incomplete = report?.incomplete || [];
   const rowSkips = report?.row_skips || result?.skip_report || {};
@@ -1861,7 +1673,7 @@ async function showSuccess(result) {
   if (mode === 'native') {
     msgKey = 'successLinks';
   } else if (mode === 'redirect' && result?.redirect_installed !== false) {
-    msgKey = 'successRedirect';
+    msgKey = result.redirect_selftest?.ok && !result.panel_local_only ? 'successRedirect' : 'successRedirectCheck';
   }
   document.getElementById('resultMessage').textContent = t(`step6.${msgKey}`);
 
@@ -1883,7 +1695,8 @@ async function showSuccess(result) {
 
   const tipsEl = document.getElementById('resultPostSuccessTips');
   if (tipsEl) {
-    const tips = [`<p class="warn-line">${statusIcon('warn')}<span>${t('step6.disableOldPanelTip')}</span></p>`];
+    const tips = result?.old_panel_stopped ? []
+      : [`<p class="warn-line">${statusIcon('warn')}<span>${t('step6.disableOldPanelTip')}</span></p>`];
     if (result?.nodes_disabled) {
       tips.push(`<p class="info-note">${t('step6.nodesDisabledNote')}</p>`);
     }
@@ -1897,40 +1710,18 @@ async function showSuccess(result) {
     if (Array.isArray(clears) && clears.length) {
       tips.push(`<p class="info-note">${statusIcon('warn')}<span>${t('step6.valueClearsNote')}: ${clears.length}</span></p>`);
     }
-    if (state.selectedPanel?.id === 'hiddify' || result?.scope === 'users_redirect_only') {
-      tips.push(`<p class="info-note">${statusIcon('warn')}<span>${t('step6.hiddifyScopeNote')}</span></p>`);
-      const derived = Number(result?.trojan_password_derived_count || 0);
-      if (derived > 0) {
-        tips.push(
-          `<p class="info-note">${statusIcon('warn')}<span>${String(t('step6.hiddifyTrojanDerived') || '').replace('{count}', String(derived))}</span></p>`,
-        );
-      }
-    }
+    tips.push(...certificateNotes(result));
+    if (Number(result?.attempts || 1) > 1) tips.push(`<p class="info-note">${statusIcon('ok')}<span>${t('job.repaired')}</span></p>`);
     tipsEl.innerHTML = tips.join('');
     tipsEl.classList.remove('hidden');
   }
 
   let details = '';
-  // 3X-UI: show detected DB generation (modern vs legacy) on final confirm
-  if (state.selectedPanel?.id === '3x-ui' || result?.xui_schema) {
-    const modern = !!(result?.xui_schema_modern || result?.xui_schema === 'modern');
-    const schemaLabel = modern ? t('step6.xuiSchemaModern') : t('step6.xuiSchemaLegacy');
-    details += `<p class="status-inline">${statusIcon('ok')} <span>${schemaLabel}</span></p>`;
-    details += `<p class="warn-line">${statusIcon('warn')}<span>${t('step6.xuiOldSubPortWarn')}</span></p>`;
-    details += `<p class="warn-line">${statusIcon('warn')}<span>${t('step6.xuiTlsStripNote')}</span></p>`;
-    const seeded = Number(result?.hosts_seeded || 0);
-    if (seeded > 0) {
-      details += `<p class="status-inline">${statusIcon('ok')} <span>${String(t('step6.xuiHostsSeeded') || '').replace('{count}', String(seeded))}</span></p>`;
-    }
-    if (result?.admin_skipped_reason === 'no-xui-admin-password') {
-      details += `<p class="warn-line">${statusIcon('warn')}<span>${t('step6.xuiAdminSkipped')}</span></p>`;
-    }
-  }
   const warnings = result?.warnings;
   if (warnings) {
     const w = tr(warnings, state.lang);
     if (Array.isArray(w) && w.length) {
-      details += '<ul>' + w.map(x => `<li class="warn-line">${statusIcon('warn')}<span>${x}</span></li>`).join('') + '</ul>';
+      details += '<ul>' + w.map(x => `<li class="warn-line">${statusIcon('warn')}<span>${escapeHtmlApp(x)}</span></li>`).join('') + '</ul>';
     }
   }
   const panelBootWarn = result?.panel_boot_warning;
@@ -1989,10 +1780,7 @@ function resolveOwnerTempKeyCmd(result) {
 function renderOwnerGuideBox(result) {
   const box = document.getElementById('ownerGuideBox');
   if (!box) return;
-  const show = !!(
-    result?.show_owner_guide
-    || state.selectedPanel?.id === 'hiddify'
-  );
+  const show = !!result?.show_owner_guide;
   if (!show) {
     box.classList.add('hidden');
     box.innerHTML = '';
@@ -2021,25 +1809,17 @@ function renderOwnerGuideBox(result) {
 function renderRedirectVerifyBox(result) {
   const box = document.getElementById('redirectVerifyBox');
   if (!box) return;
-  const show = !!(
-    result?.redirect_installed
-    || result?.subscription_mode === 'redirect'
-    || state.selectedPanel?.id === '3x-ui'
-    || state.selectedPanel?.id === 'hiddify'
-  );
+  // Links that passed the test need no commands to test them.
+  const show = !!result?.redirect_installed && !result?.redirect_selftest?.ok;
   if (!show) {
     box.classList.add('hidden');
     box.innerHTML = '';
     return;
   }
-  const redirPort = result?.redirect_port || (state.selectedPanel?.id === 'hiddify' ? 443 : 2096);
+  const redirPort = result?.redirect_port || 2096;
   const redirPath = String(result?.redirect_path || 'sub').replace(/^\/+|\/+$/g, '') || 'sub';
   const sampleOld = String(result?.redirect_sample_old || '').trim();
-  const isHiddify = state.selectedPanel?.id === 'hiddify' || result?.summary?.panel === 'hiddify';
-  const probePath = sampleOld
-    || (isHiddify
-      ? `/${redirPath}/YOUR_USER_UUID`
-      : `/${redirPath}/YOUR_OLD_SUB_ID`);
+  const probePath = sampleOld || `/${redirPath}/…`;
   const extraPorts = Array.isArray(result?.redirect_extra_ports)
     ? result.redirect_extra_ports.filter((p) => Number(p) && Number(p) !== Number(redirPort))
     : [];
@@ -2065,12 +1845,13 @@ function renderRedirectVerifyBox(result) {
   });
 }
 
-async function showError(msg, logs) {
+async function showError(msg, logs, result) {
   await goStep(6, { force: true });
+  renderRollback('errorRollback', result);
   document.getElementById('resultError').classList.remove('hidden');
   document.getElementById('resultSuccess').classList.add('hidden');
   document.getElementById('errorMessage').textContent = msg;
-  if (logs) document.getElementById('errorLog').textContent = logs;
+  document.getElementById('errorLog').textContent = logs || '';
   const tipsEl = document.getElementById('resultPostSuccessTips');
   if (tipsEl) {
     tipsEl.classList.add('hidden');
@@ -2291,15 +2072,10 @@ async function renderUploadSection() {
   }
 
   const reqs = state.uploadRequirements;
-  const uploadWarnClear = document.getElementById('uploadPanelWarn');
   if (reqs.upload_mode === 'none') {
     section.classList.add('hidden');
     notNeeded?.classList.remove('hidden');
     if (notNeeded) notNeeded.textContent = tr(reqs.reason, state.lang);
-    if (uploadWarnClear) {
-      uploadWarnClear.classList.add('hidden');
-      uploadWarnClear.innerHTML = '';
-    }
     state.bundleStatus = { complete: true, ok: true };
     updateStepButtons();
     return;
@@ -2312,47 +2088,23 @@ async function renderUploadSection() {
   document.getElementById('uploadSectionDesc').textContent = uploadDesc;
   renderUploadResourceCard();
 
-  const uploadWarn = document.getElementById('uploadPanelWarn');
-  if (uploadWarn) {
-    if (panel.id === '3x-ui') {
-      uploadWarn.classList.remove('hidden');
-      uploadWarn.innerHTML = `<p class="warn-line">${statusIcon('warn')}<span>${t('step2.xuiCertWarn')}</span></p>`;
-    } else {
-      uploadWarn.classList.add('hidden');
-      uploadWarn.innerHTML = '';
-    }
-  }
-
   document.getElementById('uploadDragText').textContent = t('step2.uploadDrag');
   document.getElementById('uploadSelectText').textContent = t('step2.uploadSelect');
   document.getElementById('uploadModeZip').textContent = t('upload.modeZip');
   document.getElementById('uploadModeSeparate').textContent = t('upload.modeSeparate');
 
-  const isXuiDbOnly = panel.id === '3x-ui';
-  const isHiddifyJsonOnly = panel.id === 'hiddify';
-  const isSingleFileUpload = isXuiDbOnly || isHiddifyJsonOnly;
-  const modeTabs = document.getElementById('uploadModeTabs');
+  // One slot (every panel but Marzban): a single drop zone without tabs.
+  const single = (reqs.slots || []).length === 1 ? reqs.slots[0] : null;
   const zipInput = document.getElementById('fileInputZip');
-  if (isSingleFileUpload) {
-    state.uploadPrimarySlot = 'database';
-    state.uploadMode = 'zip'; // reuse single dropzone panel
-    modeTabs?.classList.add('hidden');
-    document.getElementById('uploadZipPanel')?.classList.remove('hidden');
-    document.getElementById('uploadSeparatePanel')?.classList.add('hidden');
-    if (zipInput) {
-      zipInput.accept = isHiddifyJsonOnly ? '.json,application/json' : '.db,.sqlite3';
-    }
-  } else {
-    state.uploadPrimarySlot = 'bundle_zip';
-    modeTabs?.classList.remove('hidden');
-    if (zipInput) zipInput.accept = '.zip,.tar.gz,.tgz,.gz,.tar';
-    setUploadMode(state.uploadMode);
-  }
+  document.getElementById('uploadModeTabs')?.classList.toggle('hidden', !!single);
+  state.uploadPrimarySlot = single ? single.id : 'bundle_zip';
+  setUploadMode(single ? 'zip' : state.uploadMode);
+  if (zipInput) zipInput.accept = (single?.accept || ['.zip', '.tar.gz', '.tgz', '.gz', '.tar']).join(',');
   bindZipUploadZone();
 
   const slotsEl = document.getElementById('uploadSlots');
   if (slotsEl) {
-    const separateSlots = isSingleFileUpload
+    const separateSlots = single
       ? []
       : (reqs.slots || []).filter(s => s.id !== 'bundle_zip');
     slotsEl.innerHTML = separateSlots.map(s => {
@@ -2450,6 +2202,7 @@ async function uploadSlotFile(slot, file, parts = null) {
       });
     });
     state.uploadBundleId = data.bundle_id;
+    state.uploadId = null;
     state.bundleStatus = data.bundle_status;
     state.uploadInfo = data.slot_meta;
 
@@ -2458,7 +2211,6 @@ async function uploadSlotFile(slot, file, parts = null) {
 
     applyBundleAnalysis(bs);
     renderUploadSection();
-    renderBundleStatus(bs);
 
     if (isPrimaryZone) {
       document.getElementById('uploadZone')?.classList.add('hidden');
@@ -2506,29 +2258,12 @@ function applyBundleAnalysis(bs) {
   } else if (a.detected_source_db === 'sqlite') {
     state.sourceDb = 'sqlite';
     clearSourcePasswordState();
-    if (state.selectedPanel?.id === 'hiddify') {
-      updateSourceCredentialsVisibility();
-    } else if (document.querySelector('#sourceDbGrid .db-card')) {
+    if (document.querySelector('#sourceDbGrid .db-card')) {
       selectSourceDb('sqlite');
     }
-  } else if (state.selectedPanel?.id === 'hiddify') {
-    state.sourceDb = a.detected_source_db || 'mysql';
-    updateSourceCredentialsVisibility();
   } else if (a.detected_source_db && document.querySelector('#sourceDbGrid .db-card')) {
     selectSourceDb(a.detected_source_db);
   }
   updateSourceCredentialsVisibility();
-}
-
-function renderBundleStatus(bs) {
-  const el = document.getElementById('uploadBundleStatus');
-  if (!el) return;
-  // Slot checklist boxes removed — uploadStatus already shows success/waiting.
-  el.innerHTML = '';
-  el.classList.add('hidden');
-}
-
-async function uploadFile(file) {
-  return uploadSlotFile('bundle_zip', file);
 }
 

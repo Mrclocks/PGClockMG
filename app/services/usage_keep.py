@@ -72,31 +72,6 @@ def _sqlite_has_room(db: sqlite3.Connection) -> bool:
         return True  # cannot tell — let the copy itself decide
 
 
-def stash_sqlite(db: sqlite3.Connection, table: str) -> bool:
-    """Copy ``table`` aside. True only when the copy is complete."""
-    try:
-        keep = keep_name(table)
-        if not _sqlite_has_room(db):
-            return False
-        if _sqlite_has(db, keep):
-            # leftover from an interrupted run: keep it, append what is still live
-            cols = [c for c in _sqlite_cols(db, table) if c in set(_sqlite_cols(db, keep))]
-            if not cols:
-                return False  # nothing could be copied — the table must not be emptied
-            col_sql = ", ".join(f'"{c}"' for c in cols)
-            db.execute(f'INSERT INTO "{keep}" ({col_sql}) SELECT {col_sql} FROM "{_ident(table)}"')
-        else:
-            db.execute(f'CREATE TABLE "{keep}" AS SELECT * FROM "{_ident(table)}"')
-        db.commit()
-        return True
-    except Exception:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return False
-
-
 def stash_and_clear_sqlite(db: sqlite3.Connection, table: str) -> bool:
     """Copy ``table`` aside and empty it in ONE transaction.
 

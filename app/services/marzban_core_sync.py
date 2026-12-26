@@ -21,12 +21,62 @@ from typing import Any, Callable
 
 from app.config import PASARGUARD_DATA, PASARGUARD_ENV
 from app.services.env_migration import _set_env_var_simple
-from app.services.marzban_inbound_certs import load_xray_config
 
 LogFn = Callable[[str], None]
 
 PINNED_XRAY_PATH = "/var/lib/pasarguard/xray_config.json"
 _MIN_XRAY_BYTES = 64
+
+
+def strip_json_comments(text: str) -> str:
+    """Best-effort strip of // and /* */ comments from xray JSON."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def load_xray_config(text: str) -> dict[str, Any]:
+    raw = text.lstrip("\ufeff")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = json.loads(strip_json_comments(raw))
+    if not isinstance(data, dict):
+        raise ValueError("xray_config root must be an object")
+    return data
 
 
 def xray_config_path() -> Path:

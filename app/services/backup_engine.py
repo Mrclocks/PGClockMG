@@ -20,6 +20,7 @@ from typing import Callable
 
 from app.config import (
     BACKUP_DIR,
+    PG_BACKUP_INSTALL_DIR,
     BACKUP_JOBS_DIR,
     PASARGUARD_DATA,
     PASARGUARD_DIR,
@@ -429,11 +430,15 @@ def resolve_backup_manifest(path: Path) -> dict:
     return _enrich_manifest_from_zip(path, meta)
 
 
-def list_backup_files() -> list[dict]:
+def server_backup_dirs() -> list[Path]:
+    """The wizard's own folder and the backup panel's, which is a separate install."""
+    return list(dict.fromkeys([BACKUP_DIR, PG_BACKUP_INSTALL_DIR / "backups"]))
+
+
+def list_backup_files(folders: list[Path] | None = None) -> list[dict]:
     items: list[dict] = []
-    if not BACKUP_DIR.is_dir():
-        return items
-    for path in sorted(BACKUP_DIR.glob("pgclockmg-*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
+    found = {p.name: p for d in reversed(folders or [BACKUP_DIR]) for p in d.glob("pgclockmg-*.zip")}
+    for path in sorted(found.values(), key=lambda p: p.stat().st_mtime, reverse=True):
         meta = resolve_backup_manifest(path)
         st = path.stat()
         items.append({
@@ -446,19 +451,47 @@ def list_backup_files() -> list[dict]:
     return items
 
 
-def resolve_backup_path(backup_id: str) -> Path | None:
+def resolve_backup_path(backup_id: str, folders: list[Path] | None = None) -> Path | None:
     if not backup_id or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", backup_id):
         return None
     # accept with or without .zip
     name = backup_id if backup_id.endswith(".zip") else f"{backup_id}.zip"
-    path = BACKUP_DIR / name
+    return next((d / name for d in folders or [BACKUP_DIR] if (d / name).is_file()), None)
+
+
+def test_backup_file(backup_id: str) -> dict | None:
+    """Restore a stored backup into a throwaway database and remember the result."""
+    from app.services.backup_check import restore_test
+
+    path = resolve_backup_path(backup_id)
+    if not path:
+        return None
+    result = restore_test(path)
     if path.is_file():
-        return path
-    # also allow stem match for pgclockmg-...
-    for cand in BACKUP_DIR.glob("pgclockmg-*.zip"):
-        if cand.stem == backup_id or cand.name == backup_id:
-            return cand
-    return None
+        _write_sidecar_meta(path, resolve_backup_manifest(path) | {"restore_test": result})
+    return result
+
+
+def add_backup_file(source) -> dict:
+    """Store an uploaded backup next to the others, once it has proved to be one."""
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = BACKUP_DIR / f"pgclockmg-{_stamp()}-upload.zip"
+    partial = out_path.with_suffix(".zip.partial")
+    try:
+        with partial.open("wb") as out:
+            shutil.copyfileobj(source, out, 1024 * 1024)
+        verified = verify_backup_archive(partial)
+        if not verified.get("ok"):
+            raise ValueError(verified.get("error") or "bad_zip")
+        os.replace(partial, out_path)
+    finally:
+        partial.unlink(missing_ok=True)
+    meta = _enrich_manifest_from_zip(out_path, {}) | {
+        "trigger": "upload", "sha256": verified["sha256"], "size_bytes": verified["size_bytes"],
+        "filename": out_path.name, "verified": True, "verified_at": verified["verified_at"],
+    }
+    _write_sidecar_meta(out_path, meta)
+    return {"id": out_path.stem, "filename": out_path.name}
 
 
 def delete_backup_file(backup_id: str) -> bool:
@@ -982,6 +1015,7 @@ def _dump_postgres(db_type: str, dest: Path, job: dict) -> None:
     if not creds:
         raise RuntimeError("No PostgreSQL credentials found in PasarGuard .env")
     last_err = ""
+    refused = ("password authentication failed", "does not exist")  # a wrong guess, not the cause
     tried: set[tuple[str, str]] = set()
     for user_raw, password, database_raw in creds:
         try:
@@ -1050,9 +1084,10 @@ def _dump_postgres(db_type: str, dest: Path, job: dict) -> None:
                     pass
             _log(job, f"pg_dump ok (as {user})")
             return
-        last_err = (err or b"").decode("utf-8", errors="replace")[-1500:]
-        if "password authentication failed" in last_err.lower() or "role" in last_err.lower():
-            continue
+        found = (err or b"").decode("utf-8", errors="replace")[-1500:]
+        wrong_login = "FATAL" in found and any(x in found for x in refused)
+        if found and (not last_err or not wrong_login):
+            last_err = found
     raise RuntimeError(last_err or "pg_dump failed")
 
 
@@ -1190,6 +1225,19 @@ def _collect_extra_files(staging: Path, job: dict) -> None:
         _copy_tree_filtered(certs, data_root / "certs", skipped=skipped)
         _log(job, f"Included certs/ from {certs}")
 
+    # The panel's own certificate may live outside (certbot folder mounted in compose).
+    env = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
+    outside = [
+        Path(p) for p in (read_env_var(env, "UVICORN_SSL_CERTFILE"), read_env_var(env, "UVICORN_SSL_KEYFILE"))
+        if p and not p.startswith("/var/lib/pasarguard/") and Path(p).is_file()
+    ]
+    if len(outside) == 2:
+        target = staging / "certs" / outside[0].parent.name
+        target.mkdir(parents=True, exist_ok=True)
+        for path in outside:
+            shutil.copy2(path, target / path.name)
+        _log(job, f"Included the panel certificate from {outside[0].parent}")
+
     templates = PASARGUARD_DATA / "templates"
     if templates.is_dir():
         _copy_tree_filtered(templates, staging / "templates", skipped=skipped)
@@ -1251,6 +1299,41 @@ def _collect_extra_files(staging: Path, job: dict) -> None:
 
 
 
+def _component_versions(db_type: str, dump_path: Path) -> dict[str, str]:
+    """What this backup came from: panel image, database server, extension, schema revision."""
+    found: dict[str, str] = {}
+    ok, image = _run(["docker", "compose", *compose_file_prefix(), "images", "--format", "json", "pasarguard"],
+                     cwd=str(PASARGUARD_DIR), timeout=30)
+    if ok:
+        try:
+            rows = json.loads(image[image.index("["):])
+            found["panel_image"] = f"{rows[0]['Repository']}:{rows[0]['Tag']}"
+            found["panel_image_id"] = str(rows[0]["ID"])[:19]
+        except (ValueError, LookupError, TypeError):
+            pass
+    if db_type == "sqlite":
+        try:
+            with _sqlite_connect_ro(dump_path, timeout=10) as db:
+                found["schema"] = db.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        except (sqlite3.Error, TypeError):
+            pass
+        found["database"] = f"sqlite {sqlite3.sqlite_version}"
+        return found
+    from app.services.sql_dump_counts import dump_versions
+
+    found |= dump_versions(dump_path)
+    if db_type == "timescaledb":  # the dump does not say it, and a restore needs the same version
+        for user, password, database in _pg_count_credentials(db_type):
+            ok, out = _run([*_compose_exec_base(), "-e", f"PGPASSWORD={password}", resolve_db_service(db_type) or db_type,
+                            "psql", "-U", user, "-d", database, "-tAc",
+                            "SELECT extversion FROM pg_extension WHERE extname='timescaledb'"],
+                           cwd=str(PASARGUARD_DIR), timeout=30)
+            if ok and out.strip():
+                found["timescaledb"] = out.strip().splitlines()[-1]
+                break
+    return found
+
+
 def _reject_if_panel_busy(*, trigger: str) -> dict | None:
     """Block manual/scheduled creates while restore/migrate holds the disk lock.
 
@@ -1278,6 +1361,9 @@ def create_backup_bundle(*, trigger: str = "manual") -> dict:
     if blocked is not None:
         blocked["job_id"] = uuid.uuid4().hex[:12]
         return blocked
+    for left in BACKUP_DIR.glob("*.zip.partial"):  # a crash or power cut during writing
+        if time.time() - left.stat().st_mtime > 6 * 3600:
+            left.unlink(missing_ok=True)
     job_id = uuid.uuid4().hex[:12]
     with _jobs_lock:
         _jobs[job_id] = {
@@ -1445,6 +1531,7 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
         return dict(job)
 
     staging: Path | None = None
+    partial: Path | None = None
     try:
         if not is_pasarguard_installed():
             raise RuntimeError("PasarGuard is not installed on this server")
@@ -1490,6 +1577,11 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
                 raise RuntimeError(
                     f"Database dump missing, empty, or incomplete: {dump_path.name}"
                 )
+        from app.services.core_certs import collect_outside
+
+        outside = collect_outside(dump_path, staging)
+        if outside:
+            _log(job, f"Included {len(outside)} certificate file(s) the cores use outside the panel folder")
         _set_progress(job, 55, f"Dump ready: {dump_path.name} ({dump_path.stat().st_size} bytes)")
 
         stats = live_panel_stats()
@@ -1554,12 +1646,14 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
 
         manifest = {
             "format": "pgclockmg-full-bundle",
-            "format_version": 1,
+            "format_version": 2,
             "created_at": _utc_now(),
             "trigger": trigger,
             "hostname": os.uname().nodename if hasattr(os, "uname") else "",
             "pasarguard_version": version,
             "db_type": db_type,
+            "versions": _component_versions(db_type, dump_path),
+            "dump_sha256": _sha256_file(dump_path),
             "counts": {k: counts.get(k) for k in STAT_TABLES},
             **({"warnings": warnings, "skipped_files": skipped_files[:50]} if warnings else {}),
             "files": sorted(str(p.relative_to(staging)) for p in staging.rglob("*") if p.is_file()),
@@ -1573,49 +1667,38 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
         filename = f"pgclockmg-{_stamp()}.zip"
         out_path = BACKUP_DIR / filename
         _set_progress(job, 72, f"Writing zip {filename}…")
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
+        # A half-written archive must never appear in the list: the final name comes last.
+        partial = out_path.with_suffix(".zip.partial")
+        with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
             for path in staging.rglob("*"):
                 if path.is_file():
                     zf.write(path, arcname=str(path.relative_to(staging)))
+        with partial.open("rb+") as fh:
+            os.fsync(fh.fileno())
 
-        digest = _sha256_file(out_path)
-        manifest["sha256"] = digest
-        manifest["size_bytes"] = out_path.stat().st_size
-        manifest["filename"] = filename
-        _write_sidecar_meta(out_path, manifest)
         _set_progress(job, 86, "Verifying backup archive…")
+        verified = verify_backup_archive(partial)
+        if not verified.get("ok"):
+            raise RuntimeError(f"Backup integrity check failed: {verified.get('error')}")
+        digest = verified["sha256"]
+        manifest |= {
+            "sha256": digest, "size_bytes": verified["size_bytes"], "filename": filename,
+            "verified": True, "verified_at": verified["verified_at"], "crc_ok": True,
+        }
+        _set_progress(job, 88, "Integrity OK (sha256 + zip CRC)")
 
         from app.services.backup_settings import load_settings as _load_settings
 
-        integrity_cfg = ((_load_settings().get("integrity") or {}))
-        do_verify = bool(integrity_cfg.get("verify_after_create", True))
-        if do_verify:
-            verified = verify_backup_archive(out_path, expected_sha256=digest)
-            if not verified.get("ok"):
-                try:
-                    out_path.unlink(missing_ok=True)
-                    out_path.with_suffix(out_path.suffix + ".json").unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise RuntimeError(f"Backup integrity check failed: {verified.get('error')}")
-            manifest["verified"] = True
-            manifest["verified_at"] = verified.get("verified_at")
-            manifest["crc_ok"] = True
-            _write_sidecar_meta(out_path, manifest)
-            _set_progress(job, 88, "Integrity OK (sha256 + zip CRC)")
-        else:
-            with zipfile.ZipFile(out_path, "r") as zf:
-                names = set(zf.namelist())
-            if ".env" not in names and not any(n.endswith("/.env") for n in names):
-                raise RuntimeError("Backup zip missing .env")
-            has_dump = (
-                "db_backup.sql" in names
-                or "db.sqlite3" in names
-                or any(n.endswith("/db_backup.sql") or n.endswith("/db.sqlite3") for n in names)
-            )
-            if not has_dump:
-                raise RuntimeError("Backup zip missing database dump")
-            manifest["verified"] = False
+        if ((_load_settings().get("integrity") or {})).get("restore_test") and not trigger.startswith("pre_"):
+            from app.services.backup_check import restore_test
+
+            _set_progress(job, 89, "Restoring the backup into an empty test database…")
+            manifest["restore_test"] = restore_test(partial, log=lambda m: _log(job, m))
+            if manifest["restore_test"]["ok"] is False:
+                raise RuntimeError(f"This backup cannot be restored: {manifest['restore_test']['error']}")
+        os.chmod(partial, 0o600)
+        os.replace(partial, out_path)
+        _write_sidecar_meta(out_path, manifest)
 
         job["backup_id"] = out_path.stem
         job["filename"] = filename
@@ -1671,3 +1754,5 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
         _CREATE_LOCK.release()
         if staging and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+        if partial:
+            partial.unlink(missing_ok=True)

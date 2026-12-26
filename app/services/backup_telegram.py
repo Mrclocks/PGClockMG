@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import mimetypes
 import re
 import secrets
+import shutil
+import tempfile
 import threading
 import time
 from io import BytesIO
@@ -16,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.config import TELEGRAM_BOT_MAX_BYTES
+from app.config import TELEGRAM_BOT_MAX_BYTES, WORK_DIR
 from app.services.backup_net import UnsafeDestinationError, assert_proxy_host
 from app.services.backup_settings import (
     DEFAULT_TELEGRAM_CAPTION,
@@ -367,70 +370,6 @@ def probe_telegram_connection(settings: dict | None = None) -> dict:
         return {"ok": False, "connected": False, "error": redact_telegram_text(exc)}
 
 
-def test_telegram_connection(settings: dict | None = None) -> dict:
-    """
-    Validate bot credentials, enable Telegram delivery, create a real backup,
-    and send the zip document to the admin chat.
-    """
-    probe = probe_telegram_connection(settings)
-    if not probe.get("ok"):
-        return {"ok": False, "error": probe.get("error") or "telegram_probe_failed", "bot": probe.get("bot")}
-
-    # Persist enabled so future manual backups auto-send.
-    update_settings({"telegram": {"enabled": True}})
-    cfg = load_settings()
-
-    from app.services.backup_engine import create_backup_bundle, resolve_backup_path
-
-    backup = create_backup_bundle(trigger="telegram_connect")
-    if backup.get("status") != "success":
-        return {
-            "ok": False,
-            "connected": True,
-            "bot": probe.get("bot"),
-            "error": backup.get("error") or "backup_failed",
-            "backup": backup,
-        }
-
-    path = resolve_backup_path(str(backup.get("backup_id") or ""))
-    if not path or not path.is_file():
-        return {
-            "ok": False,
-            "connected": True,
-            "bot": probe.get("bot"),
-            "error": "backup_path_missing",
-            "backup": backup,
-        }
-
-    send = send_backup_to_telegram(path, manifest=backup.get("manifest") or {}, settings=cfg)
-    if not send.get("ok"):
-        return {
-            "ok": False,
-            "connected": True,
-            "bot": probe.get("bot"),
-            "error": send.get("error") or "telegram_send_failed",
-            "backup": {
-                "backup_id": backup.get("backup_id"),
-                "filename": backup.get("filename"),
-                "size_bytes": backup.get("size_bytes"),
-            },
-            "send": send,
-        }
-
-    return {
-        "ok": True,
-        "connected": True,
-        "bot": probe.get("bot"),
-        "backup": {
-            "backup_id": backup.get("backup_id"),
-            "filename": backup.get("filename"),
-            "size_bytes": backup.get("size_bytes"),
-        },
-        "send": send,
-        "message_id": (send.get("sent") or [{}])[0].get("message_id") if send.get("sent") else None,
-    }
-
-
 def _api_error(resp: httpx.Response) -> str:
     try:
         body = resp.json()
@@ -559,6 +498,22 @@ def _send_document_parts(
     return {"ok": True, "sent": sent, "parts": parts}
 
 
+@contextlib.contextmanager
+def _outgoing_file(path: Path, tg: dict):
+    """The file that leaves the server: the backup, or a protected copy of it."""
+    password = str(tg.get("encrypt_password") or "")
+    if not password:
+        yield path
+        return
+    from app.services.backup_crypt import encrypt_copy
+
+    work = Path(tempfile.mkdtemp(prefix="pg-send-", dir=str(WORK_DIR)))
+    try:
+        yield encrypt_copy(path, password, work / path.name)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def send_backup_to_telegram(
     path: Path,
     *,
@@ -593,7 +548,11 @@ def send_backup_to_telegram(
         return {"ok": False, "error": "telegram_not_configured"}
     if not path.is_file():
         return {"ok": False, "error": "file_missing"}
+    with _outgoing_file(path, tg) as outgoing:
+        return _send_file(outgoing, tg=tg, token=token, destinations=destinations, manifest=manifest)
 
+
+def _send_file(path: Path, *, tg: dict, token: str, destinations: list[dict], manifest: dict | None) -> dict:
     max_part = int(tg.get("max_part_bytes") or TELEGRAM_BOT_MAX_BYTES)
     max_part = max(1024 * 1024, min(max_part, TELEGRAM_BOT_MAX_BYTES))
     size = path.stat().st_size
@@ -628,7 +587,7 @@ def send_backup_to_telegram(
                     parts=parts,
                     max_part=max_part,
                     full_caption=full_caption,
-                    sha256=(manifest or {}).get("sha256"),
+                    sha256=None if tg.get("encrypt_password") else (manifest or {}).get("sha256"),
                     tg=tg,
                 )
                 dest_results.append({

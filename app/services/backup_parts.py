@@ -24,6 +24,7 @@ from app.services.archive_guard import (
     safe_upload_name,
     sniff_archive_kind,
 )
+from app.services.backup_crypt import is_encrypted
 from app.services.upload import save_upload
 
 # Telegram outbound naming: ``stem-1-3.zip`` … ``stem-3-3.zip``
@@ -201,7 +202,7 @@ def _is_valid_zip(path: Path) -> bool:
         with zipfile.ZipFile(path, "r") as zf:
             bad = zf.testzip()
             return bad is None
-    except (OSError, zipfile.BadZipFile):
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
         return False
 
 
@@ -413,6 +414,10 @@ def _expand_inputs(
             out.append((name, path))
             continue
 
+        if is_encrypted(path):  # whole, or the last part, which holds the file list
+            out.append((name, path))
+            continue
+
         partish = [
             e for e in entries
             if parse_part_filename(Path(e.filename.replace("\\", "/")).name) is not None
@@ -449,8 +454,13 @@ def _expand_inputs(
             box = work / f"unwrap-{idx}"
             box.mkdir(parents=True, exist_ok=True)
             dest = box / (inner_name if inner_name else name)
-            with zipfile.ZipFile(path, "r") as zf, zf.open(e) as src, dest.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            try:
+                with zipfile.ZipFile(path, "r") as zf, zf.open(e) as src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+            except (OSError, ValueError, zipfile.BadZipFile):
+                # Not a wrapper: the last piece of a split zip, whose file list names one file.
+                out.append((name, path))
+                continue
             # Keep the outer part name for ordering; payload is unwrapped bytes.
             out.append((name, dest))
             heals.add(
@@ -776,7 +786,7 @@ def assemble_part_paths(
                     heals=heals,
                     saver=saver,
                 )
-            if _is_tar_archive(path):
+            if _is_tar_archive(path) or is_encrypted(path):
                 # marzban.sh single-part backup (tar.gz, maybe renamed .zip).
                 return _save_result(
                     path,
@@ -890,7 +900,7 @@ def assemble_part_paths(
             }
             for p in staged
         ]
-        if _is_tar_archive(raw_merged):
+        if _is_tar_archive(raw_merged) or is_encrypted(raw_merged):
             # ``split -b`` of a tar.gz (marzban.sh): plain concatenation is the archive.
             return _save_result(
                 raw_merged,

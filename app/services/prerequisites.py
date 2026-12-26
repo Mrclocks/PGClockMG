@@ -15,6 +15,8 @@ from app.services.env_migration import (
     public_env_summary, public_password_candidates,
 )
 from app.services import secret_vault
+from app.services.panel_import import IMPORTERS
+from app.services.panel_import.live import is_installed
 
 
 def _run(cmd: list[str], timeout: int = 30) -> tuple[bool, str]:
@@ -314,16 +316,6 @@ def check_prerequisites(panel_id: str, marzban_mode: str | None = None, upload_i
         })
 
     if panel_id == "marzban":
-        checks.append({
-            "id": "pasarguard_installed",
-            "label": {"en": "PasarGuard installed", "fa": "PasarGuard نصب شده", "ru": "PasarGuard установлен"},
-            "ok": pg_installed,
-            "detail": {
-                "en": f"Found at {PASARGUARD_DIR}" if pg_installed else "Install PasarGuard manually before migration",
-                "fa": "نصب شده" if pg_installed else "ابتدا PasarGuard را دستی نصب کنید",
-                "ru": "Установлен" if pg_installed else "Установите PasarGuard вручную",
-            },
-        })
         has_marzban_data = marzban_installed or (MARZBAN_DATA / "db.sqlite3").exists()
         backup_ok = upload_analysis.get("backup_ok") if upload_analysis else False
         if bundle_status and bundle_status.get("complete"):
@@ -354,29 +346,18 @@ def check_prerequisites(panel_id: str, marzban_mode: str | None = None, upload_i
                 ),
             },
         })
-    elif panel_id == "3x-ui":
+    elif panel_id in IMPORTERS:
+        here = is_installed(panel_id)
+        name = panel.name["en"]
         checks.append({
-            "id": "xui_db",
-            "label": {"en": "3x-ui database", "fa": "دیتابیس 3x-ui", "ru": "База 3x-ui"},
-            "ok": xui_db is not None,
+            "id": "import_source",
+            "label": {"en": f"{name} database", "fa": f"دیتابیس {name}", "ru": f"База {name}"},
+            "ok": here,
             "optional": True,
             "detail": {
-                "en": f"Found: {xui_db}" if xui_db else "Upload x-ui.db in step 2 (required before migration)",
-                "fa": f"یافت شد: {xui_db}" if xui_db else "x-ui.db را در مرحله ۲ آپلود کنید",
-                "ru": f"Найден: {xui_db}" if xui_db else "Загрузите x-ui.db на шаге 2",
-            },
-        })
-
-    if panel_id == "hiddify":
-        checks.append({
-            "id": "hiddify",
-            "label": {"en": "Hiddify Manager", "fa": "Hiddify", "ru": "Hiddify"},
-            "ok": hiddify_installed,
-            "optional": not hiddify_installed,
-            "detail": {
-                "en": f"At {HIDDIFY_DIR}" if hiddify_installed else "Upload Hiddify JSON Export in next step",
-                "fa": "یا بکاپ JSON آپلود کنید" if not hiddify_installed else f"در {HIDDIFY_DIR}",
-                "ru": "Загрузите JSON Export" if not hiddify_installed else "Найден",
+                "en": "Found on this server" if here else "Upload it in step 2 (required before migration)",
+                "fa": "روی همین سرور پیدا شد" if here else "در مرحله ۲ آپلود کنید",
+                "ru": "Найдена на сервере" if here else "Загрузите на шаге 2",
             },
         })
 

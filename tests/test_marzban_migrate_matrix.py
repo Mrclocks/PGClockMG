@@ -14,7 +14,6 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -39,32 +38,6 @@ def _expected_path(source_db: str, target_db: str) -> str:
             return "mysql_same_family"
         return "mysql_two_phase"
     raise AssertionError(f"unexpected source {source_db}")
-
-
-def test_routing_matrix_matches_soft_family():
-    """Document expected path for every Marzban source → PasarGuard target."""
-    expected = {
-        ("sqlite", "sqlite"): "sqlite_same",
-        ("sqlite", "mysql"): "sqlite_then_convert",
-        ("sqlite", "mariadb"): "sqlite_then_convert",
-        ("sqlite", "postgresql"): "sqlite_then_convert",
-        ("sqlite", "timescaledb"): "sqlite_then_convert",
-        ("mysql", "sqlite"): "unsupported",
-        ("mysql", "mysql"): "mysql_same_family",
-        ("mysql", "mariadb"): "mysql_same_family",
-        ("mysql", "postgresql"): "mysql_two_phase",
-        ("mysql", "timescaledb"): "mysql_two_phase",
-        ("mariadb", "sqlite"): "unsupported",
-        ("mariadb", "mysql"): "mysql_same_family",
-        ("mariadb", "mariadb"): "mysql_same_family",
-        ("mariadb", "postgresql"): "mysql_two_phase",
-        ("mariadb", "timescaledb"): "mysql_two_phase",
-    }
-    for src in MARZBAN_SOURCES:
-        for tgt in PASARGUARD_TARGETS:
-            got = _expected_path(src, tgt)
-            assert got == expected[(src, tgt)], f"{src}→{tgt}: {got} != {expected[(src, tgt)]}"
-    print(f"OK: routing matrix ({len(expected)} pairs)")
 
 
 def _job():
@@ -252,43 +225,6 @@ async def _exercise_mysql_same_or_two_phase(source_db: str, target_db: str) -> d
         return calls
 
 
-def test_sqlite_paths_call_preboot_and_long_wait():
-    for tgt in PASARGUARD_TARGETS:
-        calls = _run(_exercise_sqlite_land(tgt))
-        assert calls["preboot"] == 1, f"sqlite→{tgt} missing preboot"
-        # Schema-upgrade boot must use long wait
-        assert 1800 in calls["starts"], f"sqlite→{tgt} starts={calls['starts']}"
-        if tgt == "sqlite":
-            assert calls["convert"] == 0
-            assert calls["starts"].count(1800) >= 1
-        else:
-            assert calls["convert"] == 1
-        print(f"OK: sqlite→{tgt} preboot+wait (starts={calls['starts']})")
-
-
-def test_mysql_mariadb_paths_matrix():
-    for src in ("mysql", "mariadb"):
-        for tgt in PASARGUARD_TARGETS:
-            path = _expected_path(src, tgt)
-            if path == "unsupported":
-                with pytest.raises(RuntimeError, match="sqlite"):
-                    _run(_exercise_mysql_same_or_two_phase(src, tgt))
-                print(f"OK: {src}→{tgt} path=unsupported (early reject)")
-                continue
-            calls = _run(_exercise_mysql_same_or_two_phase(src, tgt))
-            if path == "mysql_same_family":
-                assert calls["import"] == 1, f"{src}→{tgt}"
-                assert calls["cross"] == 0, f"{src}→{tgt}"
-                assert calls["preboot"] == 1, f"{src}→{tgt} preboot"
-                assert 1800 in calls["starts"], f"{src}→{tgt} starts={calls['starts']}"
-            else:
-                assert calls["import"] == 0, f"{src}→{tgt}"
-                assert calls["cross"] == 1, f"{src}→{tgt}"
-                # two-phase does final safe_start without forced 1800 here
-                # (panel-boot inside cross_db uses 1800 separately)
-            print(f"OK: {src}→{tgt} path={path} calls={ {k: calls[k] for k in ('import','cross','preboot','starts')} }")
-
-
 def test_preboot_heal_noop_and_dirty_sqlite():
     """Clean dump → no mutations; dirty dump → rename + orphan delete."""
     import sqlite3
@@ -355,10 +291,7 @@ def test_preboot_heal_noop_and_dirty_sqlite():
 
 
 def test_dump_rewrite_safe_for_mysql_source():
-    from app.services.env_migration import (
-        fix_mysql_dump_for_pasarguard,
-        rewrite_mysql_dump_file_for_pasarguard,
-    )
+    from app.services.env_migration import rewrite_mysql_dump_file_for_pasarguard
 
     raw = (
         "CREATE DATABASE marzban;\n"
@@ -371,20 +304,5 @@ def test_dump_rewrite_safe_for_mysql_source():
         src.write_text(raw, encoding="utf-8")
         n = rewrite_mysql_dump_file_for_pasarguard(src, dst)
         assert n >= 2
-        assert dst.read_text(encoding="utf-8") == fix_mysql_dump_for_pasarguard(raw)
+        assert dst.read_text(encoding="utf-8") == raw.replace("marzban", "pasarguard")
     print("OK: mysql dump rewrite")
-
-
-if __name__ == "__main__":
-    # Python 3.10+ has get_event_loop quirks; ensure loop exists
-    try:
-        asyncio.get_event_loop()
-    except RuntimeError:
-        asyncio.set_event_loop(asyncio.new_event_loop())
-
-    test_routing_matrix_matches_soft_family()
-    test_preboot_heal_noop_and_dirty_sqlite()
-    test_dump_rewrite_safe_for_mysql_source()
-    test_sqlite_paths_call_preboot_and_long_wait()
-    test_mysql_mariadb_paths_matrix()
-    print("\nAll Marzban migrate matrix tests passed.")

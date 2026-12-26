@@ -174,7 +174,7 @@ def test_start_panel_stack_multi_worker():
         calls.append(args)
         if args and args[0] == "logs":
             if args[-1] == "panel":
-                return True, "Application startup complete\n"
+                return True, "Application startup complete\nUvicorn running on\n"
             return True, "Server is ready\n"
         return True, ""
 

@@ -1,5 +1,6 @@
 """File upload handler."""
 
+import os
 import shutil
 import tempfile
 import uuid
@@ -7,11 +8,13 @@ from pathlib import Path
 
 from app.config import UPLOAD_DIR
 from app.services.archive_guard import (
+    is_tar_or_zip,
     preferred_temp_dir,
     resolve_allow_large_for_zip,
-    safe_extract_zip_file,
+    safe_extract_archive,
     safe_upload_name,
 )
+from app.services.backup_crypt import decrypt, is_encrypted
 from app.services.backup_analyzer import analyze_upload_directory, get_upload_dir as _dir_for_id
 
 
@@ -40,14 +43,17 @@ def save_upload(
         dest_file = dest_dir / filename
         shutil.copy2(src_path, dest_file)
 
+        if is_encrypted(dest_file):
+            return {"upload_id": upload_id, "filename": filename, "needs_password": True}
+
         zip_error = None
         zip_meta = None
         effective_large = bool(allow_large)
 
-        if filename.lower().endswith(".zip"):
+        if is_tar_or_zip(dest_file):  # by content: marzban.sh backups are tar.gz, often renamed
             effective_large = resolve_allow_large_for_zip(dest_file, allow_large)
             try:
-                zip_meta = safe_extract_zip_file(
+                zip_meta = safe_extract_archive(
                     dest_file, dest_dir / "extracted", allow_large=effective_large,
                 )
             except ValueError as e:
@@ -136,3 +142,30 @@ def _legacy_detected(analysis: dict) -> dict:
         "source_db": analysis.get("detected_source_db"),
         "backup_ok": analysis.get("backup_ok"),
     }
+
+
+def unlock_upload(upload_id: str, password: str) -> dict:
+    """Open a password-protected upload and go on with what is inside."""
+    folder = _dir_for_id(upload_id, UPLOAD_DIR)
+    locked = next((f for f in sorted(folder.iterdir()) if f.is_file() and is_encrypted(f)), None) if folder else None
+    if not locked:
+        raise FileNotFoundError("Upload not found")
+    work = Path(tempfile.mkdtemp(prefix="pg-unlock-", dir=preferred_temp_dir()))
+    try:
+        result = save_upload(decrypt(locked, password, work / locked.name), locked.name, allow_large=True)
+        shutil.rmtree(folder, ignore_errors=True)
+        return result
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def use_local_backup(path: Path) -> dict:
+    """Offer a backup made on this server to the restore, without an upload."""
+    upload_id = str(uuid.uuid4())[:12]
+    dest = UPLOAD_DIR / upload_id / "backup.zip"
+    dest.parent.mkdir(parents=True)
+    try:
+        os.link(path, dest)
+    except OSError:
+        shutil.copy2(path, dest)
+    return {"upload_id": upload_id, "filename": path.name}

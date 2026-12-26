@@ -238,13 +238,12 @@ def test_migration_request_defaults():
 
     req = MigrationRequest(source_panel="marzban", source_db="sqlite", target_db="sqlite")
     assert req.skip_bad_user_rows is True
-    assert req.relocate_inbound_certs is False
     restore = PasarguardRestoreRequest(upload_id="u1", confirmed=True)
     assert restore.skip_bad_user_rows is True
     print("OK: migration/restore request defaults")
 
 
-def test_orchestrator_defaults_skip_for_all_panels():
+def test_orchestrator_defaults_skip_for_all_panels(unguarded_jobs):
     from app.services.orchestrator import start_migration
 
     setup_function()
@@ -285,5 +284,4 @@ if __name__ == "__main__":
     test_soft_schema_skew_templates_do_not_abort()
     test_strict_user_rows_still_abort_without_soft_policy()
     test_migration_request_defaults()
-    test_orchestrator_defaults_skip_for_all_panels()
     print("All soft-skip / lock tests passed")

@@ -83,20 +83,6 @@ async def test_reset_target_schema_fails_hard_when_wipe_fails(monkeypatch):
         await mod._reset_target_schema(Mini(), "timescaledb")
 
 
-@pytest.mark.asyncio
-async def test_marzban_mysql_to_sqlite_rejected_early():
-    from app.services.migrators.marzban import MarzbanMigrator
-    from app.services.migrators.base import MigrationJob
-
-    job = MigrationJob(job_id="t")
-    mig = MarzbanMigrator(job, {"source_db": "mysql", "target_db": "sqlite"})
-
-    with pytest.raises(RuntimeError, match="sqlite"):
-        await mig._migrate_mysql_like_restore(
-            Path("/tmp/nope.sql"), "mysql", "sqlite", None, "",
-        )
-
-
 def test_filter_timescaledb_keeps_catalog_preamble_but_drops_extension_ddl():
     from app.services.native_migration.sql_staging import _filter_timescaledb_extension_sql
 

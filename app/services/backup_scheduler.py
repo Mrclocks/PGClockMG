@@ -125,15 +125,7 @@ def latest_run_slot(run_at: object, timezone_name: object, interval_hours: float
 
 
 def should_send_scheduled_telegram(cfg: dict | None, sched: dict | None = None) -> bool:
-    """
-    Decide whether a successful scheduled backup should be uploaded to Telegram.
-
-    Rules (robust for real-world configs):
-    - Bot must be ready (token + destination).
-    - Send when schedule.send_telegram is on, OR when Telegram itself is enabled
-      (many users turn on Telegram for manual sends and expect schedule to follow).
-    - Explicit send_telegram=False with telegram.enabled=False → no send.
-    """
+    """The schedule's own Telegram switch decides, once the bot is set up."""
     from app.services.backup_telegram import telegram_config, telegram_ready
 
     settings = cfg or {}
@@ -141,9 +133,7 @@ def should_send_scheduled_telegram(cfg: dict | None, sched: dict | None = None) 
     tg = telegram_config(settings)
     if not telegram_ready(tg):
         return False
-    if bool(schedule.get("send_telegram")):
-        return True
-    return bool(tg.get("enabled"))
+    return bool(schedule.get("send_telegram"))
 
 
 async def _deliver_scheduled_telegram(result: dict, cfg: dict, *, interval: float, tz_name: str) -> dict:

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
-import app.services.migrators.xui as xui
+import app.services.migrators.import_base as xui
 import app.services.redirect_ops as ro
+from app.services.migrators.panel_import import PanelImportMigrator
 from app.services.migrators.base import MigrationJob
 
 
@@ -40,14 +40,6 @@ def test_resolve_tls_falls_back_to_self_signed_when_env_cert_missing(tmp_path, m
     assert "BEGIN CERTIFICATE" in cert and "PRIVATE KEY" in key
 
 
-def test_xui_sub_hostname():
-    assert xui.xui_sub_hostname({"domain": "https://Sub.Example.com:2096/sub/"}) == "sub.example.com"
-    assert xui.xui_sub_hostname({"domain": "sub.example.com"}) == "sub.example.com"
-    assert xui.xui_sub_hostname({"domain": "1.2.3.4"}) == ""
-    assert xui.xui_sub_hostname({"domain": ""}) == ""
-    assert xui.xui_sub_hostname(None) == ""
-
-
 def test_host_points_to_this_server(monkeypatch):
     table = {"old.example.com": {"203.0.113.5"}, "new.example.com": {"203.0.113.5"},
              "elsewhere.example.com": {"198.51.100.9"}}
@@ -74,7 +66,7 @@ def _certbot_domains(tmp_path, monkeypatch, old_host: str, points_here: bool) ->
     monkeypatch.setattr(sp, "apply_subscription_prefix_sqlite", lambda *a, **k: False)
     monkeypatch.setattr(xui, "PASARGUARD_ENV", tmp_path / "missing.env")
     monkeypatch.setattr(xui, "host_points_to_this_server", lambda *a, **k: points_here)
-    mig = xui.XuiMigrator(MigrationJob(job_id="p4"), {})
+    mig = PanelImportMigrator(MigrationJob(job_id="p4"), {})
     mig._apply_redirect_public_base(
         {"redirect_domain": "new.example.com", "redirect_port": 8000,
          "redirect_scheme": "https", "enable_certbot": True},
@@ -108,7 +100,7 @@ def test_https_links_never_installed_as_plain_http(tmp_path, monkeypatch):
     monkeypatch.setattr(xui, "PASARGUARD_ENV", tmp_path / "missing.env")
     mapping = tmp_path / "m.json"
     mapping.write_text('{"mappings": {}}', encoding="utf-8")
-    mig = xui.XuiMigrator(MigrationJob(job_id="p4b"), {})
+    mig = PanelImportMigrator(MigrationJob(job_id="p4b"), {})
     ok, _err = asyncio.run(mig._install_redirect_server(
         mapping, listen_port=2096, redirect_domain="https://x:8000",
         ssl_wanted=True, work_dir=tmp_path,
@@ -129,7 +121,7 @@ def test_plain_http_links_stay_http(tmp_path, monkeypatch):
     monkeypatch.setattr(xui, "PASARGUARD_ENV", tmp_path / "missing.env")
     mapping = tmp_path / "m.json"
     mapping.write_text('{"mappings": {}}', encoding="utf-8")
-    mig = xui.XuiMigrator(MigrationJob(job_id="p4c"), {})
+    mig = PanelImportMigrator(MigrationJob(job_id="p4c"), {})
     ok, _ = asyncio.run(mig._install_redirect_server(
         mapping, listen_port=2096, redirect_domain="https://x:8000", ssl_wanted=False,
         work_dir=tmp_path,

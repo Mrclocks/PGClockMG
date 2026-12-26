@@ -49,7 +49,6 @@ def test_build_local_alembic_url_encodes_special_password():
 
 
 def test_app_and_env_urls_quote_special_password():
-    from app.services.db_credentials import build_app_sqlalchemy_url
     from app.services.env_migration import (
         build_db_migration_target_url,
         build_sqlalchemy_url_for_target,
@@ -63,10 +62,6 @@ def test_app_and_env_urls_quote_special_password():
         "target_db_host": "127.0.0.1",
         "target_db_port": "3306",
     }
-    app = build_app_sqlalchemy_url(params)
-    assert "u%40ser" in app
-    assert "p%40ss%3Aword%2Fx" in app
-
     env = (
         'DB_USER="u@ser"\n'
         'DB_PASSWORD="p@ss:word/x"\n'
@@ -751,6 +746,7 @@ def test_postgres_copy_cell_and_flush_prefers_copy():
     assert not w._conn.rolled_back
 
     # Fallback must use SAVEPOINT rollback — never whole-txn rollback.
+    from importlib import import_module
     from unittest.mock import patch
 
     w2 = PostgresWriter.__new__(PostgresWriter)
@@ -764,7 +760,7 @@ def test_postgres_copy_cell_and_flush_prefers_copy():
     w2._psql = psql
     notes = []
     w2._note = notes.append  # type: ignore[method-assign]
-    with patch("psycopg2.extras.execute_batch") as eb:
+    with patch.object(import_module("psycopg2.extras"), "execute_batch") as eb:
         w2._flush_batch()
         assert eb.called
     assert any("ROLLBACK TO SAVEPOINT pgmig_copy" in s for s in w2._conn.cur.stmts)
@@ -1047,8 +1043,6 @@ def test_migration_strategy_matrix():
             s = migration_strategy(src, tgt)
             if src == tgt:
                 assert s == "same_db", f"{src}→{tgt}"
-            elif tgt == "sqlite" and src != "sqlite":
-                assert s == "unsupported", f"{src}→{tgt}"
             else:
                 assert s == "two_phase", f"{src}→{tgt}"
     assert migration_strategy("sqlite", "sqlite") == "same_db"
@@ -2075,71 +2069,6 @@ def test_native_migration_import():
     from app.services.migrators.marzban import MarzbanMigrator
     assert run_native_cross_db_migration and MarzbanMigrator
     print("OK: native migration imports")
-
-
-def test_cross_db_has_pasarguard_env():
-    """Regression: panel-boot upgrade references PASARGUARD_ENV at module scope."""
-    from app.config import PASARGUARD_ENV
-    from app.services.native_migration import cross_db
-
-    assert getattr(cross_db, "PASARGUARD_ENV", None) == PASARGUARD_ENV
-    print("OK: cross_db PASARGUARD_ENV import")
-
-
-if __name__ == "__main__":
-    test_build_local_alembic_url()
-    test_build_local_alembic_url_encodes_special_password()
-    test_resolve_reachable_alembic_url_uses_bridge_when_loopback_dead()
-    test_resolve_alembic_prefers_compose_network_dns()
-    test_alembic_strategies_prefer_compose_over_open_loopback()
-    test_alembic_timeout_is_connect_error_for_rotation()
-    test_alembic_success_marker_ignores_bare_running_upgrade()
-    test_alembic_upgrade_target_heads_when_branched()
-    test_sync_alembic_skips_when_already_at_head()
-    test_run_alembic_data_filled_uses_long_timeout_no_endpoint_rotate()
-    test_alembic_strategies_include_container_netns()
-    test_run_pasarguard_alembic_rotates_endpoints_on_auth_fail()
-    test_run_alembic_upgrade_head_auth_heals_and_retries()
-    test_is_alembic_connect_auth_error_detects_env_py_failures()
-    test_format_alembic_failure_surfaces_root_exception()
-    test_rewrite_sqlalchemy_host_port_keeps_password()
-    test_ensure_asyncpg_ssl_disable_not_false()
-    test_ensure_asyncpg_strips_string_timeout_query()
-    test_postgres_fit_enum_keeps_none_label()
-    test_postgres_value_clears_and_batch_skip_soft_tables()
-    test_postgres_copy_cell_and_flush_prefers_copy()
-    test_change_db_assert_convert_counts_rejects_partial_empty()
-    test_rewrite_sqlalchemy_host_port_never_touches_sqlite()
-    test_alembic_strategies_sqlite_ignores_timescaledb_target()
-    test_alembic_strategies_staging_pg_url_never_rewritten_to_mysql_target()
-    test_run_alembic_upgrade_head_pins_ephemeral_staging_url()
-    test_extract_docker_container_id_skips_pgadmin_warning()
-    test_run_pasarguard_alembic_does_not_rotate_on_invalid_sqlite_url()
-    test_sqlite_column_intersection()
-    test_migration_strategy_matrix()
-    test_read_alembic_from_sql_dump()
-    test_convert_bool_values()
-    test_hosts_address_sanitizes_array_and_invisible_junk()
-    test_users_status_not_bool()
-    test_to_bool_and_normalize_mysql_bit()
-    test_hosts_json_and_column_plan()
-    test_hosts_marzban_none_enums_copy()
-    test_hosts_inbound_id_resolves_to_tag()
-    test_hosts_legacy_columns_copy_sqlite()
-    test_nodes_defaults_copy_sqlite()
-    test_nodes_missing_target_table_skips()
-    test_copy_sqlite_to_sqlite_associations()
-    test_build_copy_report()
-    test_no_duplicate_methods_in_adapters()
-    test_postgres_writer_truncate_noop_after_bulk_prepare()
-    test_postgres_writer_prepare_replace_survives_non_superuser()
-    test_admin_roles_before_admins_in_table_order()
-    test_admin_roles_copied_before_admins_fk()
-    test_prepare_replace_blocks_cascade_wipe()
-    test_sanitize_env_text_for_docker()
-    test_native_migration_import()
-    test_cross_db_has_pasarguard_env()
-    print("\nAll native migration tests passed.")
 
 
 def test_datetime_offset_strings_convert_to_utc():

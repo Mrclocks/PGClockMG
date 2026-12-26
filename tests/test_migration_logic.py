@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.panels import PANELS, TARGET_DB_RECOMMENDATIONS
-from app.services.db_migration import write_migration_config, build_target_url, map_db_type
+from app.services.db_credentials import build_migration_url
 
 
 def test_marzban_panel_exists():
@@ -16,28 +16,6 @@ def test_marzban_panel_exists():
     p = PANELS["marzban"]
     assert p.subscription_mode == "native"
     assert "sqlite" in p.supported_source_dbs
-
-
-def test_sqlite_to_timescaledb_config():
-    config = write_migration_config(
-        "test01",
-        "/tmp/marzban.db.sqlite3",
-        "sqlite",
-        "timescaledb",
-        "postgresql+asyncpg://postgres:secret@localhost:5432/pasarguard",
-    )
-    text = config.read_text()
-    assert 'type: "sqlite"' in text
-    assert "/tmp/marzban.db.sqlite3" in text
-    assert 'type: "postgres"' in text
-    assert "asyncpg" in text
-    print("OK: sqlite -> timescaledb config")
-
-
-def test_map_db_types():
-    assert map_db_type("timescaledb") == "postgres"
-    assert map_db_type("postgresql") == "postgres"
-    assert map_db_type("sqlite") == "sqlite"
 
 
 def test_target_recommendations():
@@ -53,7 +31,7 @@ def test_build_target_urls():
         "target_db_password": None,
         "target_db_host": "127.0.0.1",
     }
-    assert "sqlite" in build_target_url(params)
+    assert "sqlite" in build_migration_url(params)
     params_pg = {
         "target_db": "timescaledb",
         "target_db_user": "pguser",
@@ -62,7 +40,7 @@ def test_build_target_urls():
         "target_db_host": "127.0.0.1",
         "target_db_port": 5432,
     }
-    url = build_target_url(params_pg)
+    url = build_migration_url(params_pg)
     assert "asyncpg" in url
     assert "pguser" in url
     assert "mydb" in url
@@ -716,8 +694,7 @@ services:
 def test_import_migrators():
     from app.services.migrators.marzban import MarzbanMigrator
     from app.services.migrators.pasarguard_db import PasarguardDbMigrator
-    from app.services.db_migration import run_db_migration
-    assert MarzbanMigrator and PasarguardDbMigrator and run_db_migration
+    assert MarzbanMigrator and PasarguardDbMigrator
     print("OK: migrator imports")
 
 
@@ -768,8 +745,6 @@ def test_resource_profile_treats_2gb_2cpu_as_normal():
 
 if __name__ == "__main__":
     test_marzban_panel_exists()
-    test_sqlite_to_timescaledb_config()
-    test_map_db_types()
     test_target_recommendations()
     test_build_target_urls()
     test_suggest_marzban_mode()

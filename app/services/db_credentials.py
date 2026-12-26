@@ -81,6 +81,29 @@ def get_target_connection(params: dict) -> dict:
     }
 
 
+def fill_known_connections(params: dict) -> dict:
+    """Add the logins the installed panels keep in their own .env; the caller's values win."""
+    from app.config import MARZBAN_DIR
+    from app.services.env_migration import extract_env_summary, get_pasarguard_admin_connection
+
+    out = dict(params)
+
+    def fill(role: Role, known: dict) -> None:
+        for field in ("user", "password", "name", "host", "port"):
+            if not _field(out, role, field) and known.get(field):
+                out[f"{role}_db_{field}"] = str(known[field])
+
+    if db_needs_credentials(out.get("target_db")) and PASARGUARD_ENV.exists():
+        conn = get_pasarguard_admin_connection(out["target_db"])
+        fill("target", {**conn, "name": conn.get("database")})
+    live = not (out.get("upload_path") or out.get("upload_work_dir"))
+    env = MARZBAN_DIR / ".env"
+    if live and out.get("source_panel") == "marzban" and db_needs_credentials(out.get("source_db")) and env.is_file():
+        found = extract_env_summary(env.read_text(encoding="utf-8", errors="ignore"))
+        fill("source", {f: found.get(f"db_{f}") for f in ("user", "password", "name", "host", "port")})
+    return out
+
+
 def migration_port(conn: dict, db_type: str) -> str:
     port = conn.get("port") or _DEFAULT_PORTS.get(db_type, "5432")
     if db_type in ("postgresql", "timescaledb") and port == "6432":
@@ -109,29 +132,6 @@ def build_migration_url(params: dict) -> str:
     port = migration_port(conn, target_db)
     db = conn.get("database") or "pasarguard"
     return f"postgresql+asyncpg://{user}:{pwd}@{host}:{port}/{db}?ssl=disable"
-
-
-def build_app_sqlalchemy_url(params: dict) -> str:
-    """SQLALCHEMY_DATABASE_URL for PasarGuard .env from user-provided target credentials."""
-    from urllib.parse import quote_plus
-
-    target_db = params["target_db"]
-    conn = get_target_connection(params)
-    pwd = quote_plus(conn.get("password") or "")
-    if target_db == "sqlite":
-        path = conn.get("sqlite_path") or (PASARGUARD_DATA / "db.sqlite3").as_posix()
-        return f"sqlite+aiosqlite:///{path}"
-    if target_db in ("mysql", "mariadb"):
-        user = quote_plus(conn.get("user") or "root")
-        host = conn.get("host") or "127.0.0.1"
-        port = conn.get("port") or _DEFAULT_PORTS[target_db]
-        db = conn.get("database") or "pasarguard"
-        return f"mysql+asyncmy://{user}:{pwd}@{host}:{port}/{db}"
-    user = quote_plus(conn.get("user") or "postgres")
-    host = conn.get("host") or "127.0.0.1"
-    port = conn.get("port") or _DEFAULT_PORTS.get(target_db, "5432")
-    db = conn.get("database") or "pasarguard"
-    return f"postgresql+asyncpg://{user}:{pwd}@{host}:{port}/{db}"
 
 
 def validate_db_credentials(params: dict, role: Role) -> list[dict]:

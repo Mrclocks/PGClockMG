@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 BASE_DIR = Path(os.environ.get("PG_MIGRATOR_HOME", Path(__file__).resolve().parent.parent))
@@ -8,8 +9,8 @@ BACKUP_HOME = Path(
     or os.environ.get("PG_MIGRATOR_HOME")
     or BASE_DIR
 )
-PG_MIGRATOR_INSTALL_DIR = Path("/opt/pg-migrator")
-PG_BACKUP_INSTALL_DIR = Path("/opt/pg-backup")
+PG_MIGRATOR_INSTALL_DIR = Path(os.environ.get("PG_MIGRATOR_INSTALL_DIR") or "/opt/pg-migrator")
+PG_BACKUP_INSTALL_DIR = Path(os.environ.get("PG_BACKUP_INSTALL_DIR") or "/opt/pg-backup")
 UPLOAD_DIR = BASE_DIR / "uploads"
 BACKUP_DIR = BACKUP_HOME / "backups"
 LOG_DIR = BASE_DIR / "logs"
@@ -22,7 +23,7 @@ BACKUP_SECRET_FILE = BACKUP_PANEL_DIR / ".session_secret"
 BACKUP_SETUP_TOKEN_FILE = BACKUP_PANEL_DIR / ".setup_token"
 BACKUP_JOBS_DIR = BACKUP_PANEL_DIR / "jobs"
 
-PASARGUARD_DIR = Path("/opt/pasarguard")
+PASARGUARD_DIR = Path(os.environ.get("PASARGUARD_DIR") or "/opt/pasarguard")
 PASARGUARD_ENV = PASARGUARD_DIR / ".env"
 PASARGUARD_DATA = Path("/var/lib/pasarguard")
 
@@ -53,6 +54,16 @@ def _port_from_env(name: str, default: int) -> int:
 def _web_port() -> int:
     """Port the installer chose for the wizard (systemd passes it in)."""
     return _port_from_env("PG_MIGRATOR_PORT", DEFAULT_WEB_PORT)
+
+
+def installed_wizard_port() -> int:
+    """The wizard's port as its own service has it; the backup panel is a separate install."""
+    try:
+        unit = Path("/etc/systemd/system/pg-migrator.service").read_text(encoding="utf-8")
+    except OSError:
+        return WEB_PORT
+    port = re.search(r"^Environment=PG_MIGRATOR_PORT=(\d+)", unit, re.M)
+    return int(port.group(1)) if port else WEB_PORT
 
 
 def _backup_port() -> int:

@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from app.services.archive_guard import resolve_within
+from app.services.detect_upload import CUT_OFF, dump_cut_off, identify_folder
 from app.services.env_migration import (
     transform_marzban_env,
     detect_db_type_from_env,
@@ -14,6 +15,7 @@ from app.services.env_migration import (
     public_env_summary,
     public_password_candidates,
 )
+from app.services.panel_import import IMPORTERS
 
 CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("database_sqlite", ("db.sqlite3", "marzban.db", "x-ui.db")),
@@ -140,7 +142,6 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
         "compose": None,
         "xray_config": None,
         "data_dir": None,
-        "hiddify_json": None,
     }
 
     for p in sorted(root.rglob("*")):
@@ -175,15 +176,6 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
             paths["xray_config"] = str(p)
             if not paths["data_dir"]:
                 paths["data_dir"] = str(p.parent)
-        if name.endswith(".json") and not paths["hiddify_json"] and name != "xray_config.json":
-            if _file_looks_like_hiddify_json(p):
-                paths["hiddify_json"] = str(p)
-                categories["database_hiddify_json"] = categories.get("database_hiddify_json", 0) + 1
-                # Retag inventory entry if we already recorded it as other
-                for item in inventory:
-                    if item.get("path") == rel:
-                        item["category"] = "database_hiddify_json"
-                        break
 
     # Also scan upload_dir for single-file uploads (sql/sqlite at top level)
     for p in upload_dir.iterdir():
@@ -196,22 +188,18 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
             name_l in SQLITE_DB_NAMES or name_l.endswith((".db", ".sqlite3"))
         ):
             paths["sqlite"] = str(p)
-        if (
-            not paths["hiddify_json"]
-            and name_l.endswith(".json")
-            and name_l != "xray_config.json"
-            and _file_looks_like_hiddify_json(p)
-        ):
-            paths["hiddify_json"] = str(p)
 
     panel_hint = _detect_panel(inventory, paths)
-    sqlite_path = paths.get("sqlite")
-    # Renamed 3x-ui dumps (*.db) may not match x-ui.db — detect via tables
-    if panel_hint != "3x-ui" and sqlite_path:
-        if _sqlite_looks_like_xui(Path(sqlite_path)):
-            panel_hint = "3x-ui"
-    if panel_hint != "hiddify" and paths.get("hiddify_json"):
-        panel_hint = "hiddify"
+    # What the tables say beats what the file is called.
+    database = identify_folder(upload_dir)
+    imported = bool(database and database["panel"] in IMPORTERS)
+    if database:
+        panel_hint = database["panel"]
+    if imported:
+        kind = {"sqlite": "sqlite", "json": "json"}.get(database["engine"], "sql")
+        paths[kind] = database["path"]
+    elif database and database["engine"] not in ("sqlite", "json") and not paths["sql"]:
+        paths["sql"] = database["path"]  # db.sql.gz
     env_text = ""
     if paths["env"]:
         env_text = Path(paths["env"]).read_text(encoding="utf-8", errors="ignore")
@@ -241,8 +229,6 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
     elif not detected_source_db:
         if paths["sqlite"]:
             detected_source_db = "sqlite"
-        elif paths.get("hiddify_json") or panel_hint == "hiddify":
-            detected_source_db = "mysql"
         elif paths["sql"]:
             detected_source_db = _sniff_sql_engine() or "mysql"
 
@@ -270,8 +256,9 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
         elif (sql_users or 0) > 0 and (not sq_users or detected_source_db is None):
             detected_source_db = _sniff_sql_engine() or "mysql"
 
-    if panel_hint == "3x-ui":
-        detected_source_db = "sqlite"
+    if imported:
+        # An export file is not an engine; Hiddify itself runs on MySQL.
+        detected_source_db = "mysql" if database["engine"] == "json" else database["engine"]
 
     env_summary = extract_env_summary(env_text) if env_text else None
     # SQLite never has a DB password — skip candidate extraction entirely.
@@ -298,26 +285,17 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
             backup_ok = paths["sql"] is not None
             if not backup_ok:
                 missing.append(_msg(".sql dump not found in zip", "فایل .sql در zip نیست", "Файл .sql не найден"))
-            if not password_candidates:
-                missing.append(_msg(
-                    "MYSQL_ROOT_PASSWORD / DB_PASSWORD not in backup .env — enter manually",
-                    "رمز MySQL در .env بکاپ نیست — دستی وارد کنید",
-                    "Пароль MySQL не в .env — введите вручную",
-                ))
         else:
             backup_ok = bool(paths["sqlite"] or paths["sql"])
-    elif panel_hint == "3x-ui":
-        backup_ok = paths["sqlite"] is not None
-    elif panel_hint == "hiddify":
-        backup_ok = bool(paths.get("hiddify_json") or paths.get("sql"))
-        if not backup_ok:
-            missing.append(_msg(
-                "Hiddify JSON Export or .sql dump not found",
-                "بکاپ JSON هیدیفای یا فایل .sql یافت نشد",
-                "JSON Export Hiddify или .sql не найден",
-            ))
+    elif imported:
+        backup_ok = True
     else:
-        backup_ok = bool(paths["sqlite"] or paths["sql"] or paths.get("hiddify_json"))
+        backup_ok = bool(paths["sqlite"] or paths["sql"] )
+
+    used = Path(database["path"]) if database else Path(paths["sql"]) if paths["sql"] else None
+    if used and backup_ok and detected_source_db != "sqlite" and dump_cut_off(used):
+        backup_ok = False
+        missing.append(CUT_OFF)
 
     warnings: list[dict] = []
     if panel_hint == "marzban" and backup_ok and not paths["env"]:
@@ -326,10 +304,6 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
             "فایل .env در بکاپ نیست — تنظیمات اشتراک/SSL ممکن است دستی لازم باشد",
             "Нет .env в копии — настройки вручную",
         ))
-
-    xui_schema = None
-    if panel_hint == "3x-ui" and sqlite_path:
-        xui_schema = _detect_xui_schema(Path(sqlite_path))
 
     if vault_scope and password_candidates:
         from app.services import secret_vault
@@ -343,6 +317,7 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
         "inventory_truncated": len(inventory) > 200,
         "paths": {k: (str(Path(v).relative_to(upload_dir)).replace("\\", "/") if v else None) for k, v in paths.items()},
         "panel_hint": panel_hint,
+        "database": {k: v for k, v in database.items() if k != "path"} if database else None,
         "detected_source_db": detected_source_db,
         "mysql_password_found": bool(password_candidates),
         "env_summary": public_env_summary(env_summary),
@@ -354,8 +329,6 @@ def analyze_upload_directory(upload_dir: Path, vault_scope: str | None = None) -
         "has_certs": categories.get("ssl_certs", 0) > 0,
         "has_templates": categories.get("templates", 0) > 0,
         "has_xray_config": paths["xray_config"] is not None,
-        "xui_schema": xui_schema,
-        "xui_schema_modern": bool(xui_schema and xui_schema.get("modern")),
     }
 
 
@@ -381,70 +354,15 @@ def _sql_user_count(path: Path) -> int | None:
         return None
 
 
-def _sqlite_table_names(path: Path) -> set[str]:
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            rows = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-            return {str(r[0]) for r in rows}
-        finally:
-            conn.close()
-    except Exception:
-        return set()
-
-
-def _sqlite_looks_like_xui(path: Path) -> bool:
-    names = _sqlite_table_names(path)
-    return "inbounds" in names and ("client_traffics" in names or "clients" in names)
-
-
-def _detect_xui_schema(path: Path) -> dict | None:
-    """Return modern/legacy 3x-ui schema info for confirmation UI."""
-    names = _sqlite_table_names(path)
-    if not names or not _sqlite_looks_like_xui(path):
-        return None
-    modern = "clients" in names and "client_inbounds" in names
-    return {
-        "schema": "modern" if modern else "legacy",
-        "modern": modern,
-    }
-
-
 def _detect_panel(inventory: list[dict], paths: dict) -> str | None:
-    sqlite_path = paths.get("sqlite") or ""
-    sqlite_name = Path(sqlite_path).name.lower() if sqlite_path else ""
-    # Only the DB filename (not arbitrary path text) identifies 3x-ui
-    if sqlite_name == "x-ui.db" or "x-ui" in sqlite_name:
+    """Best guess from file names, for uploads whose database could not be read."""
+    if any(item["name"].lower() == "x-ui.db" for item in inventory):
         return "3x-ui"
-    if paths.get("hiddify_json"):
+    if any("hiddify" in item["path"].lower() for item in inventory):
         return "hiddify"
-    for item in inventory:
-        name = item["name"].lower()
-        p = item["path"].lower()
-        if name == "x-ui.db":
-            return "3x-ui"
-        if item.get("category") == "database_hiddify_json":
-            return "hiddify"
-        if "hiddify" in p or name in ("current.json",):
-            return "hiddify"
-        if "marzban" in p or name in ("db.sqlite3", "marzban.db"):
-            return "marzban"
-    if paths.get("sqlite") or paths.get("sql"):
-        return "marzban"
-    return None
-
-
-def _file_looks_like_hiddify_json(path: Path) -> bool:
-    try:
-        from app.services.migrators.hiddify_lib import is_hiddify_json_backup
-        import json as _json
-
-        data = _json.loads(Path(path).read_text(encoding="utf-8", errors="ignore"))
-        return is_hiddify_json_backup(data)
-    except Exception:
-        return False
+    if any("lib/pasarguard/" in item["path"].lower() for item in inventory):
+        return "pasarguard"
+    return "marzban" if paths.get("sqlite") or paths.get("sql") else None
 
 
 def _pasarguard_note(path: Path, category: str) -> str | None:

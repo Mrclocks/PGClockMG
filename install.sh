@@ -22,7 +22,7 @@
 #
 set -eo pipefail
 
-readonly SCRIPT_VERSION="5.2.0"
+readonly SCRIPT_VERSION="5.3.0"
 readonly INSTALL_DIR="${PG_MIGRATOR_INSTALL_DIR:-/opt/pg-migrator}"
 readonly BACKUP_INSTALL_DIR="${PG_BACKUP_INSTALL_DIR:-/opt/pg-backup}"
 readonly SERVICE_NAME="pg-migrator"
@@ -783,15 +783,6 @@ install_packages() {
   docker_available || warn "Docker missing — Marzban/PasarGuard migrations need Docker"
 }
 
-install_uv() {
-  if command -v uv >/dev/null 2>&1; then ok "uv already installed"; return; fi
-  info "Installing uv..."
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
-  [[ -f "${HOME}/.local/bin/uv" ]] && ln -sf "${HOME}/.local/bin/uv" /usr/local/bin/uv 2>/dev/null
-  ok "uv installed"
-}
-
 copy_app_files() {
   local target="${1:-$INSTALL_DIR}"
   local tools_dir="${target}/tools"
@@ -807,7 +798,8 @@ copy_app_files() {
 
   cp -r /tmp/pg-migrator-src/app "${target}/"
   cp -f /tmp/pg-migrator-src/requirements.txt "${target}/"
-  [[ -d /tmp/pg-migrator-src/tests ]] && cp -r /tmp/pg-migrator-src/tests "${target}/"
+  # Left by older versions; the app carries its own importers now.
+  rm -rf "${tools_dir}/db-migrations" "${tools_dir}/migrations" "${target}/tests"
   # Native subscription redirect (stdlib) — must not depend on GitHub downloads at migrate time
   if [[ -d /tmp/pg-migrator-src/tools/pg_redirect ]]; then
     mkdir -p "${tools_dir}"
@@ -821,38 +813,6 @@ copy_app_files() {
     [[ -f "${tools_dir}/pg_redirect/__main__.py" ]] || warn "tools/pg_redirect missing — old sub link redirect may fail"
   fi
   ok "Application synced to ${target}"
-}
-
-clone_migration_tools() {
-  info "Fetching PasarGuard official migration tools..."
-  # Pin SHAs so x-ui converter / schema do not float under us between installs.
-  local DB_MIGRATIONS_REF="${PG_DB_MIGRATIONS_REF:-78bebcd2f651b5f54cf32e20228a585a1c6fd04f}"
-  local MIGRATIONS_REF="${PG_MIGRATIONS_REF:-b78b9f63e59484c5eaa63663d699cb7b7f8c2dfe}"
-  if [[ ! -d "${TOOLS_DIR}/db-migrations/.git" ]]; then
-    git clone https://github.com/PasarGuard/db-migrations.git "${TOOLS_DIR}/db-migrations" 2>/dev/null \
-      || warn "db-migrations clone failed"
-  fi
-  if [[ -d "${TOOLS_DIR}/db-migrations/.git" ]]; then
-    (cd "${TOOLS_DIR}/db-migrations" && git fetch --depth 1 origin "${DB_MIGRATIONS_REF}" 2>/dev/null \
-      && git checkout --force --detach "${DB_MIGRATIONS_REF}" 2>/dev/null) \
-      || warn "db-migrations pin ${DB_MIGRATIONS_REF} failed"
-  fi
-  if [[ ! -d "${TOOLS_DIR}/migrations/.git" ]]; then
-    git clone https://github.com/PasarGuard/migrations.git "${TOOLS_DIR}/migrations" 2>/dev/null \
-      || warn "migrations clone failed"
-  fi
-  if [[ -d "${TOOLS_DIR}/migrations/.git" ]]; then
-    (cd "${TOOLS_DIR}/migrations" && git fetch --depth 1 origin "${MIGRATIONS_REF}" 2>/dev/null \
-      && git checkout --force --detach "${MIGRATIONS_REF}" 2>/dev/null) \
-      || warn "migrations pin ${MIGRATIONS_REF} failed"
-  fi
-  [[ -d "${TOOLS_DIR}/db-migrations" ]] && command -v uv >/dev/null 2>&1 && (cd "${TOOLS_DIR}/db-migrations" && uv sync 2>/dev/null) || true
-  [[ -d "${TOOLS_DIR}/migrations/x-ui" ]] && command -v uv >/dev/null 2>&1 && (cd "${TOOLS_DIR}/migrations/x-ui" && uv sync 2>/dev/null) || true
-  if [[ -d "${TOOLS_DIR}/db-migrations/.git" && -d "${TOOLS_DIR}/migrations/.git" ]]; then
-    ok "Migration tools ready (migrations@${MIGRATIONS_REF:0:8})"
-  else
-    warn "Migration tools incomplete (GitHub unreachable?) — re-run the installer when GitHub is reachable; x-ui import needs these tools"
-  fi
 }
 
 setup_python_env() {
@@ -945,7 +905,7 @@ create_backup_systemd_service() {
 open_firewall() {
   local port="${1:-}" previous="${2:-}"
   [[ -n "$port" ]] || return 0
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "active"; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"; then
     ufw allow "${port}/tcp" >/dev/null 2>&1 || true
     ok "Firewall port ${port} opened"
     if [[ -n "$previous" && "$previous" != "$port" ]]; then
@@ -1150,9 +1110,7 @@ print_backup_success() {
 run_install_wizard() {
   check_ubuntu
   install_packages
-  install_uv
   copy_app_files "$INSTALL_DIR"
-  clone_migration_tools
   setup_python_env "$INSTALL_DIR"
   create_wizard_systemd_service
   open_firewall "$WEB_PORT" "$PREVIOUS_WEB_PORT"
@@ -1161,7 +1119,6 @@ run_install_wizard() {
 run_install_backup() {
   check_ubuntu
   install_packages
-  install_uv
   copy_app_files "$BACKUP_INSTALL_DIR"
   setup_python_env "$BACKUP_INSTALL_DIR"
   migrate_legacy_backup_data
@@ -1326,7 +1283,7 @@ action_uninstall_wizard() {
     rm -rf "$INSTALL_DIR"
   fi
 
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "active"; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"; then
     if [[ -n "$port" ]]; then
       ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
       info "Firewall rule for wizard port ${port} removed"
@@ -1388,7 +1345,7 @@ action_uninstall_backup() {
   have_systemd && systemctl daemon-reload >/dev/null 2>&1 || true
   rm -rf "$BACKUP_INSTALL_DIR"
 
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "active"; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"; then
     if [[ -n "$port" ]]; then
       ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
       info "Firewall rule for backup port ${port} removed"

@@ -137,61 +137,7 @@ def _xui_db(path: Path, clients: int, inbounds: int = 1) -> Path:
     return path
 
 
-def test_xui_picks_db_with_clients(tmp_path):
-    from app.services.migrators.xui import find_xui_db_in_dir
-
-    (tmp_path / "a").mkdir()
-    _xui_db(tmp_path / "a" / "x-ui.db", 0)
-    good = _xui_db(tmp_path / "x-ui-backup.db", 12)
-    _sqlite_users(tmp_path / "db.sqlite3", 3)  # PasarGuard/Marzban sqlite, not 3x-ui
-    assert find_xui_db_in_dir(tmp_path) == good
-
-
-def test_xui_output_without_users_is_refused(tmp_path):
-    from app.services.migrators.xui import assert_migrated_pg_has_data
-
-    out = tmp_path / "out.sqlite3"
-    c = sqlite3.connect(str(out))
-    c.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)")
-    c.execute("CREATE TABLE inbounds (id INTEGER PRIMARY KEY)")
-    c.execute("INSERT INTO inbounds DEFAULT VALUES")
-    c.commit()
-    c.close()
-    with pytest.raises(RuntimeError):
-        assert_migrated_pg_has_data(out, source_clients=7)
-    assert assert_migrated_pg_has_data(out, source_clients=0)["inbounds"] == 1
-
-
-def test_xui_convert_without_users_is_refused():
-    from app.services.migrators.xui import XuiMigrator
-
-    m = XuiMigrator(MigrationJob(job_id="xui-conv"), {"target_db": "mysql"})
-    m._xui_source_clients = 5
-    with pytest.raises(RuntimeError, match="0 users"):
-        m._abort_if_post_convert_gaps({"inbounds": 3, "core_configs": 1})
-
-
 # --- Hiddify ---------------------------------------------------------------------
-
-def _hiddify_json(path: Path, users: int) -> Path:
-    path.write_text(json.dumps({
-        "users": [{"uuid": f"00000000-0000-0000-0000-{i:012d}", "name": f"u{i}"} for i in range(users)],
-        "hconfigs": [{"key": "proxy_path_client", "value": "abc"}],
-    }))
-    return path
-
-
-def test_hiddify_picks_newest_export_with_users(tmp_path):
-    from app.services.migrators.hiddify_lib import find_hiddify_json_in_dir
-
-    old = _hiddify_json(tmp_path / "backup-old.json", 3)
-    new = _hiddify_json(tmp_path / "backup-new.json", 50)
-    empty = _hiddify_json(tmp_path / "backup-newest-empty.json", 0)
-    _age(old, 3 * 86400)
-    _age(new, 86400)
-    assert empty.exists()
-    assert find_hiddify_json_in_dir(tmp_path) == new
-
 
 # --- PasarGuard restore -------------------------------------------------------------
 
