@@ -36,7 +36,6 @@ WEB_PORT="$DEFAULT_WEB_PORT"
 BACKUP_PORT="$DEFAULT_BACKUP_PORT"
 PREVIOUS_WEB_PORT=""
 PREVIOUS_BACKUP_PORT=""
-readonly TOOLS_DIR="${INSTALL_DIR}/tools"
 readonly DEFAULT_REPO="https://github.com/Mrclocks/PGClockMG.git"
 readonly DEFAULT_INSTALL_URL="https://raw.githubusercontent.com/Mrclocks/PGClockMG/main/install.sh"
 readonly REEXEC_MARKER="/tmp/.pg-migrator-reexec"
@@ -69,7 +68,7 @@ set -u
 
 # The re-exec copy owns the marker; drop it (and itself) whenever the menu ends.
 if [[ "${PG_MIGRATOR_FROM_PIPE:-0}" == "1" ]]; then
-  trap 'rm -f "$REEXEC_MARKER" 2>/dev/null || true' EXIT
+  trap 'rm -f "$REEXEC_MARKER" 2>/dev/null || true; [[ "$0" != /tmp/pg-migrator-install-*.sh ]] || rm -f "$0"' EXIT
 fi
 
 # Every long-running probe below is wrapped in `timeout`; keep working without it.
@@ -115,7 +114,10 @@ ask_tty() {
       return 0
     fi
   fi
-  if [[ -e /dev/tty ]] && read -r -p "$prompt" "$__var" < /dev/tty 2>/dev/null; then
+  # `read -p` writes the question to stderr, which is silenced here for consoles
+  # without a usable /dev/tty — so print it to the terminal ourselves.
+  if [[ -e /dev/tty ]] && { printf '%s' "$prompt" > /dev/tty; } 2>/dev/null \
+     && { read -r "$__var" < /dev/tty; } 2>/dev/null; then
     return 0
   fi
   return 1
@@ -498,7 +500,7 @@ status_row() {
 print_banner() {
   log ""
   log "${C_CYAN}  ╔══════════════════════════════════════════════════════════╗${C_RESET}"
-  log "${C_CYAN}  ║${C_RESET}   ${C_BOLD}${C_WHITE}PGClockMG${C_RESET}  ·  restore wizard   ${C_DIM}+${C_RESET}  ${C_BOLD}${C_WHITE}PGClockBackup${C_RESET}         ${C_CYAN}║${C_RESET}"
+  log "${C_CYAN}  ║${C_RESET}   ${C_BOLD}${C_WHITE}PGClockMG${C_RESET}  ·  restore wizard   ${C_DIM}+${C_RESET}  ${C_BOLD}${C_WHITE}PGClockBackup${C_RESET}        ${C_CYAN}║${C_RESET}"
   log "${C_CYAN}  ╚══════════════════════════════════════════════════════════╝${C_RESET}"
 }
 
@@ -603,7 +605,7 @@ print_menu() {
   log "   ${C_CYAN}2${C_RESET})  Install / update PGClockBackup"
   log "   ${C_CYAN}3${C_RESET})  Uninstall PGClockMG"
   log "   ${C_CYAN}4${C_RESET})  Uninstall PGClockBackup"
-  log "   ${C_CYAN}5${C_RESET})  Redirect server  ${C_DIM}(3x-ui / Hiddify only)${C_RESET}"
+  log "   ${C_CYAN}5${C_RESET})  Redirect server  ${C_DIM}(keeps old subscription links)${C_RESET}"
   log "   ${C_CYAN}6${C_RESET})  Exit"
   log ""
 }
@@ -819,11 +821,15 @@ setup_python_env() {
   local target="${1:-$INSTALL_DIR}"
   info "Setting up Python environment..."
   cd "$target"
+  # A venv copied from another folder, or left from before a system upgrade, cannot
+  # install packages any more.
+  if [[ -d venv ]] && ! venv/bin/pip --version >/dev/null 2>&1; then
+    info "The old Python environment is unusable — building a new one..."
+    rm -rf venv
+  fi
   python3 -m venv venv
-  # shellcheck disable=SC1091
-  source venv/bin/activate
-  pip install --upgrade pip -q
-  pip install -r requirements.txt -q
+  venv/bin/python -m pip install --upgrade pip -q
+  venv/bin/python -m pip install -r requirements.txt -q
   ok "Python environment ready"
 }
 
@@ -878,6 +884,37 @@ WantedBy=multi-user.target
 EOF
 }
 
+# A unit counts as started once its own process listens on the port. `systemctl
+# restart` succeeds as soon as the process exists, even if it dies right after
+# (port taken, broken Python package), so its exit code says nothing.
+wait_for_service() {
+  local unit="$1" port="$2" log_file="$3" pid restarts first="" _try
+  for _try in {1..45}; do
+    if unit_active "$unit"; then
+      command -v ss >/dev/null 2>&1 || return 0
+      pid="$(systemctl show -p MainPID "$unit" 2>/dev/null | cut -d= -f2 || true)"
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] \
+         && ss -ltnpH 2>/dev/null | grep -E "[:.]${port}[[:space:]]" | grep -q "pid=${pid},"; then
+        ok "Service ${unit} is running on port ${port}"
+        return 0
+      fi
+    fi
+    # Crashing again and again: more waiting does not help.
+    restarts="$(systemctl show -p NRestarts "$unit" 2>/dev/null | cut -d= -f2 || true)"
+    [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=0
+    [[ -n "$first" ]] || first="$restarts"
+    (( restarts < first + 2 )) || break
+    sleep 1
+  done
+  fail_soft "Service ${unit} did not start on port ${port}."
+  local owner
+  owner="$(port_owner "$port")"
+  [[ -n "$owner" ]] && warn "Port ${port} is held by '${owner}' — choose another port."
+  log "  ${C_DIM}Last log lines (${log_file}):${C_RESET}"
+  tail -n 15 "$log_file" 2>/dev/null || true
+  return 1
+}
+
 create_wizard_systemd_service() {
   info "Creating wizard systemd service..."
   mkdir -p "${INSTALL_DIR}/logs"
@@ -887,7 +924,7 @@ create_wizard_systemd_service() {
   # Token file must exist before the service boots and before we print the URL.
   ensure_access_token
   systemctl restart "${SERVICE_NAME}"
-  ok "Service ${SERVICE_NAME} started"
+  wait_for_service "$SERVICE_NAME" "$WEB_PORT" "${INSTALL_DIR}/logs/service.log"
 }
 
 create_backup_systemd_service() {
@@ -898,7 +935,7 @@ create_backup_systemd_service() {
   systemctl daemon-reload
   systemctl enable "${BACKUP_SERVICE_NAME}"
   systemctl restart "${BACKUP_SERVICE_NAME}"
-  ok "Service ${BACKUP_SERVICE_NAME} started"
+  wait_for_service "$BACKUP_SERVICE_NAME" "$BACKUP_PORT" "${BACKUP_INSTALL_DIR}/logs/backup-service.log"
 }
 
 # Open firewall for one port; optionally drop a previous port rule.
@@ -919,11 +956,12 @@ open_firewall() {
 migrate_legacy_backup_data() {
   [[ "$BACKUP_INSTALL_DIR" != "$INSTALL_DIR" ]] || return 0
   local copied=0
-  if [[ -d "${INSTALL_DIR}/backup_panel" ]] && [[ ! -e "${BACKUP_INSTALL_DIR}/backup_panel" ]]; then
+  # The wizard itself keeps an empty backup_panel/ folder; that is not data.
+  if [[ -n "$(ls -A "${INSTALL_DIR}/backup_panel" 2>/dev/null || true)" ]] && [[ ! -e "${BACKUP_INSTALL_DIR}/backup_panel" ]]; then
     mkdir -p "$BACKUP_INSTALL_DIR"
     cp -a "${INSTALL_DIR}/backup_panel" "${BACKUP_INSTALL_DIR}/" && copied=1
   fi
-  if [[ -d "${INSTALL_DIR}/backups" ]] && [[ ! -e "${BACKUP_INSTALL_DIR}/backups" ]]; then
+  if [[ -n "$(ls -A "${INSTALL_DIR}/backups" 2>/dev/null || true)" ]] && [[ ! -e "${BACKUP_INSTALL_DIR}/backups" ]]; then
     mkdir -p "$BACKUP_INSTALL_DIR"
     cp -a "${INSTALL_DIR}/backups" "${BACKUP_INSTALL_DIR}/" && copied=1
   elif [[ -d "${INSTALL_DIR}/backups" ]] && [[ -d "${BACKUP_INSTALL_DIR}/backups" ]]; then
@@ -938,7 +976,11 @@ migrate_legacy_backup_data() {
   fi
 }
 
+# The setup token only serves the first visit; after that the password counts.
+backup_password_set() { [[ -s "${BACKUP_INSTALL_DIR}/backup_panel/.password" ]]; }
+
 ensure_backup_setup_token() {
+  backup_password_set && return 0
   local token_file="${BACKUP_INSTALL_DIR}/backup_panel/.setup_token" tok="" py=""
   mkdir -p "${BACKUP_INSTALL_DIR}/backup_panel" 2>/dev/null || {
     fail_soft "Cannot create ${BACKUP_INSTALL_DIR}/backup_panel for the setup token"
@@ -1089,12 +1131,15 @@ print_backup_success() {
   log "${C_GREEN}  ║${C_RESET}   ${C_BOLD}${C_WHITE}PGClockBackup is installed and running${C_RESET}                 ${C_GREEN}║${C_RESET}"
   log "${C_GREEN}  ╚══════════════════════════════════════════════════════════╝${C_RESET}"
   log ""
-  log "   ${C_BOLD}Backup panel${C_RESET}  ${C_GREEN}${url}${C_RESET}"
+  log "   ${C_BOLD}Backup panel${C_RESET} ${C_GREEN}${url}${C_RESET}"
   log "   ${C_DIM}Port${C_RESET}         ${BACKUP_PORT}"
   log "   ${C_DIM}Version${C_RESET}      ${app_ver}"
   log "   ${C_DIM}Path${C_RESET}         ${BACKUP_INSTALL_DIR}"
   log "   ${C_DIM}Service${C_RESET}      systemctl status ${BACKUP_SERVICE_NAME}"
-  if [[ -n "$token" ]]; then
+  if backup_password_set; then
+    log ""
+    log "   ${C_YELLOW}Next:${C_RESET} open the backup panel and sign in with your existing password."
+  elif [[ -n "$token" ]]; then
     log "   ${C_BOLD}Setup token${C_RESET}  ${C_YELLOW}${token}${C_RESET}"
     log "   ${C_DIM}Token file${C_RESET}   ${BACKUP_INSTALL_DIR}/backup_panel/.setup_token"
     log ""
@@ -1410,22 +1455,26 @@ redirect_show_port_owners() {
 
 # Stop whatever still holds the redirect ports (the old panel the user forgot to shut down).
 redirect_free_ports() {
-  local ports p ids
+  local ports p ids unit
   ports="$(redirect_all_ports)"
 
   info "Stopping panels that commonly keep these ports busy..."
   if have_systemd; then
     # Stop our own service first so systemd does not restart it mid-cleanup.
     timeout 20 systemctl stop "$REDIRECT_SERVICE" >/dev/null 2>&1 || true
-    timeout 20 systemctl stop x-ui x-ui.service redirect-server >/dev/null 2>&1 || true
+    # Disabled too: an old panel that starts with the server takes the port back
+    # after a reboot. One by one, so a missing unit cannot affect the others.
+    for unit in x-ui s-ui rebecca redirect-server; do
+      timeout 20 systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    done
   fi
 
   if [[ "${REDIRECT_PANEL,,}" == "hiddify" ]] || [[ " ${ports} " == *" 443 "* ]]; then
     info "Stopping the Hiddify web stack (panel / nginx / haproxy)..."
     if have_systemd; then
-      timeout 30 systemctl disable --now \
-        hiddify-panel hiddify-nginx hiddify-haproxy hiddify-gateway \
-        nginx haproxy apache2 caddy >/dev/null 2>&1 || true
+      for unit in hiddify-panel hiddify-nginx hiddify-haproxy hiddify-gateway nginx haproxy apache2 caddy; do
+        timeout 30 systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      done
     fi
   fi
 
@@ -1484,7 +1533,7 @@ redirect_start_and_verify() {
 
 action_redirect_cli_restart() {
   if ! redirect_configured; then
-    fail_soft "No redirect server is configured — it is created by a 3x-ui / Hiddify migration."
+    fail_soft "No redirect server is configured — it is created by a migration that keeps old links."
     return 1
   fi
   redirect_load_config || true
@@ -1513,10 +1562,10 @@ action_redirect_force_restart() {
   log "  ${C_BOLD}FORCE RESTART${C_RESET}"
   rule
   log "   Ports to free: ${C_WHITE}$(format_ports "$ports")${C_RESET}"
-  log "   This stops anything still listening on them, including:"
-  log "     ${C_DIM}•${C_RESET} 3x-ui (x-ui service)"
+  log "   This stops anything still listening on them, and keeps these off after a reboot:"
+  log "     ${C_DIM}•${C_RESET} 3x-ui, S-UI and Rebecca services"
   log "     ${C_DIM}•${C_RESET} Hiddify web stack (panel, nginx, haproxy) when port 443 is used"
-  log "     ${C_DIM}•${C_RESET} docker containers publishing those ports"
+  log "   Docker containers publishing those ports are stopped as well."
   log ""
   log "   ${C_GREEN}PasarGuard, your databases and migrated data are not touched.${C_RESET}"
   log ""
@@ -1529,7 +1578,7 @@ action_redirect_force_restart() {
 
 action_redirect_stop() {
   log ""
-  warn "Stopping the redirect server means old 3x-ui / Hiddify subscription links stop working."
+  warn "Stopping the redirect server means subscription links of the old panel stop working."
   confirm "Stop and disable ${REDIRECT_SERVICE}?" N || { info "Cancelled."; return 0; }
   if have_systemd; then
     systemctl disable --now "$REDIRECT_SERVICE" >/dev/null 2>&1 || true
@@ -1560,9 +1609,9 @@ redirect_menu() {
     clear_screen || true
     print_banner || true
     log ""
-    log "  ${C_BOLD}REDIRECT SERVER${C_RESET}  ${C_DIM}(3x-ui / Hiddify migrations only)${C_RESET}"
+    log "  ${C_BOLD}REDIRECT SERVER${C_RESET}  ${C_DIM}(old subscription links)${C_RESET}"
     rule
-    log "   ${C_DIM}Keeps old 3x-ui / Hiddify subscription links alive by redirecting${C_RESET}"
+    log "   ${C_DIM}Keeps subscription links of the old panel alive by redirecting${C_RESET}"
     log "   ${C_DIM}them to PasarGuard. It fails to start when the old panel is still${C_RESET}"
     log "   ${C_DIM}running and holding the same port.${C_RESET}"
     log ""
@@ -1570,8 +1619,8 @@ redirect_menu() {
     if ! redirect_configured; then
       warn "No redirect server is configured on this server."
       log ""
-      log "   ${C_DIM}It is created automatically at the end of a 3x-ui or Hiddify${C_RESET}"
-      log "   ${C_DIM}migration, when you choose to keep the old subscription links.${C_RESET}"
+      log "   ${C_DIM}It is created automatically when a migration keeps the old links${C_RESET}"
+      log "   ${C_DIM}(every panel except Marzban), or by restoring a backup that has it.${C_RESET}"
       pause_menu
       return 0
     fi

@@ -1,133 +1,86 @@
-> 🚀 **`v6.0.0`** — give it the file and the wizard finds out panel and database itself · ready for PasarGuard 6 · new panels (experimental): S-UI, Marzneshin, Rebecca, Remnawave · change the database on the same server · automatic return to the previous state if a job fails
-> ⚠️ Always take a full backup before restore or migration.
-
-<p align="center">
-  <a href="README.md">فارسی</a> · <b>English</b> · <a href="README.ru.md">Русский</a>
-</p>
-
 <p align="center">
   <img src="./preview.png" alt="PGClockMG" width="720" />
 </p>
 
-<div align="center">
+<h1 align="center">PGClockMG</h1>
 
-# PGClockMG
+<p align="center">Migrate to PasarGuard, change its database, restore, and back up automatically</p>
 
-🧰 Restore/migration wizard + PasarGuard backup panel (separate installs)
+<p align="center">
+  <a href="https://github.com/Mrclocks/PGClockMG/releases/latest"><img src="https://img.shields.io/badge/version-6.0.0-2f6bff?style=flat-square" alt="v6.0.0" /></a>
+  <img src="https://img.shields.io/badge/PasarGuard-5.6%20%7C%206-22c3e6?style=flat-square" alt="PasarGuard 5.6 | 6" />
+  <img src="https://img.shields.io/badge/Ubuntu%20%7C%20Debian-555?style=flat-square" alt="Ubuntu | Debian" />
+</p>
 
-</div>
+<p align="center"><a href="README.md">فارسی</a> · <b>English</b> · <a href="README.ru.md">Русский</a></p>
 
----
+> ⚠️ Take a full backup before a migration or restore. PasarGuard itself must already be installed on the server.
 
-## ✨ Overview
+## ✨ Two separate tools
 
-| Product | Path | Port | Service |
-|---------|------|------|---------|
-| 🧭 **PGClockMG** (wizard) | `/opt/pg-migrator` | `7000` | `pg-migrator` |
-| 💾 **PGClockBackup** | `/opt/pg-backup` | `7001` | `pg-backup` |
+| Tool | What it does | Port |
+|---|---|---|
+| 🧭 **PGClockMG** | Wizard for migration, restore and database change | `7000` |
+| 💾 **PGClockBackup** | Automatic backup panel | `7001` |
 
-From **v4.0.1** they install and uninstall **independently**. Removing the wizard after restore does **not** remove the backup panel.
+Each is installed and removed on its own, without touching the other.
 
-> 📌 Install PasarGuard yourself — this tool does not install the panel.
-
----
-
-## 📥 Install
+## 📥 Install and update
 
 ```bash
 sudo bash -c "$(curl -fsSL 'https://raw.githubusercontent.com/Mrclocks/PGClockMG/main/install.sh?v='$(date +%s))"
 ```
 
-### 🗂️ Script menu
+Choose **1** (wizard) or **2** (backup panel) in the menu. The address and login token are shown at the end. Uninstall and redirect management are in the same menu.
 
-| Option | What it does |
-|--------|--------------|
-| 1 · Install PGClockMG | Wizard only — asks web port |
-| 2 · Install PGClockBackup | Backup only — asks backup port and prints a **one-time setup token** |
-| 3 · Uninstall PGClockMG | Removes wizard only (backup stays) |
-| 4 · Uninstall PGClockBackup | Removes backup panel only |
-| 5 · Redirect server | 3x-ui / Hiddify |
-| 6 · Exit | Leave menu |
-
-### Unattended
+<details>
+<summary>Install without questions</summary>
 
 ```bash
+# Wizard
 sudo PG_MIGRATOR_ACTION=install-wizard PG_MIGRATOR_PORT=7000 bash -c "$(curl -fsSL 'https://raw.githubusercontent.com/Mrclocks/PGClockMG/main/install.sh?v='$(date +%s))"
+
+# Backup panel
 sudo PG_MIGRATOR_ACTION=install-backup PG_BACKUP_PORT=7001 bash -c "$(curl -fsSL 'https://raw.githubusercontent.com/Mrclocks/PGClockMG/main/install.sh?v='$(date +%s))"
 ```
 
----
+</details>
 
-## 🧭 Wizard guide (PGClockMG)
+## 🧭 Wizard
 
-URL: `http://SERVER_IP:7000/?token=...`
+Upload the backup file; the panel, database and number of users are detected automatically.
 
-### Features
-- ✅ Restore PasarGuard backups (including DB engine changes)
-- ✅ One start page: upload the file (`zip`, `tar.gz`, `sql`, `db`, `json`); panel, database and user count are detected, and the manual steps open when they are not
-- ✅ Migrate Marzban / 3x-ui / Hiddify
-- 🧪 Experimental: S-UI / Marzneshin / Rebecca / Remnawave
-- ✅ Change PasarGuard's database on the same server, between all 5 engines
-- ✅ Old subscription links keep working and are tested after the job
-- ✅ Certificates move with their paths, also from outside the panel folder
-- ✅ A rollback point before every job: an error means repair and retry, otherwise the panel returns to where it was
-- ✅ Receive streamed backup → **manual confirm** → restore
-- ✅ TimescaleDB version differences are solved automatically
+| Feature | Supported |
+|---|---|
+| 🔄 Migration | Marzban · 3x-ui · Hiddify |
+| 🧪 Experimental migration | S-UI · Marzneshin · Rebecca · Remnawave |
+| 🗄️ Restore and database change | SQLite · MySQL · MariaDB · PostgreSQL · TimescaleDB (any to any) |
+| 📁 Input file | `zip` · `tar.gz` · `sql` · `db` · `json` |
 
-After a successful restore you can **Uninstall PGClockMG**; PGClockBackup keeps running if installed.
+- 🔗 Old subscription links keep working and are tested after the job
+- 👥 Users keep their usage, limits, expiry and credentials
+- 🔐 SSL certificates are moved too
+- ↩️ If a job fails, the server returns to its previous state automatically
 
-```bash
-cat /opt/pg-migrator/.access_token
-```
+## 💾 Backup panel
 
----
+- 📦 Full backup of panel and database, including the redirect service for old links
+- ⏰ Automatic schedule and clean-up of old backups
+- 📱 Delivery to Telegram, with optional encryption and proxy
+- 🧪 Real restore test in a temporary database
+- 🌊 Sends a backup straight to the wizard on another server
 
-## 💾 Backup panel guide (PGClockBackup)
-
-URL: `http://SERVER_IP:7001/` · First visit: **setup token** + strong password
-
-### Features
-- 📦 Full bundle from `/opt/pasarguard` + `/var/lib/pasarguard`
-- 🗄️ SQLite / PostgreSQL / TimescaleDB / MySQL / MariaDB
-- 📊 Health dashboard & live stats
-- ⏰ Daily schedule + keep last N
-- 📱 Telegram (+ proxy) with Connected/Disconnected tag
-- 🧪 Restore test: a backup is really restored into a temporary database and counted
-- 🔒 Files sent to Telegram can be encrypted (AES); the wizard asks for the password
-- 🌊 Stream to destination wizard → manual confirm → restore; goes on where it was cut
-- ↩️ Restore button next to each backup opens the wizard with it
-- 🔐 Separate password, session, and install path
-
-### Security highlights
-- One-time setup token for first password
-- Login throttling
-- Session rotation on password change
-- SSRF blocks on stream destinations / abusive proxy hosts
-- No public OpenAPI on the backup app
+## 🛠️ Useful commands
 
 ```bash
-cat /opt/pg-backup/backup_panel/.setup_token
+cat /opt/pg-migrator/.access_token              # wizard token
+cat /opt/pg-backup/backup_panel/.setup_token    # first login token of the backup panel
+journalctl -u pg-migrator -f                    # wizard log
+journalctl -u pg-backup -f                      # backup panel log
 ```
+
+Changes of each version are in [Releases](https://github.com/Mrclocks/PGClockMG/releases).
 
 ---
 
-## 🛠️ Commands
-
-```bash
-systemctl status pg-migrator
-systemctl status pg-backup
-journalctl -u pg-migrator -f
-journalctl -u pg-backup -f
-```
-
-Pre-v4 restore point: `restore-point-pre-v4.0.0`  
-Pre-v4.5.0 restore point: `restore-point-pre-v4.5.0`  
-Pre-v4.6.0 restore point: `restore-point-pre-v4.6.0`
-
----
-
-## 📄 License
-
-**Copyright (c) 2026 Mrclocks — All rights reserved.**
-
-[`LICENSE`](LICENSE) · [github.com/Mrclocks/PGClockMG](https://github.com/Mrclocks/PGClockMG)
+**© 2026 Mrclocks** — All rights reserved · [`LICENSE`](LICENSE)

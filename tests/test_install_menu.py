@@ -421,7 +421,7 @@ def test_redirect_menu_without_config_explains_itself():
         code, out = box.run_on_tty("redirect_menu", ["\n"])
         assert code == 0, out
         assert "No redirect server is configured" in out, out
-        assert "3x-ui or Hiddify" in out, out
+        assert "every panel except Marzban" in out, out
     print("OK: redirect menu explains when nothing is configured")
 
 
