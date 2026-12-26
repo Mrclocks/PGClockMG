@@ -39,7 +39,7 @@ _CORE = "xray-core/xray"  # where the official node script puts a core of its ow
 _CORE_URL = "https://github.com/XTLS/Xray-core/releases/download/v{version}/Xray-linux-{arch}.zip"
 _CORE_ARCH = {"x86_64": "64", "amd64": "64", "aarch64": "arm64-v8a", "arm64": "arm64-v8a", "armv7l": "arm32-v7a"}
 _CORE_MAX, _CORE_SECONDS = 200 * 1024**2, 180
-_LOG_FILE = re.compile(r"\.log([.-][\w.-]+)?$")
+_LOG_FILE = re.compile(r"\.log([.-]\d[\d-]*)?(\.(gz|xz|zst|bz2|old))?$")
 _COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 _DATABASES = {"postgresql", "postgres", "timescaledb", "mysql", "mariadb", "pgbouncer"}
 LogFn = Callable[[str], None]
@@ -247,7 +247,7 @@ def _restore_core(node: Path, wanted: dict, data_root: Path, log: LogFn) -> bool
             _fetch_core(version, target)
             log(f"Downloaded Xray {version} for the node {node.name}")
             return True
-        except (OSError, ValueError, KeyError, httpx.HTTPError, zipfile.BadZipFile) as exc:
+        except Exception as exc:  # whatever the reason (a proxy, too), the node has its image's core
             log(f"Xray {version} for the node {node.name} was not downloaded: {exc}")
     env = node / ".env"
     if env.is_file():
@@ -279,7 +279,16 @@ def _read_meta(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    same = data.get("same")
+    return {
+        "xray": data["xray"] if isinstance(data.get("xray"), dict) else None,
+        "same": {
+            path: first for path, first in (same.items() if isinstance(same, dict) else ())
+            if isinstance(first, dict) and isinstance(first.get("node"), str) and isinstance(first.get("path"), str)
+        },
+    }
 
 
 def restore_nodes(

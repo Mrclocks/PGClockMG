@@ -190,12 +190,13 @@ def test_node_gets_its_core_and_shared_geo_back(heavy, monkeypatch):
     assert extras.restore_nodes(box, print, opt=tmp / "opt")["different"] == []
 
 
-def test_node_without_download_uses_the_core_of_its_image(heavy, monkeypatch):
+@pytest.mark.parametrize("error", [httpx.ConnectError("blocked"), ImportError("socksio")])
+def test_node_without_download_uses_the_core_of_its_image(heavy, monkeypatch, error):
     tmp, backup = heavy
     box = backup()
 
     def fail(*_a):
-        raise extras.httpx.ConnectError("blocked")
+        raise error
     monkeypatch.setattr(extras, "_fetch_core", fail)
     out = extras.restore_nodes(box, print, opt=tmp / "opt2", data_root=tmp / "lib2")
     assert out["image_core"] == out["started"] == ["node-a", "node-b"]
@@ -242,3 +243,19 @@ def test_downloaded_core_is_checked(tmp_path, monkeypatch, good):
             extras._fetch_core("26.1.2", target)
         assert not target.exists()
     assert [p.name for p in target.parent.iterdir()] == (["xray"] if good else [])
+
+
+def test_damaged_note_of_a_node_does_not_stop_the_restore(tmp_path):
+    note = tmp_path / "note.json"
+    for text in ("[]", "{", '{"xray": 1, "same": [1]}', '{"same": {"a": 1, "b": {"node": "x"}}}'):
+        note.write_text(text)
+        meta = extras._read_meta(note)
+        assert not meta.get("xray") and not meta.get("same")
+
+
+@pytest.mark.parametrize("name, is_log", [
+    ("access.log", True), ("access.log.1", True), ("error.log-20260101.gz", True), ("a.log.old", True),
+    ("my.log.pem", False), ("panel.log-in.example.com.pem", False), ("geosite.dat", False),
+])
+def test_only_logs_count_as_logs(name, is_log):
+    assert bool(extras._LOG_FILE.search(name)) is is_log
