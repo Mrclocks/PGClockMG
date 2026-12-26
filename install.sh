@@ -36,7 +36,6 @@ WEB_PORT="$DEFAULT_WEB_PORT"
 BACKUP_PORT="$DEFAULT_BACKUP_PORT"
 PREVIOUS_WEB_PORT=""
 PREVIOUS_BACKUP_PORT=""
-readonly TOOLS_DIR="${INSTALL_DIR}/tools"
 readonly DEFAULT_REPO="https://github.com/Mrclocks/PGClockMG.git"
 readonly DEFAULT_INSTALL_URL="https://raw.githubusercontent.com/Mrclocks/PGClockMG/main/install.sh"
 readonly REEXEC_MARKER="/tmp/.pg-migrator-reexec"
@@ -603,7 +602,7 @@ print_menu() {
   log "   ${C_CYAN}2${C_RESET})  Install / update PGClockBackup"
   log "   ${C_CYAN}3${C_RESET})  Uninstall PGClockMG"
   log "   ${C_CYAN}4${C_RESET})  Uninstall PGClockBackup"
-  log "   ${C_CYAN}5${C_RESET})  Redirect server  ${C_DIM}(3x-ui / Hiddify only)${C_RESET}"
+  log "   ${C_CYAN}5${C_RESET})  Redirect server  ${C_DIM}(keeps old subscription links)${C_RESET}"
   log "   ${C_CYAN}6${C_RESET})  Exit"
   log ""
 }
@@ -1417,7 +1416,7 @@ redirect_free_ports() {
   if have_systemd; then
     # Stop our own service first so systemd does not restart it mid-cleanup.
     timeout 20 systemctl stop "$REDIRECT_SERVICE" >/dev/null 2>&1 || true
-    timeout 20 systemctl stop x-ui x-ui.service redirect-server >/dev/null 2>&1 || true
+    timeout 20 systemctl stop x-ui x-ui.service s-ui rebecca redirect-server >/dev/null 2>&1 || true
   fi
 
   if [[ "${REDIRECT_PANEL,,}" == "hiddify" ]] || [[ " ${ports} " == *" 443 "* ]]; then
@@ -1484,7 +1483,7 @@ redirect_start_and_verify() {
 
 action_redirect_cli_restart() {
   if ! redirect_configured; then
-    fail_soft "No redirect server is configured — it is created by a 3x-ui / Hiddify migration."
+    fail_soft "No redirect server is configured — it is created by a migration that keeps old links."
     return 1
   fi
   redirect_load_config || true
@@ -1514,7 +1513,7 @@ action_redirect_force_restart() {
   rule
   log "   Ports to free: ${C_WHITE}$(format_ports "$ports")${C_RESET}"
   log "   This stops anything still listening on them, including:"
-  log "     ${C_DIM}•${C_RESET} 3x-ui (x-ui service)"
+  log "     ${C_DIM}•${C_RESET} 3x-ui, S-UI and Rebecca services"
   log "     ${C_DIM}•${C_RESET} Hiddify web stack (panel, nginx, haproxy) when port 443 is used"
   log "     ${C_DIM}•${C_RESET} docker containers publishing those ports"
   log ""
@@ -1529,7 +1528,7 @@ action_redirect_force_restart() {
 
 action_redirect_stop() {
   log ""
-  warn "Stopping the redirect server means old 3x-ui / Hiddify subscription links stop working."
+  warn "Stopping the redirect server means subscription links of the old panel stop working."
   confirm "Stop and disable ${REDIRECT_SERVICE}?" N || { info "Cancelled."; return 0; }
   if have_systemd; then
     systemctl disable --now "$REDIRECT_SERVICE" >/dev/null 2>&1 || true
@@ -1560,9 +1559,9 @@ redirect_menu() {
     clear_screen || true
     print_banner || true
     log ""
-    log "  ${C_BOLD}REDIRECT SERVER${C_RESET}  ${C_DIM}(3x-ui / Hiddify migrations only)${C_RESET}"
+    log "  ${C_BOLD}REDIRECT SERVER${C_RESET}  ${C_DIM}(old subscription links)${C_RESET}"
     rule
-    log "   ${C_DIM}Keeps old 3x-ui / Hiddify subscription links alive by redirecting${C_RESET}"
+    log "   ${C_DIM}Keeps subscription links of the old panel alive by redirecting${C_RESET}"
     log "   ${C_DIM}them to PasarGuard. It fails to start when the old panel is still${C_RESET}"
     log "   ${C_DIM}running and holding the same port.${C_RESET}"
     log ""
@@ -1570,8 +1569,8 @@ redirect_menu() {
     if ! redirect_configured; then
       warn "No redirect server is configured on this server."
       log ""
-      log "   ${C_DIM}It is created automatically at the end of a 3x-ui or Hiddify${C_RESET}"
-      log "   ${C_DIM}migration, when you choose to keep the old subscription links.${C_RESET}"
+      log "   ${C_DIM}It is created automatically when a migration keeps the old links${C_RESET}"
+      log "   ${C_DIM}(every panel except Marzban), or by restoring a backup that has it.${C_RESET}"
       pause_menu
       return 0
     fi
