@@ -675,3 +675,18 @@ def test_sniff_mariadb_dump_overrides_declared_mysql(tmp_path):
     d.write_text("-- MySQL dump 10.13  Distrib 8.0.36\nCREATE TABLE t(a int);\n")
     assert sniff_mysql_family_from_dump(d, "mariadb") == "mysql"
     assert sniff_mysql_family_from_dump(d, "postgresql") == "postgresql"
+
+
+def test_hiddify_dump_counts_as_filled(monkeypatch):
+    """Its users are in ``user``; none of the other panels' tables exists there."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.services.native_migration import sql_staging as mod
+
+    async def rows(_container, _pwd, _db, table, **_kw):
+        return 3 if table == "user" else -1
+
+    monkeypatch.setattr(mod, "_count_mysql_table_rows", rows)
+    migrator = SimpleNamespace(job=SimpleNamespace(log=lambda _m: None))
+    asyncio.run(mod._verify_mysql_staging_has_data(migrator, "c", "p", "d"))

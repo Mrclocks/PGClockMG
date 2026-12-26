@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 from collections import Counter
 from pathlib import Path
+from urllib.parse import urlparse
 
 from app.config import (
     MARZBAN_DIR, MARZBAN_DATA, PASARGUARD_DIR, PASARGUARD_DATA,
@@ -28,6 +29,7 @@ from app.services.env_migration import (
     build_sqlalchemy_url_for_target,
     finalize_pasarguard_env_after_restore,
     env_points_to_db,
+    sanitize_ssl_env,
 )
 from app.services.db_credentials import get_source_connection, get_target_connection
 from app.services.pasarguard_ops import (
@@ -239,8 +241,43 @@ class MarzbanMigrator(BaseMigrator):
             self.job.set_progress(65, f"Converting to {target_db}...")
             await self._convert_pg_sqlite_to_target(dest, target_db, install_env_snapshot)
         self.job.set_progress(90, "Starting PasarGuard...")
+        self._settle_panel_certificate([work_dir, extra_data_dir or MARZBAN_DATA])
         await self._safe_start_with_heal()
         await self._assert_target_pasarguard_ready(target_db)
+
+    def _settle_panel_certificate(self, roots: list[Path]) -> None:
+        """Marzban's certificate may lie anywhere; PasarGuard sees only its own data folder.
+
+        The panel does not start when a file named in .env is missing.
+        """
+        if not PASARGUARD_ENV.exists():
+            return
+        before = text = PASARGUARD_ENV.read_text(encoding="utf-8", errors="ignore")
+        names = ("UVICORN_SSL_CERTFILE", "UVICORN_SSL_KEYFILE")
+        cert, key = (read_env_var(text, n) or "" for n in names)
+        if not cert or not key:
+            return
+        inside = [
+            PASARGUARD_DATA / p.removeprefix("/var/lib/pasarguard/")
+            for p in (cert, key) if p.startswith("/var/lib/pasarguard/")
+        ]
+        if len(inside) < 2 or not certificates.pair_ok(*inside):
+            host = urlparse(read_env_var(text, "XRAY_SUBSCRIPTION_URL_PREFIX") or "").hostname or ""
+            pair = next((
+                (c, k) for c in certificates.locate(cert, roots) for k in certificates.locate(key, roots)
+                if certificates.pair_ok(c, k)
+            ), None) or (host and certificates.find_pair(host, [*roots, *certificates.KNOWN_ROOTS]))
+            if pair:
+                domain = host or next((n for n in sorted(certificates.cert_info(pair[0])["names"]) if "*" not in n), "panel")
+                for name, path in zip(names, certificates.install_pair(*pair, domain, PASARGUARD_DATA / "certs")):
+                    text = _set_env_var_simple(text, name, path)
+                self.job.log(f"Certificate of the panel copied to certs/ ({domain})")
+        text = sanitize_ssl_env(text, getattr(self, "_pristine_target_env", "") or None)
+        self._panel_certificate_lost = not read_env_var(text, names[0])
+        if self._panel_certificate_lost:
+            self.job.log("The certificate named in Marzban's .env was not found; PasarGuard starts without one")
+        if text != before:
+            PASARGUARD_ENV.write_text(text, encoding="utf-8")
 
     async def _upgraded_sqlite(self, source: Path, source_db: str, ready: Path) -> None:
         """Marzban database of any engine → SQLite at the installed panel's schema."""
@@ -1546,6 +1583,9 @@ class MarzbanMigrator(BaseMigrator):
             if domains := (getattr(self, "_certificates", None) or {}).get(kind):
                 for lang, text in WARNINGS[f"certificate_{kind}"].items():
                     out.setdefault("warnings", {}).setdefault(lang, []).append(text.format(items=", ".join(domains)))
+        if getattr(self, "_panel_certificate_lost", False):
+            for lang, text in WARNINGS["panel_local_only"].items():
+                out.setdefault("warnings", {}).setdefault(lang, []).append(text)
         if landing:
             out["marzban_landing"] = landing
         heal = getattr(self, "_preboot_heal", None) or {}

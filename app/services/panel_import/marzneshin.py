@@ -179,7 +179,8 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         except ValueError:
             uid, password = credentials(u["key"])
         strategy = _enum(u.get("expire_strategy"))
-        waiting = strategy == "start_on_first_use" and not u.get("activated")
+        # ``activated`` is true while waiting as well: the first connection changes the strategy.
+        waiting = strategy == "start_on_first_use"
         status = "disabled" if not u.get("enabled", 1) else "on_hold" if waiting else "active"
         out.user(
             u["username"], member.get(u["id"], []), uid=uid, trojan=password, ss_password=password,

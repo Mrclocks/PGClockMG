@@ -98,12 +98,16 @@ def iter_pairs(roots: Iterable[Path]) -> Iterator[tuple[Path, Path]]:
 
 
 def find_pair(domain: str, roots: Iterable[Path]) -> tuple[Path, Path] | None:
-    """The longest-valid pair issued for ``domain`` (wildcards count)."""
-    best: tuple[float, tuple[Path, Path]] | None = None
+    """The longest-valid pair issued for ``domain`` (wildcards count).
+
+    A self-signed one, often valid for ten years, never wins over a real one.
+    """
+    best: tuple[tuple[bool, float], tuple[Path, Path]] | None = None
     for cert, key in iter_pairs(roots):
         info = cert_info(cert)
-        if _covers(info["names"], domain) and (best is None or info["expires"] > best[0]):
-            best = (info["expires"], (cert, key))
+        rank = (not info["self_signed"], info["expires"])
+        if _covers(info["names"], domain) and (best is None or rank > best[0]):
+            best = (rank, (cert, key))
     return best[1] if best else None
 
 
@@ -236,9 +240,11 @@ def transfer(
         kind = "copied"
         if pair is None:
             pair = find_pair(domain, [*upload_roots, certs_root, *known_roots])
-            kind = "replaced"
+            # The stand-in of an earlier import is still only a stand-in.
+            kind = "self_signed" if pair and cert_info(pair[0])["self_signed"] else "replaced"
+        made = None
         if pair is None:
-            pair = _self_signed(domain)
+            pair = made = _self_signed(domain)
             kind = "self_signed"
         if pair is None:
             log(f"Certificate for {domain} is missing and no stand-in could be made")
@@ -253,8 +259,8 @@ def transfer(
             done[ref] = install_pair(pair[0], pair[1], domain, certs_root)
             note(kind, domain)
             log(f"Certificate for {domain}: {kind} → {done[ref][0]}")
-        if kind == "self_signed":
-            shutil.rmtree(pair[0].parent, ignore_errors=True)
+        if made:
+            shutil.rmtree(made[0].parent, ignore_errors=True)
         elif cert_info(pair[0])["expires"] and cert_info(pair[0])["expires"] < time.time():
             note("expired", domain)
         entry["certificateFile"], entry["keyFile"] = done[ref]

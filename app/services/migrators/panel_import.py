@@ -315,7 +315,15 @@ class PanelImportMigrator(ImportBase):
                         return cert, key
                     own = own or (cert, key)
         # A web server in front of the panel has a certificate of its own.
-        return (host and certificates.find_pair(host, self._certificate_roots(roots))) or own
+        return (host and self._trusted_pair(host, roots)) or own
+
+    def _trusted_pair(self, host: str, roots: list[Path]) -> tuple[Path, Path] | None:
+        """Not the stand-in this import may just have made for an inbound of the same domain."""
+        pair = certificates.find_pair(host, self._certificate_roots(roots))
+        if pair and certificates.cert_info(pair[0])["self_signed"] and pair[0].is_relative_to(PASARGUARD_DATA / "certs"):
+            # A self-signed one that the old panel itself used is still better than none.
+            return certificates.find_pair(host, [*roots, *certificates.KNOWN_ROOTS])
+        return pair
 
     @staticmethod
     def _certificate_roots(roots: list[Path]) -> list[Path]:
@@ -323,7 +331,7 @@ class PanelImportMigrator(ImportBase):
 
     def _more_certificates(self, old: dict, roots: list[Path]) -> list[tuple[Path, Path]]:
         """For the other domains the old panel handed out links with."""
-        found = (certificates.find_pair(d, self._certificate_roots(roots)) for d in old.get("more_domains") or [])
+        found = (self._trusted_pair(d, roots) for d in old.get("more_domains") or [])
         return list(dict.fromkeys(p for p in found if p))
 
     def _adopt_certificate(self, params: dict, old: dict, pair: tuple[Path, Path] | None) -> None:

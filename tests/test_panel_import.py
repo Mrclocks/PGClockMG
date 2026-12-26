@@ -261,7 +261,7 @@ def test_marzneshin_without_config_file_rebuilds_inbounds(tmp_path, target):
       expire_strategy TEXT, expire_date TEXT, usage_duration INT, data_limit INT, used_traffic INT,
       lifetime_used_traffic INT, data_limit_reset_strategy TEXT);
     INSERT INTO users VALUES (1,'u','abc',1,1,0,'NEVER',NULL,NULL,100,5,50,'month'),
-      (2,'w','abd',1,0,0,'START_ON_FIRST_USE',NULL,3600,NULL,0,0,'no_reset'),
+      (2,'w','abd',1,1,0,'START_ON_FIRST_USE',NULL,3600,NULL,0,0,'no_reset'),
       (3,'gone','abe',1,1,1,'NEVER',NULL,NULL,NULL,0,0,'no_reset');
     CREATE TABLE services (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO services VALUES (1,'vip');
     CREATE TABLE inbounds (id INTEGER PRIMARY KEY, protocol TEXT, tag TEXT, config TEXT, node_id INT);
@@ -498,3 +498,27 @@ def test_rebecca_links_of_every_kind(tmp_path, target):
     assert signed["users"] == {"40": [3, entry["new_subscription_url"]]}
     assert data["passthrough"] == [{"from": "mysub", "to": "sub"}]
     assert target.db.execute("SELECT secret_key FROM jwt").fetchone()[0] == "links"
+
+
+def test_early_rebecca_keeps_the_protocols_of_each_user(tmp_path, target):
+    core = json.dumps({"outbounds": [{"protocol": "freedom"}], "inbounds": [
+        {"tag": "a", "port": 1, "protocol": "vless", "settings": {"clients": []}},
+        {"tag": "b", "port": 2, "protocol": "vless", "settings": {"clients": []}},
+        {"tag": "c", "port": 3, "protocol": "trojan", "settings": {"clients": []}}]})
+    src = _source(tmp_path / "rebecca.db", f"""
+    CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, credential_key TEXT, status TEXT, service_id INT);
+    INSERT INTO users VALUES (1,'all',NULL,'active',NULL),(2,'one',NULL,'active',NULL),(3,'new','{UUID}','active',NULL);
+    CREATE TABLE services (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE service_hosts (service_id INT, host_id INT);
+    CREATE TABLE xray_config (id INTEGER PRIMARY KEY, data TEXT); INSERT INTO xray_config VALUES (1,'{core}');
+    CREATE TABLE proxies (id INTEGER PRIMARY KEY, user_id INT, type TEXT, settings TEXT);
+    INSERT INTO proxies VALUES (1,1,'VLESS','{{}}'),(2,1,'Trojan','{{}}'),(3,2,'VLESS','{{}}');
+    CREATE TABLE exclude_inbounds_association (proxy_id INT, inbound_tag TEXT);
+    INSERT INTO exclude_inbounds_association VALUES (3,'b');
+    """)
+    IMPORTERS["rebecca"].convert(src, target, {})
+    tags = {name: {r[0] for r in target.db.execute(
+        "SELECT i.tag FROM users u JOIN users_groups_association ug ON ug.user_id=u.id "
+        "JOIN inbounds_groups_association ig ON ig.group_id=ug.groups_id JOIN inbounds i ON i.id=ig.inbound_id "
+        "WHERE u.username=?", (name,))} for name in ("all", "one", "new")}
+    assert tags == {"all": {"a", "b", "c"}, "one": {"a"}, "new": {"a", "b", "c"}}
