@@ -4645,6 +4645,14 @@ def explain_restore_error(exc: Exception, backup_db: str | None = None, target_d
             )
         else:
             _causes([raw.split("undone.", 1)[-1].strip()])
+    elif "from a newer pasarguard" in low:
+        fa = "این بکاپ از پاسارگارد جدیدتری نسبت به پنل نصب‌شده گرفته شده است."
+        en = "This backup was made by a newer PasarGuard than the installed one."
+        ru = "Этот бэкап сделан более новой версией PasarGuard, чем установленная."
+        _causes(
+            ["اول پنل پاسارگارد این سرور را آپدیت کنید (pasarguard update) و بعد ریستور را دوباره شروع کنید."],
+            ["Update PasarGuard on this server first (pasarguard update), then start the restore again."],
+        )
     elif "error in your sql syntax" in low or "invalid input syntax for type" in low or "unterminated" in low:
         fa = "فایل بکاپ خراب یا ناقص است و دیتابیس آن را قبول نکرد."
         en = "The backup file is damaged or incomplete; the database refused it."
@@ -5882,6 +5890,13 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 rel = dump_path.name
             job.log(f"Using dump file: {rel}")
         installed_db = detect_db_type_from_env(current_env) or get_pasarguard_db_type()
+
+        from app.services.newer_backup import refuse_newer_backup
+
+        from_sqlite = backup_db == "sqlite" or analysis.get("layout") == "sqlite_file"
+        newest = resolve_backup_sqlite(work, env_db=backup_db) if from_sqlite else dump_path
+        if newest:
+            await refuse_newer_backup(_RestoreMini(job, {"target_db": "sqlite"}), newest)
 
         job.log(f"Backup DB={backup_db}, installed DB={installed_db}, layout={analysis.get('layout')}")
 

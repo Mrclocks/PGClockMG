@@ -233,10 +233,14 @@ class PanelImportMigrator(ImportBase):
             return 0
         with sqlite3.connect(land) as db:
             users = db.execute("SELECT count(*) FROM users").fetchone()[0]
-            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            tables = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+            # A search index lives in side tables that triggers on the users keep right; emptying
+            # those by hand breaks it, and with it every later write to the users.
+            virtual = tuple(t for t, sql in tables.items() if (sql or "").upper().startswith("CREATE VIRTUAL"))
             for table in tables:
-                if table not in _KEPT_TABLES and not table.startswith("sqlite_"):
-                    db.execute(f'DELETE FROM "{table}"')
+                if table in _KEPT_TABLES or table.startswith(("sqlite_", *virtual)):
+                    continue
+                db.execute(f'DELETE FROM "{table}"')
         return users
 
     def _convert(self, importer, source: SourceDb, land: Path, files: dict) -> dict:
