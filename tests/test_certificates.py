@@ -1,14 +1,28 @@
+import atexit
+import functools
+import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from app.services import certificates as C
 
 
+@functools.cache
+def _issuer():
+    folder = Path(tempfile.mkdtemp(prefix="pgclock-ca-"))
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    _self_signed(folder, "Test CA")
+    return folder / "fullchain.pem", folder / "privkey.pem"
+
+
 def make_pair(folder, cn, cert="fullchain.pem", key="privkey.pem", days="30"):
     folder.mkdir(parents=True, exist_ok=True)
+    ca, ca_key = _issuer()
     subprocess.run(
-        ["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        ["openssl", "req", "-x509", "-CA", str(ca), "-CAkey", str(ca_key), "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
          "-keyout", str(folder / key), "-out", str(folder / cert), "-days", days,
          "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{cn}"],
         check=True, capture_output=True,
@@ -81,6 +95,58 @@ def test_missing_certificate_gets_a_stand_in_and_is_reported(tmp_path, data):
     cfg = config("/etc/letsencrypt/live/gone.com/fullchain.pem", "/etc/letsencrypt/live/gone.com/privkey.pem")
     assert run(cfg, tmp_path)["self_signed"] == ["gone.com"]
     assert C.pair_ok(data / "certs/gone.com/fullchain.pem", data / "certs/gone.com/privkey.pem")
+
+
+def test_stand_in_is_reported_again_and_never_beats_a_real_certificate(tmp_path, data):
+    lost = ("/etc/letsencrypt/live/gone.com/fullchain.pem", "/etc/letsencrypt/live/gone.com/privkey.pem")
+    run(config(*lost), tmp_path)
+    assert run(config(*lost), tmp_path)["self_signed"] == ["gone.com"]
+    assert (data / "certs/gone.com/privkey.pem").is_file()
+    real = make_pair(tmp_path / "known" / "x", "gone.com", days="5")
+    assert C.find_pair("gone.com", [data / "certs", tmp_path / "known"]) == real
+
+
+def test_stand_in_of_an_inbound_is_not_the_old_panels_certificate(tmp_path, data, monkeypatch):
+    from app.services.migrators import panel_import as pi
+
+    monkeypatch.setattr(pi, "PASARGUARD_DATA", data)
+    monkeypatch.setattr(C, "KNOWN_ROOTS", ())
+    _self_signed(data / "certs/sub.a.com", "sub.a.com")
+    migrator = pi.PanelImportMigrator.__new__(pi.PanelImportMigrator)
+    old = {"domain": "sub.a.com", "more_domains": ["sub.a.com"]}
+    assert not migrator._old_link_certificate(old, []) and not migrator._more_certificates(old, [])
+    # One the old panel itself used counts, although the stand-in is there too.
+    _self_signed(tmp_path / "old", "sub.a.com")
+    assert migrator._old_link_certificate(old, [tmp_path / "old"])[0].is_relative_to(tmp_path / "old")
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_marzban_certificate_outside_the_certs_folder(tmp_path, data, monkeypatch, found):
+    """PasarGuard does not start while .env names a file that is not there."""
+    from types import SimpleNamespace
+
+    from app.services.env_migration import read_env_var
+    from app.services.migrators import marzban as mz
+
+    env = tmp_path / "env"
+    env.write_text('XRAY_SUBSCRIPTION_URL_PREFIX="https://sub.a.com"\nUVICORN_SSL_CERTFILE="/var/lib/pasarguard/cert.pem"\n'
+                   'UVICORN_SSL_KEYFILE="/var/lib/pasarguard/key.pem"\n')
+    monkeypatch.setattr(mz, "PASARGUARD_ENV", env)
+    monkeypatch.setattr(mz, "PASARGUARD_DATA", data)
+    monkeypatch.setattr(C, "KNOWN_ROOTS", ())
+    upload = tmp_path / "upload"
+    if found:
+        make_pair(upload, "sub.a.com", cert="cert.pem", key="key.pem")
+    migrator = mz.MarzbanMigrator.__new__(mz.MarzbanMigrator)
+    migrator.job = SimpleNamespace(log=lambda _m: None)
+    migrator._settle_panel_certificate([upload])
+    cert = read_env_var(env.read_text(), "UVICORN_SSL_CERTFILE")
+    assert migrator._panel_certificate_lost is not found
+    if found:
+        assert cert == "/var/lib/pasarguard/certs/sub.a.com/fullchain.pem"
+        assert C.pair_ok(data / "certs/sub.a.com/fullchain.pem", data / "certs/sub.a.com/privkey.pem")
+    else:
+        assert not cert
 
 
 def test_non_certificate_files_are_never_copied(tmp_path, data):
@@ -162,3 +228,21 @@ def test_a_file_name_shared_by_two_domains_is_never_guessed(data):
         make_pair(data / "certs" / name, name)
     assert _resolve_ssl_cert_path("/etc/letsencrypt/live/b.com/privkey.pem") == data / "certs/b.com/privkey.pem"
     assert not _resolve_ssl_cert_path("/etc/letsencrypt/live/c.com/privkey.pem").is_file()
+
+
+def test_restore_gives_no_certificate_to_a_panel_that_had_none(data):
+    """Else the panel turns to https while every link and proxy still uses http."""
+    from app.services.env_migration import sanitize_ssl_env
+
+    make_pair(data / "certs" / "a.com", "a.com")
+    assert "UVICORN_SSL" not in sanitize_ssl_env('UVICORN_PORT="8000"\n')
+
+
+def test_redirect_follows_the_panel_to_https():
+    from tools.pg_redirect.base_url import resolve_from_env_text
+
+    tls = 'UVICORN_SSL_CERTFILE="/c"\nUVICORN_SSL_KEYFILE="/k"\n'
+    env = 'UVICORN_PORT = 8000\nSUBSCRIPTION_URL_PREFIX="{}"\n'
+    assert resolve_from_env_text(env.format("http://1.2.3.4:8000") + tls) == "https://1.2.3.4:8000"
+    assert resolve_from_env_text(env.format("http://1.2.3.4:8000")) == "http://1.2.3.4:8000"
+    assert resolve_from_env_text(env.format("http://a.com") + tls) == "http://a.com"  # a proxy in front

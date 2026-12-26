@@ -8,7 +8,7 @@ backups/
 uploads/
 logs/
 work/
-tools/
+tools/*
 # Ship native redirect with the app (cloned PasarGuard tools stay ignored)
 !tools/pg_redirect/
 !tools/pg_redirect/**

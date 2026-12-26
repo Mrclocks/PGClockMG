@@ -10,6 +10,9 @@ from pathlib import Path
 from app.config import PASARGUARD_DIR
 from app.services.pasarguard_ops import resolve_db_service, docker_compose_up, _compose_text
 
+# One of these has rows in every panel's database (Hiddify's is called "user").
+PANEL_TABLES = ("users", "admins", "hosts", "inbounds", "nodes", "groups", "user")
+
 
 def _filter_timescaledb_extension_sql(sql: str) -> str:
     """Strip CREATE/DROP EXTENSION timescaledb and clear extension catalog seeds.
@@ -339,7 +342,7 @@ async def _import_via_compose_service(
                     f"SQL staging failed (db={staging_db}): {last_out[-400:]}"
                 )
             # Refuse hollow compose staging (USE divert / empty dump).
-            critical = ("users", "admins", "hosts", "inbounds", "nodes", "groups")
+            critical = PANEL_TABLES
             found: dict[str, int] = {}
             for table in critical:
                 safe_t = "".join(c for c in table if c.isalnum() or c == "_")
@@ -659,7 +662,7 @@ async def _verify_mysql_staging_has_data(
     migrator, container: str, pwd: str, database: str, *, client: str = "mysql",
 ) -> None:
     """Fail early if dump landed outside staging_db (classic USE redirect)."""
-    critical = ("users", "admins", "hosts", "inbounds", "nodes", "groups")
+    critical = PANEL_TABLES
     found: dict[str, int] = {}
     for t in critical:
         n = await _count_mysql_table_rows(container, pwd, database, t, client=client)

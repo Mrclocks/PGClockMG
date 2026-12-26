@@ -16,6 +16,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from app.services.native_migration.legacy_settings import (
     DEFAULT_SS_METHOD, SS_METHODS, final_mask, inbound_masks,
@@ -23,6 +24,7 @@ from app.services.native_migration.legacy_settings import (
 from app.services.native_migration.schema_upgrade import settle_ss_methods
 
 PROTOCOLS = ("vmess", "vless", "trojan", "shadowsocks")
+HYSTERIA = "hysteria"  # version 2; newer PasarGuard versions have it
 SS_MIN_PASSWORD = 22  # shorter ones make the panel answer 500 on /sub
 VISION = "xtls-rprx-vision"
 _FINGERPRINTS = {
@@ -43,6 +45,44 @@ def as_json(value: Any, default: Any = None) -> Any:
         return json.loads(value)
     except (TypeError, ValueError):
         return default
+
+
+def served_links(port: int, tls: bool, path: str, public: dict[str, str], typed: dict[str, str]) -> dict:
+    """Every address old links may have, for a panel with its own subscription server.
+
+    ``public``: client type ("" for the normal one) → the address the panel put in the
+    links instead, usually of a web server in front of it.
+    """
+    scheme = {port: tls}
+    paths, typed = [path], dict(typed)
+    for client, url in public.items():
+        parts = urlsplit(url.strip())
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            continue
+        secure = parts.scheme == "https"
+        try:
+            at = parts.port or (443 if secure else 80)
+        except ValueError:
+            continue
+        scheme[at] = scheme.get(at, False) or secure
+        below = parts.path.strip("/")
+        if client:
+            typed.setdefault(below, client)
+        elif below not in paths:
+            paths.append(below)
+    return {
+        "port": port, "https": scheme[port], "path": path, "paths": paths,
+        "typed": {p: c for p, c in typed.items() if p not in paths},
+        "extra_ports": [p for p in scheme if p != port], "plain_ports": [p for p, s in scheme.items() if not s],
+    }
+
+
+def link_paths(served: dict, name: str) -> tuple[list[str], dict[str, str]]:
+    """``old_paths`` and ``typed_paths`` of one user."""
+    def join(folder: str) -> str:
+        return f"/{folder}/{name}" if folder else f"/{name}"
+
+    return [join(p) for p in served["paths"]], {join(p): c for p, c in served["typed"].items()}
 
 
 def set_vision_flow(config: dict) -> None:
@@ -143,6 +183,7 @@ class Landing:
         self._names: dict[str, set[str]] = {"users": set(), "admins": set(), "groups": set(), "cores": set()}
         self._masks: dict[str, dict] = {}
         self.tags: dict[str, int] = {}
+        self.protocols = (*PROTOCOLS, HYSTERIA) if self.features.get("hysteria") else PROTOCOLS
         self.links: list[dict] = []
         self.notes: Counter[str] = Counter()
         self.samples: dict[str, list[str]] = {}
@@ -229,6 +270,11 @@ class Landing:
         inbounds = [x for x in config.get("inbounds") or [] if isinstance(x, dict) and not _is_api(x)]
         # The node adds its own API and statistics.
         config = {k: v for k, v in config.items() if k not in ("api", "stats", "policy")}
+        # Neither Xray nor the panel accepts Hysteria without TLS, and one bad inbound stops the core.
+        for bad in [x for x in inbounds if x.get("protocol") == HYSTERIA
+                    and (x.get("streamSettings") or {}).get("security") != "tls"]:
+            inbounds.remove(bad)
+            self.note("unsupported_inbound", f"{bad.get('tag')} (hysteria without TLS)")
         config["inbounds"] = inbounds
         routing = config.get("routing")
         if isinstance(routing, dict):
@@ -250,7 +296,7 @@ class Landing:
             settings = inbound.get("settings")
             if not isinstance(settings, dict):
                 settings = inbound["settings"] = {}
-            if inbound.get("protocol") in PROTOCOLS:
+            if inbound.get("protocol") in self.protocols:
                 settings["clients"] = []
                 if inbound["protocol"] == "vless" and settings.get("decryption", "none") == "none":
                     settings["decryption"] = "none"
@@ -266,7 +312,7 @@ class Landing:
         )
         self._masks.update(inbound_masks([config]))
         for inbound in inbounds:
-            if inbound.get("protocol") in PROTOCOLS:
+            if inbound.get("protocol") in self.protocols:
                 self.tags[inbound["tag"]] = self.insert("inbounds", tag=inbound["tag"])
         return core_id, renamed
 
@@ -368,7 +414,7 @@ class Landing:
 
     def user(
         self, username: Any, groups: Iterable[int], *, uid: Any = None, trojan: Any = None,
-        ss_password: Any = None, ss_method: Any = None, vmess_id: Any = None, flow: str = "",
+        ss_password: Any = None, ss_method: Any = None, hysteria: Any = None, vmess_id: Any = None, flow: str = "",
         status: str = "active", used: Any = 0, limit: Any = None, reset: str = "no_reset",
         expire: Any = None, hold_seconds: Any = None, lifetime: Any = None, last_reset: Any = None,
         old_paths: Iterable[str] = (), typed_paths: dict[str, str] | None = None, **extra: Any,
@@ -397,6 +443,8 @@ class Landing:
                 "method": method if method in SS_METHODS else DEFAULT_SS_METHOD,
             },
         }
+        if self.features.get("hysteria"):
+            proxy["hysteria"] = {"auth": str(hysteria or "") or derived(vless, "hysteria").hex()[:32]}
         if self.features.get("mtproto"):
             proxy["mtproto"] = {"secret": derived(vless, "mtproto").hex()[:32]}
         used, limit = max(0, _int(used)), max(0, _int(limit)) or None
@@ -442,23 +490,42 @@ class Landing:
 
     def link_mapping(
         self, client_suffixes: dict[str, str] | None = None, query_formats: dict[str, dict] | None = None,
+        *, sub_path: str = "sub", tokens: dict | None = None, passthrough: Iterable[str] = (),
     ) -> dict:
-        """Old subscription path → new one, in the form pg-redirect reads."""
+        """Old subscription path → new one, in the form pg-redirect reads.
+
+        ``sub_path`` is where the installed panel serves subscriptions. ``tokens`` are links
+        only the old panel's key can check (see SignedIds in pg_redirect), and below the
+        ``passthrough`` paths are links PasarGuard understands itself.
+        """
         secret = self.db.execute("SELECT secret_key FROM jwt LIMIT 1").fetchone()[0]
-        return {
-            "client_suffixes": client_suffixes or {},
-            "query_formats": query_formats or {},
-            "mappings": {
-                link["username"]: {
-                    "user_id": link["id"],
-                    "old_subscription_url": link["paths"][0],
-                    "old_paths": link["paths"][1:],
-                    "typed_paths": link["typed"],
-                    "new_subscription_url": f"/sub/{subscription_token(link['id'], secret)}",
-                }
-                for link in self.links
-            },
-        }
+
+        def new(user_id: int) -> str:
+            return f"/{sub_path}/{subscription_token(user_id, secret)}"
+
+        mappings: dict[str, dict] = {}
+        by_path: dict[str, dict] = {}
+        for link in self.links:
+            shared = by_path.get(link["paths"][0])
+            if shared:  # one old link for several users
+                shared.setdefault("new_subscription_urls", [shared["new_subscription_url"]]).append(new(link["id"]))
+                continue
+            mappings[link["username"]] = by_path[link["paths"][0]] = {
+                "user_id": link["id"],
+                "old_subscription_url": link["paths"][0],
+                "old_paths": link["paths"][1:],
+                "typed_paths": link["typed"],
+                "new_subscription_url": new(link["id"]),
+            }
+        out = {"client_suffixes": client_suffixes or {}, "query_formats": query_formats or {}, "mappings": mappings}
+        if tokens and tokens.get("users"):
+            out["signed_ids"] = [{
+                "prefix": tokens["prefix"], "secret": tokens["secret"],
+                "users": {str(old): [revision, new(user_id)] for old, (revision, user_id) in tokens["users"].items()},
+            }]
+        if passthrough:
+            out["passthrough"] = [{"from": p, "to": sub_path} for p in dict.fromkeys(passthrough) if p]
+        return out
 
 
 def _int(value: Any) -> int:
@@ -469,7 +536,7 @@ def _int(value: Any) -> int:
 
 
 def _is_api(inbound: dict) -> bool:
-    return str(inbound.get("tag") or "").lower() in ("api", "api_inbound") and inbound.get("protocol") not in PROTOCOLS
+    return str(inbound.get("tag") or "").lower() in ("api", "api_inbound") and inbound.get("protocol") not in (*PROTOCOLS, HYSTERIA)
 
 
 def _x25519_private_key() -> str:

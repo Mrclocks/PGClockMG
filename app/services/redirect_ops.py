@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -275,43 +276,64 @@ def build_runtime_config(
     env_path = (pasarguard_env or str(PASARGUARD_ENV)).strip() or "/opt/pasarguard/.env"
 
     _ensure_pg_redirect_importable()
-    try:
-        from pg_redirect.config import build_config_dict
+    from pg_redirect.config import build_config_dict
 
-        return build_config_dict(
-            listen_port=listen_port,
-            redirect_base=redirect_base,
-            panel=panel,
-            ssl_cert_pem=cert_pem,
-            ssl_key_pem=key_pem,
-            pasarguard_env=env_path,
-            extra_ports=extra_ports,
-        )
-    except Exception:
-        ssl_enabled = bool(cert_pem and key_pem)
-        base = (redirect_base or "").rstrip("/")
-        extras: list[int] = []
-        for p in extra_ports or []:
-            try:
-                pi = int(p)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= pi <= 65535 and pi != int(listen_port) and pi not in extras:
-                extras.append(pi)
-        return {
-            "host": "0.0.0.0",
-            "port": int(listen_port),
-            "extra_ports": extras,
-            "redirect_base": base,
-            "redirect_domain": base,
-            "pasarguard_env": env_path,
-            "panel": panel,
-            "ssl": {
-                "enabled": ssl_enabled,
-                "cert": cert_pem if ssl_enabled else "",
-                "key": key_pem if ssl_enabled else "",
-            },
-        }
+    return build_config_dict(
+        listen_port=listen_port,
+        redirect_base=redirect_base,
+        panel=panel,
+        ssl_cert_pem=cert_pem,
+        ssl_key_pem=key_pem,
+        pasarguard_env=env_path,
+        extra_ports=extra_ports,
+    )
+
+
+def _certificate_names(pem: str) -> list[str]:
+    import tempfile
+
+    from app.services.certificates import cert_info
+
+    with tempfile.NamedTemporaryFile("w", suffix=".pem") as fh:
+        fh.write(pem)
+        fh.flush()
+        return sorted(cert_info(Path(fh.name))["names"])
+
+
+def listeners_of(cfg: dict) -> list[dict]:
+    """``[{"port", "certs": [{"cert", "key", "names"}]}]`` of a config of any version."""
+    if cfg.get("listeners"):
+        return json.loads(json.dumps(cfg["listeners"]))
+    ssl = cfg.get("ssl") or {}
+    certs = []
+    if ssl.get("enabled") and ssl.get("cert") and ssl.get("key"):
+        certs = [{"cert": ssl["cert"], "key": ssl["key"], "names": _certificate_names(ssl["cert"])}]
+    return [{"port": p, "certs": certs} for p in _ports_from_config(cfg)]
+
+
+def use_listeners(cfg: dict, listeners: list[dict]) -> dict:
+    """``cfg`` with these listeners; the first one also fills the fields older versions read."""
+    first = listeners[0]
+    cert = (first["certs"] or [{}])[0]
+    return {
+        **cfg, "listeners": listeners, "port": first["port"], "extra_ports": [x["port"] for x in listeners[1:]],
+        "ssl": {"enabled": bool(cert), "cert": cert.get("cert", ""), "key": cert.get("key", "")},
+    }
+
+
+def merge_listeners(new: list[dict], old: list[dict], log=lambda _m: None) -> list[dict]:
+    """Keep the ports of an earlier import open. On a shared port both certificates are served."""
+    merged = {x["port"]: {**x, "certs": list(x["certs"])} for x in new}
+    for x in old:
+        mine = merged.setdefault(x["port"], x)
+        if mine is x:
+            continue
+        if bool(mine["certs"]) != bool(x["certs"]):
+            log(f"Port {x['port']} served {'https' if x['certs'] else 'http'} links before; the new links win")
+        elif x["certs"]:
+            known = {c["cert"] for c in mine["certs"]}
+            mine["certs"] += [c for c in x["certs"] if c["cert"] not in known]
+    return list(merged.values())
 
 
 def needs_privileged_bind(ports: list[int] | tuple[int, ...] | None) -> bool:
@@ -436,10 +458,18 @@ async def install_pg_redirect(
     ssl_key: str = "",
     extra_ports: list[int] | None = None,
     config_override: dict | None = None,
+    plain_ports: set[int] | None = None,
+    more_certs: list[tuple[Path, Path]] | None = None,
+    keep_earlier: bool = False,
+    config_dir: str | Path = CONFIG_DIR,
 ) -> tuple[bool, str]:
     """Install/update native pg-redirect from bundled sources. No network required.
 
     ``config_override``: use this runtime config as-is (restore from backup).
+    ``more_certs``: certificates of further host names in the old links.
+    ``plain_ports``: ports that speak plain HTTP although a certificate is given.
+    ``keep_earlier``: the links and ports of the installed service stay next to the new ones.
+    When the new service does not start, the previous one is put back.
     Never stops other services: the caller has made sure the listen ports are free or
     already held by pg-redirect.
     """
@@ -469,10 +499,10 @@ async def install_pg_redirect(
             extras.append(pi)
 
     if config_override:
-        cfg = dict(config_override)
-        cfg["port"] = int(listen_port)
-        cfg["extra_ports"] = extras
-        cfg["pasarguard_env"] = str(PASARGUARD_ENV)
+        cfg = {**config_override, "pasarguard_env": str(PASARGUARD_ENV)}
+        wanted = [int(listen_port), *extras]
+        known = {x["port"]: x for x in listeners_of(cfg)}
+        cfg = use_listeners(cfg, [known.get(p) or {"port": p, "certs": []} for p in wanted])
     else:
         cfg = build_runtime_config(
             listen_port=listen_port,
@@ -482,6 +512,31 @@ async def install_pg_redirect(
             ssl_key=ssl_key,
             extra_ports=extras,
         )
+        listeners = listeners_of(cfg)
+        for x in listeners:
+            if x["port"] in (plain_ports or ()):
+                x["certs"] = []
+            elif x["certs"]:
+                pems = [p for p in (_load_pem_pair(str(c), str(k)) for c, k in more_certs or []) if p]
+                x["certs"] = [*x["certs"], *(
+                    {"cert": c, "key": k, "names": _certificate_names(c)} for c, k in pems if c != x["certs"][0]["cert"]
+                )]
+        cfg = use_listeners(cfg, listeners)
+    if keep_earlier:
+        try:
+            earlier = json.loads((Path(config_dir) / "config.json").read_text(encoding="utf-8"))
+            links = json.loads((Path(config_dir) / "mapping.json").read_text(encoding="utf-8"))
+            from pg_redirect.mapping import merge_mappings
+
+            merged = merge_mappings(links, json.loads(mapping.read_text(encoding="utf-8")))
+            cfg = use_listeners(cfg, merge_listeners(listeners_of(cfg), listeners_of(earlier), migrator.job.log))
+            mapping.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+            migrator.job.log(f"Old links of the earlier import stay: {len(merged['mappings'])} in total")
+        except FileNotFoundError:
+            pass  # first import
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return False, f"the links of the earlier import could not be read, so nothing was replaced: {exc}"
+    extras = list(cfg["extra_ports"])
     work_cfg = mapping.parent / "pg-redirect-config.json"
     work_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     ssl_on = bool(cfg.get("ssl", {}).get("enabled"))
@@ -512,7 +567,7 @@ async def install_pg_redirect(
         encoding="utf-8",
     )
 
-    ssl_py = "True" if ssl_on else "False"
+    probes = [(x["port"], bool(x["certs"])) for x in cfg["listeners"]]
     user_snippet = _install_user_snippet()
     priv_override = ""
     if privileged:
@@ -523,7 +578,6 @@ SVC_GROUP=root
 echo "pg-redirect: forcing runtime user=root for privileged listen port"
 '''
 
-    health_port = int(listen_port)
     script = f'''set -euo pipefail
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "pg-redirect install requires root" >&2
@@ -531,6 +585,33 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 command -v python3 >/dev/null || {{ echo "python3 missing" >&2; exit 1; }}
 command -v systemctl >/dev/null || {{ echo "systemctl missing" >&2; exit 1; }}
+
+# Until everything works, the previous service can come back.
+PREV="$(mktemp -d)"
+WAS_ACTIVE="$(systemctl is-active {SERVICE_NAME} 2>/dev/null || true)"
+PARTS=("{INSTALL_ROOT}/pg_redirect" "{CONFIG_DIR}/mapping.json" "{CONFIG_DIR}/config.json" "{SERVICE_FILE}")
+for n in "${{!PARTS[@]}}"; do
+  if [[ -e "${{PARTS[$n]}}" ]]; then cp -a "${{PARTS[$n]}}" "$PREV/$n"; fi
+done
+finish() {{
+  code=$?
+  if [[ $code -ne 0 ]]; then
+    if [[ -e "$PREV/0" && -e "$PREV/1" && -e "$PREV/2" && -e "$PREV/3" ]]; then
+      for n in "${{!PARTS[@]}}"; do
+        rm -rf "${{PARTS[$n]}}"
+        cp -a "$PREV/$n" "${{PARTS[$n]}}"
+      done
+      systemctl daemon-reload || true
+      if [[ "$WAS_ACTIVE" == active ]]; then systemctl restart {SERVICE_NAME} || true; fi
+      echo "pg-redirect: the previous service was put back" >&2
+    else
+      systemctl disable --now {SERVICE_NAME} >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -rf "$PREV"
+  exit $code
+}}
+trap finish EXIT
 
 SRC="{src}"
 install -d -m 0755 "{INSTALL_ROOT}"
@@ -570,28 +651,36 @@ echo "pg-redirect runtime User=$(systemctl show -p User --value {SERVICE_NAME} 2
 
 python3 - <<PY
 import socket, ssl, sys
-port = {health_port}
-ssl_on = {ssl_py}
 req = b"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n"
-try:
-    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
-    sock = raw
-    if ssl_on:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        sock = ctx.wrap_socket(raw, server_hostname="127.0.0.1")
-    sock.sendall(req)
-    data = sock.recv(256).decode("iso-8859-1", "replace")
-    sock.close()
-    if "200" not in data.split("\\r\\n", 1)[0]:
-        print("healthz bad response:", data[:120], file=sys.stderr)
+for port, ssl_on in {probes!r}:
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if ssl_on:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            sock = ctx.wrap_socket(sock, server_hostname="127.0.0.1")
+        sock.sendall(req)
+        data = sock.recv(256).decode("iso-8859-1", "replace")
+        sock.close()
+        if "200" not in data.split("\\r\\n", 1)[0]:
+            print("healthz bad response on port", port, data[:120], file=sys.stderr)
+            sys.exit(1)
+        print("pg-redirect healthz ok on port", port, "ssl=", ssl_on)
+    except Exception as e:
+        print("healthz failed on port", port, e, file=sys.stderr)
         sys.exit(1)
-    print("pg-redirect healthz ok on port", port, "ssl=", ssl_on)
-except Exception as e:
-    print("healthz failed:", e, file=sys.stderr)
-    sys.exit(1)
 PY
+
+# The links come from outside: open the ports in a firewall that is switched on.
+for port in {" ".join(str(p) for p, _tls in probes)}; do
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "^Status: active"; then
+    ufw allow "$port/tcp" >/dev/null 2>&1 || true
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --add-port="$port/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="$port/tcp" >/dev/null 2>&1 || true
+  fi
+done
 
 echo "pg-redirect active on port {int(listen_port)} as $SVC_USER"
 '''
@@ -753,6 +842,12 @@ def _load_mapping_rows(mapping_file: Path) -> list[tuple[str, str]]:
     return rows
 
 
+def _shared_users(mapping_file: Path) -> int:
+    """Users that share an old link with another one."""
+    entries = (json.loads(mapping_file.read_text(encoding="utf-8")).get("mappings") or {}).values()
+    return sum(max(0, len(e.get("new_subscription_urls") or []) - 1) for e in entries if isinstance(e, dict))
+
+
 def _pick_sample(rows: list[tuple[str, str]], size: int) -> list[tuple[str, str]]:
     base = [r for r in rows if _token_base_path(r[1]) == r[1].rstrip("/")]
     fmt = [r for r in rows if r not in base]
@@ -799,7 +894,7 @@ def run_redirect_selftest(
     result["format_rows"] = sum(
         1 for r in rows if _token_base_path(r[1]) != r[1].rstrip("/")
     )
-    result["mapped"] = len(rows) - result["format_rows"]
+    result["mapped"] = len(rows) - result["format_rows"] + _shared_users(Path(mapping_file))
     if not rows:
         result["error"] = "mapping is empty"
         return result
@@ -816,7 +911,8 @@ def run_redirect_selftest(
             break
         result["sampled"] += 1
         masked = _mask_sub_path(old)
-        red = _http_get(redirect_root + old, timeout=request_timeout, verify=False)
+        # As a browser: a link several users share is answered directly to other programs.
+        red = _http_get(redirect_root + old, headers={"Accept": "text/html"}, timeout=request_timeout, verify=False)
         location = (red["headers"] or {}).get("location", "")
         if red["status"] not in (301, 302, 307, 308) or not location:
             reason = red["error"] or f"redirect HTTP {red['status'] or 'no response'}"
@@ -1037,6 +1133,112 @@ def _restore_msgs(level: str, en: str, fa: str, ru: str) -> dict:
     return {"level": level, "en": en, "fa": fa, "ru": ru}
 
 
+_NAMES_SCRIPT = """
+import asyncio, json, os, sys
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+async def main():
+    engine = create_async_engine(os.environ["SQLALCHEMY_DATABASE_URL"])
+    async with engine.connect() as conn:
+        rows = await conn.execute(text("SELECT id, username FROM users WHERE id IN (%s)"))
+        print("NAMES " + json.dumps({str(i): n for i, n in rows}))
+    await engine.dispose()
+asyncio.run(main())
+"""
+
+
+async def _names_in_panel(migrator, ids: list[int]) -> dict[str, str]:
+    """User id → name, asked inside the running panel container (every database engine)."""
+    from app.services.pasarguard_ops import compose_file_prefix, panel_compose_service
+
+    ok, output = await migrator._run_cmd(
+        ["docker", "compose", *compose_file_prefix(), "exec", "-T", "-w", "/code", panel_compose_service(),
+         "python", "-c", _NAMES_SCRIPT % ",".join(map(str, ids))],
+        cwd=str(PASARGUARD_ENV.parent), timeout=120,
+    )
+    line = next((x for x in (output or "").splitlines() if x.startswith("NAMES ")), "")
+    if not ok or not line:
+        raise RuntimeError(f"the users could not be read: {(output or '')[-200:]}")
+    return json.loads(line[6:])
+
+
+async def retire_links_of_other_users(migrator, config_dir: str | Path = "") -> dict:
+    """After a restore without old links: stop the service when its links are not for these users.
+
+    A link leads to a user by number. When another database takes the place of the one the
+    links were made for, the same numbers belong to other people.
+    """
+    out: dict = {"present": False, "messages": []}
+    mapping = Path(config_dir or CONFIG_DIR) / "mapping.json"
+    if not mapping.is_file():
+        return out
+    entries = json.loads(mapping.read_text(encoding="utf-8")).get("mappings") or {}
+    # "earlier:ali" is a link of an earlier import; ":" is not allowed in a user name.
+    known = {
+        int(e["user_id"]): str(name).rpartition(":")[2]
+        for name, e in entries.items() if isinstance(e, dict) and str(e.get("user_id") or "").isdigit()
+    }
+    if not known:
+        return out
+    sample = dict(list(known.items())[:500])
+    now = await _names_in_panel(migrator, list(sample))
+    wrong = [n for i, n in sample.items() if str(i) in now and now[str(i)] != n]
+    if len(wrong) * 2 < len(sample):  # a few users may have been renamed
+        return out
+    ok, output = await migrator._run_cmd(["systemctl", "disable", "--now", SERVICE_NAME], timeout=60)
+    migrator.job.log(f"pg-redirect stopped, its links belong to other users ({len(wrong)} of {len(sample)}): {ok} {output[-120:]}")
+    # Out of the way, or the next backup would carry these links along and switch them on again.
+    aside = mapping.parent.with_name(f"{mapping.parent.name}.unused-{int(time.time())}")
+    mapping.parent.rename(aside)
+    out["present"] = True
+    out["messages"].append(_restore_msgs(
+        "warn",
+        "The service for old links on this server was switched off: its links were made for the users this restore "
+        "replaced and would have opened the subscriptions of other people. Its files are now in " + str(aside) + ".",
+        "سرویس لینک‌های قدیمی روی این سرور خاموش شد: لینک‌هایش برای کاربرانی ساخته شده بود که این ریستور جایگزینشان کرد "
+        "و اشتراک افراد دیگر را باز می‌کرد. فایل‌هایش در " + str(aside) + " هست.",
+        "Служба старых ссылок на этом сервере отключена: её ссылки созданы для пользователей, которых заменило "
+        "восстановление, и открывали бы подписки других людей. Файлы теперь в " + str(aside) + ".",
+    ))
+    return out
+
+
+def _base_of_this_server(cfg: dict) -> dict:
+    """An address in the backup belongs to the old server; a domain stays."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    from app.services.public_ip import is_public, public_ip
+
+    base = str(cfg.get("redirect_base") or cfg.get("redirect_domain") or "")
+    host = urlsplit(base).hostname or ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return {"redirect_base": base, "redirect_domain": base}
+    here = public_ip()
+    if is_public(here) and ":" not in host:
+        base = base.replace(f"//{host}", f"//{here}", 1)
+    return {"redirect_base": base, "redirect_domain": base}
+
+
+def _expired_names(cfg: dict) -> list[str]:
+    import tempfile
+    import time
+
+    from app.services.certificates import cert_info
+
+    names: set[str] = set()
+    with tempfile.TemporaryDirectory() as folder:
+        for text in {c["cert"] for x in listeners_of(cfg) for c in x["certs"]}:
+            path = Path(folder, "cert.pem")
+            path.write_text(text, encoding="utf-8")
+            found = cert_info(path)
+            if found["expires"] and found["expires"] < time.time():
+                names |= found["names"]
+    return sorted(names)
+
+
 async def restore_pg_redirect_from_backup(
     migrator,
     root: Path,
@@ -1073,23 +1275,27 @@ async def restore_pg_redirect_from_backup(
         json.loads(mapping.read_text(encoding="utf-8"))  # must parse
 
         busy = await _foreign_port_holders(migrator, ports)
+        ports = [p for p in ports if p not in busy]
         if busy:
             detail = "; ".join(f":{p} → {line}" for p, line in busy.items())
-            migrator.job.log(f"pg-redirect restore skipped — port busy: {detail}")
+            migrator.job.log(f"pg-redirect: port busy: {detail}")
             out["error"] = f"port busy: {detail}"
             out["messages"].append(_restore_msgs(
                 "warn",
-                f"Old subscription links were NOT restored: port {', '.join(map(str, busy))} is used by another program on this server. Free it and run the restore again. ({detail})",
-                f"لینک‌های اشتراک قدیمی بازگردانی نشدند: پورت {', '.join(map(str, busy))} روی این سرور دست برنامه‌ی دیگری است. پورت را آزاد کنید و ریستور را دوباره اجرا کنید. ({detail})",
-                f"Старые ссылки подписки НЕ восстановлены: порт {', '.join(map(str, busy))} занят другой программой. Освободите его и повторите восстановление. ({detail})",
+                f"Old subscription links on port {', '.join(map(str, busy))} were NOT restored: it is used by another program on this server. Free it and run the restore again. ({detail})",
+                f"لینک‌های اشتراک قدیمی روی پورت {', '.join(map(str, busy))} بازگردانی نشدند: این پورت روی این سرور دست برنامه‌ی دیگری است. پورت را آزاد کنید و ریستور را دوباره اجرا کنید. ({detail})",
+                f"Старые ссылки подписки на порту {', '.join(map(str, busy))} НЕ восстановлены: он занят другой программой. Освободите его и повторите восстановление. ({detail})",
             ))
-            return out
+            if not ports:
+                return out
+            out["port"] = ports[0]
 
+        cfg = {**cfg, **_base_of_this_server(cfg)}
         ok, err = await install_pg_redirect(
             migrator,
             mapping,
             listen_port=ports[0],
-            redirect_base=str(cfg.get("redirect_base") or cfg.get("redirect_domain") or ""),
+            redirect_base=str(cfg.get("redirect_base") or ""),
             panel=str(cfg.get("panel") or ""),
             extra_ports=ports[1:],
             config_override=cfg,
@@ -1119,10 +1325,22 @@ async def restore_pg_redirect_from_backup(
             "Старые ссылки с доменом работают после смены DNS на этот сервер; ссылки с IP старого сервера — только при том же IP.",
         ))
 
+        if names := _expired_names(cfg):
+            out["messages"].append(_restore_msgs(
+                "warn",
+                f"The certificate of the old links ({', '.join(names)}) has expired. Renew it on this server with certbot "
+                "or acme.sh; it is taken over within a day, and old links open again.",
+                f"سرتیفیکیت لینک‌های قدیمی ({', '.join(names)}) منقضی شده است. روی همین سرور با certbot یا acme.sh "
+                "تمدیدش کنید؛ ظرف یک روز خودکار جایگزین می‌شود و لینک‌ها دوباره باز می‌شوند.",
+                f"Срок сертификата старых ссылок ({', '.join(names)}) истёк. Обновите его на этом сервере через certbot "
+                "или acme.sh; в течение суток он подставится сам, и ссылки снова откроются.",
+            ))
+
         if run_selftest:
             import asyncio
 
-            ssl_on = bool((cfg.get("ssl") or {}).get("enabled"))
+            main = next(x for x in listeners_of(cfg) if x["port"] == p)
+            ssl_on = bool(main["certs"])
             res = await asyncio.to_thread(
                 run_redirect_selftest, mapping, listen_port=p, ssl_on=ssl_on,
             )

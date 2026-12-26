@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -27,6 +28,7 @@ from app.config import (
     PASARGUARD_ENV,
     WORK_DIR,
 )
+from app.services import server_extras
 from app.services.env_migration import (
     detect_db_type_from_env,
     get_pasarguard_admin_connection,
@@ -718,6 +720,8 @@ def estimate_backup_source_bytes() -> int:
             "config.json",
         ):
             _add_file(PASARGUARD_DIR / name)
+        for path in server_extras.sources():
+            _add_tree(path)
 
         return max(total, floor)
     except Exception:
@@ -1286,6 +1290,12 @@ def _collect_extra_files(staging: Path, job: dict) -> None:
             shutil.copy2(p, staging / name)
             _log(job, f"Included {name} from {PASARGUARD_DIR}")
 
+    try:
+        server_extras.collect(staging, lambda m: _log(job, m), skipped)
+    except (OSError, tarfile.TarError) as exc:
+        skipped.append({"path": str(PASARGUARD_DIR.parent), "reason": f"copy_failed:{exc.__class__.__name__}"})
+        _log(job, f"Skip extra compose files or node: {exc}")
+
     # pg-redirect (old 3x-ui / Hiddify subscription links) — restored automatically.
     try:
         from app.services.redirect_ops import CONFIG_DIR, collect_pg_redirect_for_backup
@@ -1297,6 +1307,15 @@ def _collect_extra_files(staging: Path, job: dict) -> None:
         skipped.append({"path": "/etc/pg-redirect", "reason": f"copy_failed:{exc.__class__.__name__}"})
         _log(job, f"Skip pg-redirect files: {exc}")
 
+
+def _write_zip(staging: Path, target: Path) -> None:
+    # Files dated before 1980 (common in container images) are stored as 1980 instead of failing.
+    with zipfile.ZipFile(
+        target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True, strict_timestamps=False,
+    ) as zf:
+        for path in staging.rglob("*"):
+            if path.is_file():
+                zf.write(path, arcname=str(path.relative_to(staging)))
 
 
 def _component_versions(db_type: str, dump_path: Path) -> dict[str, str]:
@@ -1669,10 +1688,7 @@ def _create_backup_into(job_id: str, *, trigger: str) -> dict:
         _set_progress(job, 72, f"Writing zip {filename}…")
         # A half-written archive must never appear in the list: the final name comes last.
         partial = out_path.with_suffix(".zip.partial")
-        with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
-            for path in staging.rglob("*"):
-                if path.is_file():
-                    zf.write(path, arcname=str(path.relative_to(staging)))
+        _write_zip(staging, partial)
         with partial.open("rb+") as fh:
             os.fsync(fh.fileno())
 

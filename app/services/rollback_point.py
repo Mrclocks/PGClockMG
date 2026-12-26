@@ -187,6 +187,24 @@ def _panel_entries(db_dirs: list[Path]) -> list[Path]:
     return out
 
 
+def _redirect_files() -> list[Path]:
+    """Config, code and unit of the service for old subscription links."""
+    from app.services import redirect_ops as ro
+
+    return [Path(ro.CONFIG_DIR), Path(ro.INSTALL_ROOT), Path(ro.SERVICE_FILE)]
+
+
+def _redirect_active() -> bool:
+    return _sh(["systemctl", "is-active", "--quiet", "pg-redirect"], timeout=30)[0]
+
+
+def _redirect_back(was_active: bool) -> None:
+    _sh(["systemctl", "daemon-reload"], timeout=60)
+    if was_active:
+        _sh(["systemctl", "enable", "pg-redirect"], timeout=60)
+        _sh(["systemctl", "restart", "pg-redirect"], timeout=60)
+
+
 def _point_dir(job_id: str) -> Path:
     if not job_id or "/" in job_id or ".." in job_id:
         raise ValueError("invalid job id")
@@ -299,8 +317,11 @@ def create(job_id: str, log: LogFn) -> dict[str, Any]:
         linked = PASARGUARD_DATA / "db.sqlite3"
         for p in [*db_dirs, *panel, *config, *(side_files(linked.resolve()) if linked.is_symlink() else [])]:
             save(p)
+        for p in _redirect_files():
+            save(p)
         _write_point(dest, {
             "job_id": job_id, "created_at": time.time(), "services": services, "files": files, "complete": True,
+            "redirect_active": _redirect_active(),
         })
     except OSError as exc:
         shutil.rmtree(dest, ignore_errors=True)
@@ -430,6 +451,12 @@ def rollback(job_id: str, log: LogFn, *, keep: bool = False, health_timeout: int
         for p in _config_files():
             if str(p) not in saved and p.name.startswith(("docker-compose", "compose")):
                 p.unlink(missing_ok=True)
+        if "redirect_active" in point:  # not in points of an older version
+            if not point["redirect_active"]:
+                _sh(["systemctl", "disable", "--now", "pg-redirect"], timeout=60)
+            for p in _redirect_files():
+                if str(p.resolve()) not in saved and p.exists():
+                    shutil.rmtree(p) if p.is_dir() else p.unlink()
         for item in files:
             # The copy is kept until everything is back.
             _swap_in(src / item["copy"], Path(item["path"]), keep_copy=True)
@@ -438,6 +465,8 @@ def rollback(job_id: str, log: LogFn, *, keep: bool = False, health_timeout: int
         return {"ok": False, "reason": str(exc), "path": str(src)}
     if not keep:
         (src / "files_back").touch()
+    if "redirect_active" in point:
+        _redirect_back(point["redirect_active"])
     services = point.get("services") or []
     up_ok, out = _compose("up", "-d", *services, timeout=600)
     if not up_ok:

@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.config import PASARGUARD_DIR, PASARGUARD_DATA, PASARGUARD_ENV, BACKUP_DIR
+from app.services.public_ip import public_ip
 from app.services.migrators.base import BaseMigrator
 from app.services.pasarguard_ops import safe_start_pasarguard, normalize_target_db
 from app.services.native_migration import run_cross_db_migration
@@ -294,14 +295,7 @@ def normalize_subscription_mapping(mapping_path: Path) -> dict:
 
 
 def detect_public_ip() -> str:
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip or "127.0.0.1"
-    except Exception:
-        return "127.0.0.1"
+    return public_ip()
 
 
 def _resolve_ipv4(host: str) -> set[str]:
@@ -485,6 +479,9 @@ class ImportBase(BaseMigrator):
         work_dir: Path | None = None,
         extra_ports: list[int] | None = None,
         prefer_given_certificate: bool = False,
+        plain_ports: set[int] | None = None,
+        more_certs: list[tuple[Path, Path]] | None = None,
+        keep_earlier: bool = False,
     ) -> tuple[bool, str]:
         """Install native pg-redirect so old x-ui /sub links keep working.
 
@@ -497,10 +494,8 @@ class ImportBase(BaseMigrator):
         from app.services.redirect_ops import (
             generate_self_signed_pem,
             install_pg_redirect,
-            pg_redirect_is_active,
             resolve_redirect_tls,
         )
-
 
         mapping = Path(mapping_file)
         if not mapping.is_file():
@@ -560,6 +555,9 @@ class ImportBase(BaseMigrator):
                 ssl_cert=cert_pem,
                 ssl_key=key_pem,
                 extra_ports=extra_ports,
+                plain_ports=plain_ports,
+                more_certs=more_certs,
+                keep_earlier=keep_earlier,
             )
         if ok:
             return True, ""
@@ -581,8 +579,11 @@ class ImportBase(BaseMigrator):
                     ssl_cert=generated[0],
                     ssl_key=generated[1],
                     extra_ports=extra_ports,
-                    )
-                if ok2 or await pg_redirect_is_active(self):
+                    plain_ports=plain_ports,
+                    more_certs=more_certs,
+                    keep_earlier=keep_earlier,
+                )
+                if ok2:
                     self.job.log("pg-redirect active with self-signed TLS")
                     self._redirect_tls_src = "self-signed"
                     return True, ""

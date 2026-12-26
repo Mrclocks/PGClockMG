@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from app.services.panel_import.landing import PROTOCOLS, VISION, Landing, _int, as_json, sql_time
+from app.services.panel_import.landing import (
+    HYSTERIA, PROTOCOLS, VISION, Landing, _int, as_json, link_paths, served_links, sql_time,
+)
 from app.services.panel_import.source_db import SourceDb
 
 NAME = "s-ui"
@@ -69,8 +71,24 @@ def _security(tls: dict) -> dict:
     return {"security": "tls", "tlsSettings": settings}
 
 
-def _inbound(row: dict, tls: dict) -> dict | None:
+def _hysteria(options: dict, tls: dict) -> dict | None:
+    """Hysteria 2 stream settings; None when xray cannot do the same."""
+    security = _security(tls)
+    obfs = options.get("obfs") or {}
+    if security["security"] != "tls" or options.get("realm") or (obfs and obfs.get("type") != "salamander"):
+        return None
+    security["tlsSettings"]["alpn"] = ["h3"]
+    stream = {"network": HYSTERIA, "hysteriaSettings": {"version": 2}, **security}
+    if obfs.get("password"):
+        stream["finalmask"] = {"udp": [{"type": "salamander", "settings": {"password": str(obfs["password"])}}]}
+    return stream
+
+
+def _inbound(row: dict, tls: dict, protocols: tuple[str, ...]) -> dict | None:
     options = as_json(row["options"], {}) or {}
+    if row["type"] == "hysteria2":
+        stream = _hysteria(options, tls) if HYSTERIA in protocols else None
+        return stream and _xray(row, options, HYSTERIA, {"version": 2, "clients": []}, stream)
     stream = _transport(options)
     if row["type"] not in PROTOCOLS or stream is None:
         return None
@@ -82,11 +100,15 @@ def _inbound(row: dict, tls: dict) -> dict | None:
             if not method.startswith("2022-blake3-aes"):
                 return None
             settings["password"] = str(options.get("password") or "")
+    return _xray(row, options, row["type"], settings, {**stream, **_security(tls)})
+
+
+def _xray(row: dict, options: dict, protocol: str, settings: dict, stream: dict) -> dict:
     listen = str(options.get("listen") or "::")
     return {
         "tag": row["tag"], "listen": "0.0.0.0" if listen in ("::", "") else listen,
-        "port": _int(options.get("listen_port")), "protocol": row["type"], "settings": settings,
-        "streamSettings": {**stream, **_security(tls)},
+        "port": _int(options.get("listen_port")), "protocol": protocol, "settings": settings,
+        "streamSettings": stream,
         "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
     }
 
@@ -94,11 +116,11 @@ def _inbound(row: dict, tls: dict) -> dict | None:
 def listen(src: SourceDb, env: dict) -> dict:
     """Where the old subscription server answered."""
     s = {r["key"]: str(r["value"] or "") for r in src.rows("settings")}
+    cert, key = s.get("subCertFile") or "", s.get("subKeyFile") or ""
+    path = (s.get("subPath") or "/sub/").strip("/") or "sub"
     return {
-        "port": _int(s.get("subPort")) or 2096, "path": (s.get("subPath") or "/sub/").strip("/") or "sub",
-        "domain": s.get("subDomain") or "", "public": s.get("subURI") or "",
-        "cert": s.get("subCertFile") or "", "key": s.get("subKeyFile") or "",
-        "https": bool(s.get("subCertFile") and s.get("subKeyFile")) or (s.get("subURI") or "").startswith("https"),
+        **served_links(_int(s.get("subPort")) or 2096, bool(cert and key), path, {"": s.get("subURI") or ""}, {}),
+        "domain": s.get("subDomain") or "", "public": s.get("subURI") or "", "cert": cert, "key": key,
     }
 
 
@@ -107,7 +129,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
     inbounds, rows = [], []
     for r in src.rows("inbounds", "id"):
         tls = as_json((tls_of.get(r.get("tls_id")) or {}).get("server"), {}) or {}
-        built = _inbound(r, tls)
+        built = _inbound(r, tls, out.protocols)
         if built is None:
             out.note("unsupported_inbound", f"{r['tag']} ({r['type']})")
             continue
@@ -150,6 +172,8 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         if ids not in group_of:
             tags = [tag_of[i] for i in ids]
             group_of[ids] = out.group(" + ".join(tags) or "s-ui (no inbound)", tags)
+        if not ids:
+            out.note("user_without_inbound", c["name"])
         used = _int(c.get("up")) + _int(c.get("down"))
         days, enabled = _int(c.get("reset_days")), bool(c["enable"])
         # "Delayed start" counts its days from the first connection.
@@ -170,12 +194,12 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             ss_password=(config.get("shadowsocks") or {}).get("password") if any(
                 r["type"] == "shadowsocks" for r in rows) else None,
             ss_method=next((as_json(r["options"], {}).get("method") for r in rows if r["type"] == "shadowsocks"), None),
-            flow=flow, used=used, limit=limit,
+            hysteria=(config.get("hysteria2") or {}).get("password"), flow=flow, used=used, limit=limit,
             # The panel switches a client off when quota or time runs out.
             status="on_hold" if waiting else "active" if enabled or by_quota or ended else "disabled",
             reset=reset, expire=None if waiting else expiry, hold_seconds=days * 86400,
             lifetime=max(used, _int(c.get("total_up")) + _int(c.get("total_down"))),
-            created_at=c.get("created_at"), note=c.get("desc"), old_paths=[f"/{served['path']}/{c['name']}"],
+            created_at=c.get("created_at"), note=c.get("desc"), old_paths=link_paths(served, c["name"])[0],
         )
     if vision and raw_tls:
         out.set_flow(raw_tls)

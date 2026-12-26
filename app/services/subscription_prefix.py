@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.config import PASARGUARD_DATA, PASARGUARD_ENV
+from app.services.certificates import cert_info
 from app.services.env_migration import _set_env_var_simple, read_env_var
 from app.services.pg_access import resolve_pasarguard_public_base
 
@@ -127,6 +128,9 @@ def write_ssl_env_paths(
         return False
     text = _set_env_var_simple(text, "UVICORN_SSL_CERTFILE", str(cert))
     text = _set_env_var_simple(text, "UVICORN_SSL_KEYFILE", str(key))
+    # The panel refuses to start on a self-signed certificate it takes for a public one.
+    ca_type = "private" if cert_info(cert)["self_signed"] else "public"
+    text = _set_env_var_simple(text, "UVICORN_SSL_CA_TYPE", ca_type)
     try:
         path.write_text(text, encoding="utf-8")
         return True

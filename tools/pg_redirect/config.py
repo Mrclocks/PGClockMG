@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -12,6 +12,15 @@ class SslConfig:
     enabled: bool = False
     cert: str = ""
     key: str = ""
+    names: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Listener:
+    """One port. Without certificates it speaks plain HTTP."""
+
+    port: int
+    certs: list[SslConfig] = field(default_factory=list)
 
 
 @dataclass
@@ -23,6 +32,7 @@ class ServerConfig:
     panel: str = ""
     pasarguard_env: str = "/opt/pasarguard/.env"
     ssl: SslConfig | None = None
+    listeners: list[Listener] = field(default_factory=list)
 
     @property
     def redirect_domain(self) -> str:
@@ -30,62 +40,70 @@ class ServerConfig:
         return self.redirect_base
 
     def all_ports(self) -> list[int]:
-        ports = [int(self.port)]
-        for p in self.extra_ports or []:
-            try:
-                pi = int(p)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= pi <= 65535 and pi not in ports:
-                ports.append(pi)
-        return ports
+        return list(dict.fromkeys([int(self.port), *(self.extra_ports or [])]))
+
+    def all_listeners(self) -> list[Listener]:
+        """Configs of older versions have one certificate for every port."""
+        if self.listeners:
+            return self.listeners
+        certs = [self.ssl] if self.ssl and self.ssl.enabled else []
+        return [Listener(p, certs) for p in self.all_ports()]
+
+
+def valid_port(value: object) -> int | None:
+    try:
+        port = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _ports(raw: object, *, but: int) -> list[int]:
+    found = (valid_port(p) for p in raw) if isinstance(raw, (list, tuple)) else ()
+    return [p for p in dict.fromkeys(found) if p and p != but]
+
+
+def _certificate(raw: object) -> SslConfig | None:
+    if not isinstance(raw, dict):
+        return None
+    cert, key = str(raw.get("cert") or "").strip(), str(raw.get("key") or "").strip()
+    if not cert or not key:
+        return None
+    return SslConfig(True, cert, key, [str(n).lower() for n in raw.get("names") or []])
+
+
+def _listeners(raw: object) -> list[Listener]:
+    found: dict[int, Listener] = {}
+    for item in raw if isinstance(raw, list) else ():
+        port = valid_port(item.get("port")) if isinstance(item, dict) else None
+        if not port:
+            continue
+        certs = [c for c in map(_certificate, item.get("certs") or []) if c]
+        if item.get("certs") and not certs:
+            raise ValueError(f"port {port} has no usable certificate")
+        found[port] = Listener(port, certs)
+    return list(found.values())
 
 
 def load_config(path: str | Path) -> ServerConfig:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("config root must be an object")
-
-    port = int(data.get("port") or 2096)
-    if port <= 0 or port > 65535:
-        raise ValueError(f"invalid port: {port}")
-
-    extra_raw = data.get("extra_ports") or []
-    extra_ports: list[int] = []
-    if isinstance(extra_raw, (list, tuple)):
-        for item in extra_raw:
-            try:
-                p = int(item)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= p <= 65535 and p != port and p not in extra_ports:
-                extra_ports.append(p)
-
-    redirect_base = (
-        (data.get("redirect_base") or data.get("redirect_domain") or "")
-        .strip()
-        .rstrip("/")
-    )
-    pasarguard_env = (
-        (data.get("pasarguard_env") or "/opt/pasarguard/.env").strip()
-        or "/opt/pasarguard/.env"
-    )
-
-    ssl_raw = data.get("ssl") or {}
-    if not isinstance(ssl_raw, dict):
-        ssl_raw = {}
-    cert = (ssl_raw.get("cert") or "").strip()
-    key = (ssl_raw.get("key") or "").strip()
-    enabled = bool(ssl_raw.get("enabled")) and bool(cert and key)
-
+    port = valid_port(data.get("port") or 2096)
+    if not port:
+        raise ValueError(f"invalid port: {data.get('port')}")
+    base = (data.get("redirect_base") or data.get("redirect_domain") or "").strip().rstrip("/")
+    ssl_raw = data.get("ssl") if isinstance(data.get("ssl"), dict) else {}
+    ssl = _certificate(ssl_raw) if ssl_raw.get("enabled") else None
     return ServerConfig(
         host=(data.get("host") or "0.0.0.0").strip() or "0.0.0.0",
         port=port,
-        extra_ports=extra_ports or None,
-        redirect_base=redirect_base,
+        extra_ports=_ports(data.get("extra_ports"), but=port) or None,
+        redirect_base=base,
         panel=str(data.get("panel") or ""),
-        pasarguard_env=pasarguard_env,
-        ssl=SslConfig(enabled=enabled, cert=cert, key=key),
+        pasarguard_env=(data.get("pasarguard_env") or "").strip() or "/opt/pasarguard/.env",
+        ssl=ssl or SslConfig(),
+        listeners=_listeners(data.get("listeners")),
     )
 
 
@@ -102,18 +120,10 @@ def build_config_dict(
 ) -> dict:
     ssl_enabled = bool(ssl_cert_pem and ssl_key_pem)
     base = (redirect_base or "").rstrip("/")
-    extras: list[int] = []
-    for p in extra_ports or []:
-        try:
-            pi = int(p)
-        except (TypeError, ValueError):
-            continue
-        if 1 <= pi <= 65535 and pi != int(listen_port) and pi not in extras:
-            extras.append(pi)
     return {
         "host": host,
         "port": int(listen_port),
-        "extra_ports": extras,
+        "extra_ports": _ports(extra_ports, but=int(listen_port)),
         "redirect_base": base,
         "redirect_domain": base,
         "pasarguard_env": pasarguard_env or "/opt/pasarguard/.env",

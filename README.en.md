@@ -1,4 +1,4 @@
-> 🚀 **`v5.3.0`** — give it the file and the wizard finds out panel and database itself · new panels (experimental): S-UI, Marzneshin, Rebecca, Remnawave · change the database on the same server · automatic return to the previous state if a job fails
+> 🚀 **`v6.0.0`** — give it the file and the wizard finds out panel and database itself · ready for PasarGuard 6 · new panels (experimental): S-UI, Marzneshin, Rebecca, Remnawave · change the database on the same server · automatic return to the previous state if a job fails
 > ⚠️ Always take a full backup before restore or migration.
 
 <p align="center">

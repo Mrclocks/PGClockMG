@@ -1004,12 +1004,15 @@ def align_ssl_env_to_disk(text: str) -> str:
     """Point the SSL settings at a certificate and key that exist and belong together.
 
     Without any such pair the SSL settings are removed: the panel does not start with
-    a broken one. Ports are never changed.
+    a broken one. Ports are never changed, and a panel that had no certificate gets none:
+    one in certs/ belongs to some inbound, and https would break links and proxies that use http.
     """
     from app.services import certificates
 
     cert = read_env_var(text, "UVICORN_SSL_CERTFILE") or ""
     key = read_env_var(text, "UVICORN_SSL_KEYFILE") or ""
+    if not cert and not key:
+        return text
     pair = (_resolve_ssl_cert_path(cert), _resolve_ssl_cert_path(key))
     if not (all(pair) and certificates.pair_ok(*pair)):
         prefix = read_env_var(text, "XRAY_SUBSCRIPTION_URL_PREFIX") or ""
@@ -1136,6 +1139,25 @@ def _replace_sqlalchemy_password(url: str, password: str) -> str:
     return url
 
 
+def panel_sub_path(env: str) -> str:
+    """Where the installed PasarGuard serves subscriptions, as the panel itself decides it."""
+    path = read_env_var(env, "XRAY_SUBSCRIPTION_PATH") or read_env_var(env, "SUBSCRIPTION_PATH") or "sub"
+    return path.strip("/") or "sub"
+
+
+def mysql_app_user(user: str | None, env: str) -> str:
+    """The name the panel logs in with. The MySQL image refuses to start with DB_USER=root,
+    so the administrator the restore worked with must never end up there."""
+    from urllib.parse import unquote, urlsplit
+
+    url = read_env_var(env, "SQLALCHEMY_DATABASE_URL") or ""
+    in_url = unquote(urlsplit(url).username or "") if url.startswith("mysql") else ""
+    for name in (user, read_env_var(env, "DB_USER"), in_url):
+        if name and name.strip().lower() != "root":
+            return name.strip()
+    return "pasarguard"
+
+
 def finalize_pasarguard_env_after_restore(
     text: str,
     final_db: str,
@@ -1171,6 +1193,8 @@ def finalize_pasarguard_env_after_restore(
             or read_env_var(install_env_snapshot, "POSTGRES_USER")
             or "pasarguard"
         )
+        if final_db in ("mysql", "mariadb"):
+            user = mysql_app_user(user, install_env_snapshot)
         name = (
             db_name
             or read_env_var(install_env_snapshot, "DB_NAME")
@@ -1500,6 +1524,34 @@ MIGRATE_ENV_KEYS = {
     "TELEGRAM_API_TOKEN",
     "TELEGRAM_ADMIN_ID",
     "DISCORD_WEBHOOK_URL",
+    # The first start of PasarGuard moves these from .env into its settings.
+    "XRAY_SUBSCRIPTION_PATH",
+    "XRAY_SUBSCRIPTION_URL_PREFIX",
+    "SUB_PROFILE_TITLE",
+    "SUB_SUPPORT_URL",
+    "SUB_UPDATE_INTERVAL",
+    "HOST_STATUS_FILTER",
+    "USE_CUSTOM_JSON_DEFAULT",
+    "USE_CUSTOM_JSON_FOR_V2RAYN",
+    "USE_CUSTOM_JSON_FOR_V2RAYNG",
+    "USE_CUSTOM_JSON_FOR_STREISAND",
+    "USE_CUSTOM_JSON_FOR_HAPP",
+    "USE_CUSTOM_JSON_FOR_NPVTUNNEL",
+    "CUSTOM_TEMPLATES_DIRECTORY",
+    "CLASH_SUBSCRIPTION_TEMPLATE",
+    "SINGBOX_SUBSCRIPTION_TEMPLATE",
+    "USER_AGENT_TEMPLATE",
+    "GRPC_USER_AGENT_TEMPLATE",
+    "HOME_PAGE_TEMPLATE",
+    "EXTERNAL_CONFIG",
+    "NOTIFY_DAYS_LEFT",
+    "NOTIFY_REACHED_USAGE_PERCENT",
+    "NOTIFICATION_PROXY_URL",
+    "RECURRENT_NOTIFICATIONS_TIMEOUT",
+    "NUMBER_OF_RECURRENT_NOTIFICATIONS",
+    "USERS_AUTODELETE_DAYS",
+    "USER_AUTODELETE_INCLUDE_LIMITED_ACCOUNTS",
+    "DISABLE_RECORDING_NODE_USAGE",
 }
 
 

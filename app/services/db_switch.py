@@ -22,6 +22,7 @@ from app.services import compose_stack, rollback_point
 from app.services.env_migration import (
     _set_env_var_simple,
     _set_sqlalchemy_url,
+    mysql_app_user,
     parse_sqlalchemy_url,
     read_env_var,
 )
@@ -231,6 +232,9 @@ class DatabaseSwitch(BaseMigrator):
         self.new_env = self.env
         for key, value in needs.items():
             self.new_env = _set_env_var_simple(self.new_env, key, value)
+        if self.target in ("mysql", "mariadb"):  # an earlier version could leave root here
+            user = mysql_app_user(read_env_var(self.new_env, "DB_USER"), "")
+            self.new_env = _set_env_var_simple(self.new_env, "DB_USER", user)
         self.user = read_env_var(self.new_env, "DB_USER")
         self.password = read_env_var(self.new_env, "DB_PASSWORD")
         self.name = read_env_var(self.new_env, "DB_NAME")

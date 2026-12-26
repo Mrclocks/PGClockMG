@@ -52,6 +52,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             configs.append(own)
     configs = configs or [c for c in files.get("xray") or [] if c.get("inbounds")]
     stored: dict[str, str] = {}
+    protocol_of: dict[str, str] = {}
     for n, config in enumerate(configs, 1):
         # A node's own config repeats the master's inbounds: keep each tag once.
         config = {**config, "inbounds": [
@@ -60,6 +61,9 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         if config["inbounds"]:
             _cid, renamed = out.core("rebecca" if n == 1 else f"rebecca-{n}", config)
             stored.update(renamed)
+            for x in config["inbounds"]:
+                if tag := stored.get(str(x.get("tag"))):
+                    protocol_of[tag] = str(x.get("protocol") or "").lower()
 
     service_hosts: dict[int, set[int]] = {}
     for r in src.rows("service_hosts"):
@@ -91,7 +95,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         for s in services
     }
     flow_of = {s["id"]: s.get("flow") for s in services}
-    everyone: int | None = None
+    without_service: dict[frozenset[str], int] = {}
 
     admin_of: dict[int, int | None] = {}
     admins = sorted(
@@ -107,6 +111,16 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             used_traffic=max(0, int(a.get("users_usage") or 0)),
         )
 
+    # Early versions kept, as Marzban, the protocols of each user and the inbounds taken from it.
+    excluded: dict[int, set[str]] = {}
+    for r in src.rows("exclude_inbounds_association"):
+        excluded.setdefault(r["proxy_id"], set()).add(stored.get(str(r["inbound_tag"]), ""))
+    chosen: dict[int, set[str]] = {}
+    for r in src.rows("proxies", "id"):
+        kind = str(r["type"]).split(".")[-1].lower()
+        chosen.setdefault(r["user_id"], set()).update(
+            tag for tag, protocol in protocol_of.items() if protocol == kind and tag not in excluded.get(r["id"], ())
+        )
     legacy: dict[int, dict[str, dict]] = {}
     for table in ("proxies", "user_credentials"):
         for r in src.rows(table, "id"):
@@ -123,6 +137,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
 
     sub_path = str(src.one("subscription_settings").get("subscription_path") or "sub").strip("/") or "sub"
     vision: set[str] = set()
+    id_tokens: dict[int, tuple[int, int]] = {}
     total = 0
     for u in src.rows("users", "id"):
         if u["status"] == "deleted":
@@ -135,23 +150,30 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
         vless = (kept.get("vless") or {}).get("id") or uid
         flow = str(u.get("flow") or flow_of.get(u.get("service_id")) or (kept.get("vless") or {}).get("flow") or "")
         groups = [group_of[u["service_id"]]] if u.get("service_id") in group_of else []
-        if not groups:  # users without a service see every host
-            everyone = everyone or out.group("rebecca", out.tags)
-            groups = [everyone]
+        if not groups:  # users without a service see every host, or those of their own protocols
+            tags = frozenset(chosen.get(u["id"], out.tags))
+            if tags not in without_service:
+                every = tags >= set(out.tags)
+                without_service[tags] = out.group("rebecca" if every else "rebecca " + ", ".join(sorted(tags)), tags)
+            groups = [without_service[tags]]
         if flow.startswith(VISION):
             linked = service_hosts.get(u.get("service_id"), host_tag.keys())
             vision |= {host_tag[h] for h in linked if h in host_tag}
         names = [u["username"], *history.get(u["id"], [])]
         keys = [
-            k for k in (key and str(uuid.UUID(key)) if uid else key, key, str(u.get("subscription_token") or ""))
+            k for k in (key and str(uuid.UUID(key)) if uid else key, key, str(u.get("subscription_token") or ""),
+                      str(u.get("subadress") or ""))
             if k and hashlib.sha256((valid_uuid(k) or k).replace("-", "").lower().encode()).digest() not in retired
         ]
         paths = [f"/{sub_path}/{n}/{k}" for k in keys for n in names] + [f"/{sub_path}/{k}" for k in keys]
-        out.user(
-            u["username"], groups, uid=vless, vmess_id=(kept.get("vmess") or {}).get("id") or uid,
+        # The id stays: links of the "v2" and "v3" form carry it and PasarGuard reads them itself,
+        # so with another number they would open the subscription of somebody else.
+        new_id = out.user(
+            u["username"], groups, id=u["id"], uid=vless, vmess_id=(kept.get("vmess") or {}).get("id") or uid,
             trojan=(kept.get("trojan") or {}).get("password") or (password(key, "trojan") if key else None),
             ss_password=(kept.get("shadowsocks") or {}).get("password") or (password(key, "shadowsocks") if key else None),
             ss_method=(kept.get("shadowsocks") or {}).get("method"),
+            hysteria=(kept.get("hysteria") or {}).get("auth") or (password(key, "hysteria") if key else None),
             flow=VISION if flow.startswith(VISION) else "",
             status=u["status"] if u["status"] in ("active", "disabled", "on_hold", "limited", "expired") else "active",
             used=u.get("used_traffic"), limit=u.get("data_limit"), reset=str(u.get("data_limit_reset_strategy")),
@@ -162,6 +184,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
             auto_delete_in_days=u.get("auto_delete_in_days"), created_at=u.get("created_at"), note=u.get("note"),
             sub_revoked_at=sql_time(u.get("sub_revoked_at")), old_paths=paths,
         )
+        id_tokens[u["id"]] = (int(u.get("subscription_revision") or 0), new_id)
         if int(u.get("ip_limit") or 0) > 0:
             out.note("ip_limit_dropped", u["username"])
         if int(u.get("speed_limit_kbps") or 0) > 0:
@@ -175,4 +198,7 @@ def convert(src: SourceDb, out: Landing, files: dict) -> dict:
     secret = secret or src.one("jwt").get("secret_key")
     if secret:
         out.db.execute("UPDATE jwt SET secret_key=?", (str(secret)[:64],))
-    return {"users": total, "suffixes": SUFFIXES}
+    return {
+        "users": total, "suffixes": SUFFIXES, "passthrough": [sub_path] if secret else [],
+        "tokens": {"prefix": sub_path, "secret": str(secret or ""), "users": id_tokens},
+    }

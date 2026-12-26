@@ -30,6 +30,10 @@ os.environ["PATH"] = f"{_bin}{os.pathsep}{os.environ['PATH']}"
 
 import pytest  # noqa: E402
 
+from app.services import public_ip  # noqa: E402
+
+public_ip._ask_outside = lambda: ""  # no test asks the internet for our address
+
 
 @pytest.fixture
 def unguarded_jobs(monkeypatch):
