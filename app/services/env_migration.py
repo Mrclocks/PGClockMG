@@ -1364,38 +1364,6 @@ def fix_mysql_dump_line_for_pasarguard(line: str) -> str:
 _MARZBAN_PATH_RE = re.compile(r"(/var/lib/|/opt/)marzban(?=[/'\"\\\s,;)]|$)")
 
 
-def rewrite_mysql_dump_file_for_import(src: Path, dest: Path) -> int:
-    """Stream-sanitize mysqldump GTID/SQL_LOG_BIN preamble for safe import.
-
-    Used by PasarGuard backup restore (no Marzban rename). Returns changed lines.
-    """
-    src = Path(src)
-    dest = Path(dest)
-    if not src.exists():
-        raise RuntimeError(f"MySQL dump not found: {src}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    changed = 0
-    tmp = dest if dest.resolve() != src.resolve() else dest.with_suffix(dest.suffix + ".sanitizing")
-    try:
-        with src.open("r", encoding="utf-8", errors="ignore") as fin, tmp.open(
-            "w", encoding="utf-8", newline=""
-        ) as fout:
-            for line in fin:
-                new_line, did = sanitize_mysql_dump_line_for_import(line)
-                if did:
-                    changed += 1
-                fout.write(new_line)
-        if tmp != dest:
-            tmp.replace(dest)
-    finally:
-        if tmp != dest and tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-    return changed
-
-
 def rewrite_mysql_dump_file_for_pasarguard(src: Path, dest: Path) -> int:
     """Stream-rewrite a dump file without loading the whole SQL into memory.
 

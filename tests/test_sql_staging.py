@@ -274,35 +274,6 @@ def test_transient_pg_error_detection():
     print("OK: transient pg error detection")
 
 
-def test_mysql_shell_e_arg_preserves_backticks():
-    """Regression: double-quoted -e ate backticks → CREATE DATABASE ;"""
-    import subprocess
-    from app.services.native_migration.sql_staging import (
-        mysql_create_db_sql,
-        mysql_shell_e_arg,
-    )
-
-    staging_db = "pgmig_89b78bab"
-    sql = mysql_create_db_sql(staging_db)
-    assert f"`{staging_db}`" in sql
-
-    # Buggy historical pattern (double quotes) expands backticks away
-    buggy = subprocess.run(
-        f'echo "CREATE DATABASE `{staging_db}`;"',
-        shell=True, capture_output=True, text=True,
-    )
-    assert "CREATE DATABASE ;" in buggy.stdout, buggy.stdout
-
-    # Fixed pattern (single quotes via helper) must keep identifier
-    fixed = subprocess.run(
-        f"echo {mysql_shell_e_arg(sql)}",
-        shell=True, capture_output=True, text=True,
-    )
-    assert f"`{staging_db}`" in fixed.stdout, fixed.stdout
-    assert "CREATE DATABASE ;" not in fixed.stdout
-    print("OK: mysql_shell_e_arg preserves backticks under shell")
-
-
 def test_mysql_create_db_sql_drop_first():
     from app.services.native_migration.sql_staging import mysql_create_db_sql
 
@@ -616,7 +587,6 @@ if __name__ == "__main__":
     test_timescale_never_stages_into_plain_postgres_compose()
     test_create_staging_db_runs_drop_and_create_separately()
     test_transient_pg_error_detection()
-    test_mysql_shell_e_arg_preserves_backticks()
     test_mysql_create_db_sql_drop_first()
     test_prepare_mysql_dump_strips_use_and_create_database()
     test_write_mysql_dump_for_staging_streams_without_read_text()

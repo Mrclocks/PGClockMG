@@ -53,10 +53,8 @@ def test_compose_transform():
 
 
 def test_mysql_dump_strips_gtid_and_sql_log_bin():
-    from app.services.env_migration import (
-        rewrite_mysql_dump_file_for_import,
-        sanitize_mysql_dump_line_for_import,
-    )
+    from app.services.env_migration import sanitize_mysql_dump_line_for_import
+    from app.services.native_migration.sql_staging import write_mysql_dump_for_staging
 
     preamble = (
         "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;\n"
@@ -68,18 +66,17 @@ def test_mysql_dump_strips_gtid_and_sql_log_bin():
         "INSERT INTO users VALUES (1);\n"
         "SET foreign_key_checks=0;\n"
     )
-    # PasarGuard restore path: sanitize only (no marzban rename)
+    # PasarGuard restore path: the client already selects the database
     import tempfile
     from pathlib import Path
 
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "dump.sql"
-        dest = Path(td) / "safe.sql"
         src.write_text(preamble, encoding="utf-8")
-        n = rewrite_mysql_dump_file_for_import(src, dest)
+        dest, n = write_mysql_dump_for_staging(src, "pasarguard")
         assert n >= 4
         text = dest.read_text(encoding="utf-8")
-        assert "CREATE DATABASE marzban" in text  # rename not applied
+        assert "CREATE DATABASE" not in text and "USE " not in text
         assert "INSERT INTO users VALUES (1);" in text
         for line in text.splitlines():
             body = line.strip()

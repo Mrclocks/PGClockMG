@@ -294,6 +294,7 @@ def create(job_id: str, log: LogFn) -> dict[str, Any]:
     services = [s for s in running.split() if s] if ok else []
     # Known to the next start of the wizard, should this one die while the panel is stopped.
     _write_point(dest, {"job_id": job_id, "services": services, "complete": False})
+    answered = panel_http_healthy()
     if services:
         ok, out = _compose("stop", "-t", "60", timeout=240)
         if not ok:
@@ -321,7 +322,7 @@ def create(job_id: str, log: LogFn) -> dict[str, Any]:
             save(p)
         _write_point(dest, {
             "job_id": job_id, "created_at": time.time(), "services": services, "files": files, "complete": True,
-            "redirect_active": _redirect_active(),
+            "redirect_active": _redirect_active(), "panel_answered": answered,
         })
     except OSError as exc:
         shutil.rmtree(dest, ignore_errors=True)
@@ -471,14 +472,16 @@ def rollback(job_id: str, log: LogFn, *, keep: bool = False, health_timeout: int
     up_ok, out = _compose("up", "-d", *services, timeout=600)
     if not up_ok:
         log(f"docker compose up failed after rollback: {out[-400:]}")
-    healthy = not services
+    # A panel that did not answer before the job cannot be expected to answer now.
+    unchecked = not services or point.get("panel_answered") is False
+    healthy = unchecked and up_ok
     deadline = time.monotonic() + health_timeout
     while not healthy and time.monotonic() < deadline:
         healthy = panel_http_healthy()
         if not healthy:
             time.sleep(1)
     if healthy:
-        state = "back and healthy" if services else "back; it was not running before, so it was not checked"
+        state = "back; it was not answering before either" if unchecked else "back and healthy"
         log(f"Previous panel is {state} ({time.monotonic() - started:.0f}s)")
         if not keep:
             discard(job_id)

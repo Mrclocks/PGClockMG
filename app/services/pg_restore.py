@@ -174,6 +174,7 @@ class _ErrSig:
         "relation_missing",
         "permission_denied",
         "duplicate_key",
+        "schema_exists",
         "enospc_context",
         "snippet",
     )
@@ -391,7 +392,12 @@ def _scan_restore_error_signals(raw: str) -> _ErrSig:
     if m:
         s.relation_missing = m.group(1)
     s.permission_denied = "permission denied" in low and not s.docker_daemon
-    s.duplicate_key = "duplicate key" in low or "unique constraint" in low or "1062" in low
+    from app.services.pasarguard_ops import _is_duplicate_schema_error
+
+    s.schema_exists = _is_duplicate_schema_error(raw)
+    s.duplicate_key = not s.schema_exists and (
+        "duplicate key" in low or "unique constraint" in low or "1062" in low
+    )
 
     # Short high-signal line for fallback cause text
     for line in s.raw.splitlines():
@@ -685,6 +691,17 @@ def _alembic_causes_from_log(sig: _ErrSig) -> tuple[list[str], list[str]]:
             f"لاگ alembic: relation `{sig.relation_missing}` وجود ندارد — اسکیما ناقص یا ترتیب migration غلط است.",
             f"Alembic log: relation `{sig.relation_missing}` does not exist — incomplete schema or bad migration order.",
         )
+    if sig.schema_exists:
+        add(
+            "لاگ: جدول یا ستونی که آپدیت می‌خواهد بسازد از قبل وجود دارد — نسخهٔ پنل بکاپ با پنل این سرور فرق دارد.",
+            "Log: a table or column the upgrade wants to create is already there — "
+            "the backup comes from another panel version than this server.",
+        )
+        add(
+            "PasarGuard هر دو سرور را به یک نسخه آپدیت کنید، از سرور قدیمی بکاپ تازه بگیرید و دوباره ریستور کنید.",
+            "Update PasarGuard on both servers to the same version, take a fresh backup of the old one and restore it.",
+        )
+        return fa, en
     if sig.duplicate_key:
         add(
             "لاگ: duplicate key / unique constraint هنگام alembic — اسکیما یا دادهٔ قبلی تداخل دارد.",
@@ -2994,6 +3011,22 @@ async def _align_timescaledb_image(job: MigrationJob, wanted: str, *, wipe_data:
         job.log(f"Warning: live TimescaleDB={live} after align (wanted {wanted}) — continuing")
     else:
         job.log(f"TimescaleDB ready (version probe: {live or 'n/a'})")
+
+
+def live_database_identity(env: str) -> tuple[str | None, str | None]:
+    """User and database name of the installed panel.
+
+    The panel connects with its URL, so that decides; the DB_* keys only fill the gaps.
+    ``root`` is an administrator, never the panel's own user (see ``mysql_app_user``).
+    """
+    from app.services.env_migration import parse_sqlalchemy_url
+
+    url = read_env_var(env, "SQLALCHEMY_DATABASE_URL") or ""
+    parsed = parse_sqlalchemy_url(url) if url and "sqlite" not in url.lower() else {}
+    user = parsed.get("user")
+    if not user or user.lower() == "root":
+        user = read_env_var(env, "DB_USER") or user
+    return user, parsed.get("database") or read_env_var(env, "DB_NAME")
 
 
 def mysql_same_engine_panel_password(
@@ -5906,8 +5939,7 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
         cur_url = read_env_var(current_env, "SQLALCHEMY_DATABASE_URL")
         cur_db_pass = read_env_var(current_env, "DB_PASSWORD")
         cur_mysql_root = read_env_var(current_env, "MYSQL_ROOT_PASSWORD")
-        cur_user = read_env_var(current_env, "DB_USER")
-        cur_name = read_env_var(current_env, "DB_NAME")
+        cur_user, cur_name = live_database_identity(current_env)
         from app.services.db_auth import install_server_password
         from app.services.env_migration import parse_sqlalchemy_url
 
@@ -6074,8 +6106,8 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                     backup_app=bak_db_pass,
                 )
                 svc = await _detect_db_container(job, restore_into or installed_db or backup_db)
-                app_user = bak_user or cur_user or "pasarguard"
-                dbn = bak_name or cur_name or "pasarguard"
+                app_user = cur_user or bak_user or "pasarguard"
+                dbn = cur_name or bak_name or "pasarguard"
                 eng = restore_into or installed_db or backup_db
                 if svc and sync_pass:
                     ok_login = await _ensure_mysql_panel_login(
@@ -6119,8 +6151,8 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 if svc and sync_pass:
                     await _sync_pg_role_passwords(
                         job, svc, sync_pass,
-                        bak_user or cur_user or "postgres",
-                        bak_name or cur_name or "pasarguard",
+                        cur_user or bak_user or "postgres",
+                        cur_name or bak_name or "pasarguard",
                     )
         else:
             raise RuntimeError(f"Unsupported backup database: {backup_db}")
@@ -6206,8 +6238,10 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 )
             preserve = {
                 "DB_PASSWORD": same_pass,
-                "DB_USER": bak_user or cur_user,
-                "DB_NAME": bak_name or cur_name,
+                # The server keeps the names it was installed with: the containers and the
+                # panel URL use them, and the backup was restored into that database.
+                "DB_USER": cur_user or bak_user,
+                "DB_NAME": cur_name or bak_name,
             }
             if family_eng in ("mysql", "mariadb"):
                 preserve["MYSQL_ROOT_PASSWORD"] = same_root
@@ -6368,8 +6402,8 @@ async def _restore_backup(job: MigrationJob, params: dict, analysis: dict) -> di
                 if live_admin.get("user"):
                     verify_user = live_admin["user"]
         else:
-            verify_user = bak_user or cur_user or live_admin.get("user") or "pasarguard"
-            verify_db = bak_name or cur_name or live_admin.get("database") or "pasarguard"
+            verify_user = cur_user or bak_user or live_admin.get("user") or "pasarguard"
+            verify_db = cur_name or bak_name or live_admin.get("database") or "pasarguard"
             if (final_engine_pre or "") in ("mysql", "mariadb"):
                 # Must match pre-heal + post-import TCP prove + .env merge (install-first).
                 # Preferring backup here used to re-ALTER roles to the dump secret and
@@ -7032,8 +7066,11 @@ async def _restore_mysql(
         backup_env,
         container_env=container_env,
     )
+    live_user, live_name = live_database_identity(current_env)
+    db_name = live_name or db_name
     app_user = (
-        read_env_var(current_env, "DB_USER")
+        live_user
+        or read_env_var(current_env, "DB_USER")
         or read_env_var(current_env, "MYSQL_USER")
         or container_env.get("MYSQL_USER")
         or container_env.get("MARIADB_USER")
@@ -7072,7 +7109,6 @@ async def _restore_mysql(
             job.log("MySQL pre-heal OK — dump import will use install password")
             # Put healed credential first so import succeeds on attempt #1.
             priority = [
-                ("root", heal_password, None),
                 ("root", heal_password, db_name),
                 (app_user, heal_password, db_name),
             ]
@@ -7084,23 +7120,19 @@ async def _restore_mysql(
                 "matrix then skip-grant recovery if Access denied"
             )
 
-    # Strip mysqldump GTID/SQL_LOG_BIN preamble (MySQL 8 → MariaDB / non-SUPER).
-    # Does not rename schemas — PasarGuard restore only.
-    from app.services.env_migration import rewrite_mysql_dump_file_for_import
+    # Everything in the dump has to land in the panel's own database, whatever it was
+    # called on the old server. MariaDB allows the same foreign key name in several
+    # tables, MySQL does not.
+    from app.services.native_migration.sql_staging import (
+        mysql_create_db_sql,
+        write_mysql_dump_for_staging,
+    )
 
-    import_dump = dump
-    sanitized = dump.parent / f"{dump.name}.import-safe.sql"
-    try:
-        stripped = rewrite_mysql_dump_file_for_import(dump, sanitized)
-        if stripped:
-            job.log(
-                f"Sanitized {stripped} mysqldump preamble line(s) "
-                f"(GTID_PURGED / SQL_LOG_BIN) before MySQL/MariaDB restore"
-            )
-            import_dump = sanitized
-    except OSError as exc:
-        job.log(f"Dump sanitize skipped ({exc}) — importing original dump")
-        import_dump = dump
+    import_dump, adjusted = write_mysql_dump_for_staging(
+        dump, db_name, unique_fk_names="maria" not in f"{svc} {db_type}".lower(),
+    )
+    if adjusted:
+        job.log(f"Adapted {adjusted} line(s) of the dump to this server (database `{db_name}`)")
 
     last_err = ""
     best_err = ""
@@ -7205,23 +7237,39 @@ async def _restore_mysql(
         else:
             job.log("Orphan FK heal after MySQL dump import: no matching child tables")
 
+    def note_failure(out: str) -> None:
+        nonlocal last_err, best_err, saw_access_denied
+        last_err = out[-1500:]
+        job.log(f"Attempt failed: {last_err[:300]}")
+        low = out.lower()
+        if "access denied" in low or "error 1045" in low:
+            saw_access_denied = True
+            best_err = last_err
+        elif "error " in low or not best_err:
+            best_err = last_err
+
     async def _try_import_attempts(
         attempt_list: list[tuple[str, str, str | None]],
     ) -> bool:
-        nonlocal last_err, best_err, saw_access_denied
-        for user, pwd, db in attempt_list:
+        db = db_name
+        for user, pwd in dict.fromkeys((u, p) for u, p, _db in attempt_list):
             for mysql_cmd in client_bins:
-                cmd = [
+                client = [
                     "docker", "compose", "exec", "-T",
                     "-e", f"MYSQL_PWD={pwd}", svc, mysql_cmd, "-u", user,
                 ]
-                if db:
-                    cmd.append(db)
-                job.log(
-                    f"Trying MySQL restore as {user}"
-                    + (f"/{db}" if db else "")
-                    + f" ({mysql_cmd})"
+                job.log(f"Trying MySQL restore as {user}/{db} ({mysql_cmd})")
+                # Start from an empty database, as the PostgreSQL restore does. Tables of the
+                # installed (newer) panel that the backup does not have would otherwise stay
+                # and stop the schema upgrade with "already exists".
+                ok_empty, out = await _run(
+                    job, [*client, "-e", mysql_create_db_sql(db, drop_first=True)],
+                    cwd=str(PASARGUARD_DIR), timeout=300, quiet=True,
                 )
+                if not ok_empty:
+                    note_failure(out or "")
+                    continue
+                cmd = [*client, db]
                 with open(pipe_dump, "rb") as dump_fh:
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
@@ -7243,16 +7291,7 @@ async def _restore_mysql(
                     except Exception as heal_exc:
                         job.log(f"MySQL orphan FK heal note: {heal_exc}")
                     return True
-                last_err = out[-1500:]
-                job.log(f"Attempt failed: {last_err[:300]}")
-                low = out.lower()
-                if "access denied" in low or "error 1045" in low:
-                    saw_access_denied = True
-                    best_err = last_err
-                elif "error " in low:
-                    best_err = last_err
-                elif not best_err:
-                    best_err = last_err
+                note_failure(out)
         return False
 
     try:
@@ -7284,7 +7323,6 @@ async def _restore_mysql(
                 await _compose(job, "up", "-d", svc, timeout=180)
                 await asyncio.sleep(3)
                 retry = [
-                    ("root", heal_password, None),
                     ("root", heal_password, db_name),
                     (app_user, heal_password, db_name),
                 ]
@@ -7292,8 +7330,8 @@ async def _restore_mysql(
                     return
     finally:
         try:
-            if sanitized.exists() and sanitized.resolve() != dump.resolve():
-                sanitized.unlink()
+            if import_dump != dump:
+                import_dump.unlink(missing_ok=True)
         except OSError:
             pass
         try:
@@ -7342,15 +7380,16 @@ async def _restore_postgres(
     password = resolve_engine_password(
         db_type, current_env, backup_env,
     )
+    live_user, live_name = live_database_identity(current_env)
     user = (
-        read_env_var(current_env, "DB_USER")
+        live_user
         or read_env_var(current_env, "POSTGRES_USER")
         or read_env_var(backup_env, "DB_USER")
         or read_env_var(backup_env, "POSTGRES_USER")
         or "pasarguard"
     )
     db_name = (
-        read_env_var(current_env, "DB_NAME")
+        live_name
         or read_env_var(current_env, "POSTGRES_DB")
         or read_env_var(backup_env, "DB_NAME")
         or read_env_var(backup_env, "POSTGRES_DB")
@@ -7882,11 +7921,18 @@ async def _restore_postgres(
             )
             await proc.communicate(input=gtext.encode("utf-8"))
 
-        for line in manifest.read_text(encoding="utf-8", errors="ignore").splitlines():
-            parts = line.split("\t")
-            if len(parts) < 4:
-                continue
-            dbn, owner, has_ts, filename = parts[0], parts[1], parts[2], parts[3]
+        rows = [
+            parts for line in manifest.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if len(parts := line.split("\t")) >= 4
+        ]
+        names = [r[0] for r in rows if r[3].lower() not in ("globals.sql", "roles.sql")]
+        # The panel's database may have had another name on the old server.
+        panel_db = live_database_identity(backup_env)[1]
+        if panel_db not in names and len(names) == 1:
+            panel_db = names[0]
+        for dbn, owner, has_ts, filename, *_rest in rows:
+            if dbn == panel_db and db_name not in names:
+                dbn = db_name
             filename = safe_upload_name(filename)
             dump_path = root / "pg_dump" / filename
             if not dump_path.exists():
