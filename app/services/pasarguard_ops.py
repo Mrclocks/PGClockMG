@@ -2188,15 +2188,10 @@ async def read_target_alembic_version(migrator, target_db: str) -> str | None:
     elif service in ("mysql", "mariadb"):
         host = conn.get("host") or "127.0.0.1"
         from app.services.native_migration.source_version import normalize_alembic_revision
-        from app.services.native_migration.sql_staging import (
-            _safe_mysql_ident,
-            mysql_shell_e_arg,
-        )
+        from app.services.native_migration.sql_staging import _safe_mysql_ident
 
-        safe_db = _safe_mysql_ident(db)
-        e_sql = mysql_shell_e_arg(
-            f"SELECT version_num FROM `{safe_db}`.alembic_version LIMIT 1"
-        )
+        # No shell in between: quotes around it would reach the server as a string.
+        e_sql = f"SELECT version_num FROM `{_safe_mysql_ident(db)}`.alembic_version LIMIT 1"
         for bin_name in mysql_client_bins(target_db, service):
             cmd = [
                 "docker", "compose", "exec", "-T",
@@ -3001,9 +2996,10 @@ def _is_missing_revision_error(output: str) -> bool:
 
 
 def _parse_upgrade_target_revision(output: str) -> str | None:
-    m = re.search(r"Running upgrade\s+\S+\s*->\s*([0-9a-f]+)", output, re.I)
-    if m:
-        return m.group(1)
+    """The revision that failed: the last one alembic announced, those before it are done."""
+    done = re.findall(r"Running upgrade\s+[^\n]*?->\s*([0-9a-f]+)", output, re.I)
+    if done:
+        return done[-1]
     m = re.search(r"versions/([0-9a-f]+)_", output, re.I)
     if m:
         return m.group(1)
@@ -3094,9 +3090,10 @@ def _is_duplicate_schema_error(output: str) -> bool:
     - PostgreSQL ``column "x" of relation "y" already exists``
     - SQLite ``duplicate column name: expire_temp``
 
-    Does **not** treat ``role "…" already exists`` as schema drift.
+    Does **not** treat ``role "…" already exists`` as schema drift, nor a row that is
+    there twice (PostgreSQL: ``Key (id)=(1) already exists``).
     """
-    text = output or ""
+    text = re.sub(r"Key \([^\n]*?\)=\([^\n]*?\) already exists", "", output or "")
     if not text.strip():
         return False
     if _is_role_or_database_already_exists_noise(text):

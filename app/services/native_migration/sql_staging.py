@@ -39,20 +39,8 @@ def _safe_mysql_ident(name: str) -> str:
     return safe
 
 
-def mysql_shell_e_arg(sql: str) -> str:
-    """Embed SQL in a shell -e argument safely.
-
-    Must use single quotes: double-quoted shell strings expand backticks as
-    command substitution, turning ``CREATE DATABASE `pgmig_abc`;`` into
-    ``CREATE DATABASE ;`` and breaking ephemeral/compose MySQL staging.
-    """
-    if "'" in sql:
-        raise RuntimeError("MySQL -e SQL must not contain single quotes")
-    return f"'{sql}'"
-
-
 def mysql_create_db_sql(db: str, *, drop_first: bool = False) -> str:
-    """Build CREATE DATABASE SQL with backticks (safe when not shell-double-quoted)."""
+    """Build CREATE DATABASE SQL with backticks (pass it as an argument, never through a shell)."""
     safe = _safe_mysql_ident(db)
     if drop_first:
         return f"DROP DATABASE IF EXISTS `{safe}`; CREATE DATABASE `{safe}`;"
@@ -150,7 +138,9 @@ def prepare_mysql_dump_for_staging(sql_text: str, staging_db: str) -> tuple[str,
     return "".join(out), stripped
 
 
-def write_mysql_dump_for_staging(dump_path: Path, staging_db: str) -> tuple[Path, int]:
+def write_mysql_dump_for_staging(
+    dump_path: Path, staging_db: str, *, unique_fk_names: bool = True,
+) -> tuple[Path, int]:
     """Write a staging-safe dump next to the original; return (path, stripped_count).
 
     Streams line-by-line — large Marzban dumps (hundreds of MB) must not be
@@ -177,7 +167,7 @@ def write_mysql_dump_for_staging(dump_path: Path, staging_db: str) -> tuple[Path
 
     out = dump_path.with_suffix(dump_path.suffix + f".stage-{staging_db}")
     stripped = 0
-    fix_fk = _make_fk_name_uniquifier()
+    fix_fk = _make_fk_name_uniquifier() if unique_fk_names else (lambda text: (text, 0))
     with dump_path.open("r", encoding="utf-8", errors="ignore") as fin, out.open(
         "w", encoding="utf-8", newline=""
     ) as fout:
